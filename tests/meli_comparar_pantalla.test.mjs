@@ -14,7 +14,7 @@ const dif = (orden, o = {}) => ({ orden, estado: 'paid', procesada: true, acredi
   cobrado_guardado: 55791, cobrado_vivo: 55791, dif_cobrado: null, neto_guardado: 31967.66, neto_vivo: 31967.66, dif_neto: null, envio_pagado_por_el_comprador: 6148.81, llega_real_vivo: 38116.47, dif_llega_real: 6148.81,
   costo_canal_guardado: 23823.34, costo_canal_real: 17674.53, monto_acreditado: 31967.66, liberacion_guardada: '2026-10-30', liberacion_viva: '2026-10-30', estados_pago_vivos: ['approved'], ...o });
 
-function entorno({ cuentas = [{ id: 1, conectada: true, activa: true }], respuestas = [], total = 45, titulos = {}, rpc = null } = {}) {
+function entorno({ cuentas = [{ id: 1, conectada: true, activa: true }], respuestas = [], total = 45, titulos = {}, rpc = null, ordenes = [], falloOr = false } = {}) {
   const els = {};
   const nuevoEl = (id) => ({ id, value: '', innerHTML: '', style: {}, remove() {}, click() {}, appendChild() {}, set href(v) { this._h = v; }, set download(v) { this._d = v; } });
   const el = (id) => (els[id] ||= nuevoEl(id));
@@ -33,8 +33,8 @@ function entorno({ cuentas = [{ id: 1, conectada: true, activa: true }], respues
     supa: {
       rpc: async (nombre, args) => { rpcs.push({ nombre, args }); return rpc ? rpc(nombre, args) : { data: null, error: { message: 'sin simular' } }; },
       from: (t) => ({ select: (cols, op) => {
-        const q = { _t: t, eq: () => q, gte: () => q, lt: (c, v) => { filtrosLt.push([c, v]); return q; }, in: (c, v) => { q._in = v; return q; }, limit: () => q,
-          then: (f) => Promise.resolve(op && op.head ? { count: total, error: null } : (t === 'meli_ordenes' ? { data: (q._in || []).map((m, k) => ({ id: 100 + k, meli_order_id: m })), error: null }
+        const q = { _t: t, eq: () => q, gte: () => q, lt: (c, v) => { filtrosLt.push([c, v]); return q; }, in: (c, v) => { q._in = v; return q; }, limit: () => q, or: (f) => { q._or = f; return q; },
+          then: (f) => Promise.resolve(op && op.head ? { count: total, error: null } : (t === 'meli_ordenes' && q._or ? (falloOr ? { data: null, error: { message: 'columna inexistente' } } : { data: ordenes.filter((o) => [o.meli_order_id, o.ml_pack_id, o.ml_shipment_id].some((v) => v && q._or.includes('.eq.' + v))), error: null }) : t === 'meli_ordenes' ? { data: (q._in || []).map((m, k) => ({ id: 100 + k, meli_order_id: m })), error: null }
             : { data: (q._in || []).map((id) => ({ orden_id: id, titulo: titulos[100 + (q._in.indexOf(id))] || 'Perfume Khamrah' })), error: null })).then(f) };
         return q;
       } }),
@@ -421,7 +421,7 @@ console.log('\n══ Pantalla «Comparar pagos con Mercado Pago» ══\n');
   escribir(e, '2000000000000097\n2000000000000099');
   await e.C.revisarFlex();
   await e.C.confirmarFlex();
-  check('Sin tildar «NO están ya dentro de un adelanto» el botón está deshabilitado y confirmar no escribe nada (aparece el aviso)', /id="mc-btn-flex-confirmar"[^>]*disabled/.test(e.C.vista()) && escr(e).length === 0 && e.C._fx.error.includes('Falta confirmar'));
+  check('Sin tildar «NO están ya dentro de un adelanto» el botón NO queda mudo: avisa qué falta (en pantalla y con un aviso) y no escribe nada', !/id="mc-btn-flex-confirmar"[^>]*disabled/.test(e.C.vista()) && e.C.vista().includes('mc-flex-error2') && escr(e).length === 0 && e.C._fx.error.includes('Falta confirmar') && e.toasts.some((t) => t.includes('Falta confirmar')));
   e.el('mc-flex-sinadelanto').checked = true; e.C.cambiaFlex();
   check('Tildada la confirmación, el plan sigue vigente y el botón se habilita', e.C._fx.plan !== null && !/id="mc-btn-flex-confirmar"[^>]*disabled/.test(e.C.vista()));
   await e.C.confirmarFlex();
@@ -465,7 +465,7 @@ console.log('\n══ Pantalla «Comparar pagos con Mercado Pago» ══\n');
   const nada = await nuevo((n) => (n === 'meli_flex_estado' ? { data: [], error: null } : { data: plan({ acreditadas: 0, monto: 0, ya_acreditadas: 2, detalle: [{ referencia: 'cashback_0001', monto: 499, resultado: 'ya_acreditada' }] }), error: null }));
   nada.C.abrirFlex(); escribir(nada, 'cashback_0001;;2000000000000097'); await nada.C.revisarFlex();
   await nada.C.confirmarFlex();
-  check('Si todo ya estaba registrado, confirmar queda deshabilitado y no se escribe aunque se fuerce', /id="mc-btn-flex-confirmar"[^>]*disabled/.test(nada.C.vista()) && escr(nada).length === 0);
+  check('Si todo ya estaba registrado, confirmar avisa «no hay nada nuevo» (no queda mudo) y no escribe', nada.C.vista().includes('No hay nada nuevo para acreditar') && nada.toasts.some((t) => t.includes('No hay nada nuevo')) && escr(nada).length === 0);
 
   const x2 = await nuevo((n) => (n === 'meli_flex_estado' ? { data: [], error: null } : { data: plan({ persona: '<b>Franco</b>', bolsillo: '<script>x</script>', detalle: [{ referencia: '<img src=x>', monto: 499, resultado: 'se_acreditaria' }] }), error: null }));
   x2.C.abrirFlex(); escribir(x2, 'cashback_0001;;2000000000000097'); await x2.C.revisarFlex();
@@ -478,9 +478,9 @@ console.log('\n══ Pantalla «Comparar pagos con Mercado Pago» ══\n');
   check('Con el plan listo y la confirmación tildada, sí se puede confirmar (control)', co.C.vista().includes('id="mc-btn-flex-confirmar"') && !/id="mc-btn-flex-confirmar"[^>]*disabled/.test(co.C.vista()));
   co.C._est = 'corriendo';
   const vC = co.C.vista();
-  check('Mientras la comparación corre, el formulario ABIERTO queda bloqueado (texto, revisar y confirmar deshabilitados) y avisa', /id="mc-btn-flex-confirmar"[^>]*disabled/.test(vC) && /id="mc-btn-flex-revisar"[^>]*disabled/.test(vC) && /id="mc-flex-texto"[^>]*disabled/.test(vC) && vC.includes('Se está comparando'));
+  check('Mientras la comparación corre, el formulario ABIERTO queda bloqueado (texto, revisar y confirmar deshabilitados) y avisa', /id="mc-btn-flex-revisar"[^>]*disabled/.test(vC) && /id="mc-flex-texto"[^>]*disabled/.test(vC) && vC.includes('Se está comparando'));
   await co.C.confirmarFlex(); await co.C.revisarFlex();
-  check('…y los métodos tampoco operan (ni confirmar ni revisar) mientras corre', escr(co).length === 0 && co.rpcs.filter((r) => r.nombre === 'meli_flex_acreditar').length === 1);
+  check('…y los métodos tampoco operan (ni confirmar ni revisar) mientras corre; confirmar AVISA por qué (no queda mudo)', escr(co).length === 0 && co.rpcs.filter((r) => r.nombre === 'meli_flex_acreditar').length === 1 && co.toasts.some((t) => t.includes('Se está comparando')) && co.C._fx.error.includes('Se está comparando'));
   const c2 = await nuevo();
   c2.C.abrirFlex(); escribir(c2, '2000000000000097'); await c2.C.revisarFlex();
   c2.C._est = 'listo'; c2.C._fx.plan && 0;
@@ -504,13 +504,68 @@ console.log('\n══ Pantalla «Comparar pagos con Mercado Pago» ══\n');
   check('Con la comparación terminada y SIN bonificaciones vistas, igual se puede abrir «Registrar en caja» para cargar órdenes a mano', sinFlex.C.vista().includes('id="mc-btn-flex-registrar"') && sinFlex.C.vista().includes('por <b>lista de órdenes</b>'));
   sinFlex.C.abrirFlex();
   check('…y el formulario abre vacío (nada que precargar)', sinFlex.C._fx.abierto === true && sinFlex.C._fx.texto === '');
+  // ── el número pegado puede ser la ORDEN, el PACK o el ENVÍO de Mercado Libre ──
+  const ORD = [
+    { meli_order_id: '2000019700434260', ml_pack_id: '2000016293611457', ml_shipment_id: '48648817649' },        // una orden sola en su pack
+    { meli_order_id: '2000019700000001', ml_pack_id: '2000016999999999', ml_shipment_id: '48000000001' },        // pack con DOS órdenes
+    { meli_order_id: '2000019700000002', ml_pack_id: '2000016999999999', ml_shipment_id: '48000000001' },
+  ];
+  const conOrdenes = async (ordenes, rpc = rpcOk, extra = {}) => { const x = entorno({ respuestas: [tanda([], { completo: true })], rpc, ordenes, ...extra }); await x.C.iniciar(); x.C.abrirFlex(); return x; };
+  const simOps = (x) => x.rpcs.filter((r) => r.nombre === 'meli_flex_acreditar')[0]?.args.p_ops;
+  let rp = await conOrdenes(ORD); escribir(rp, '2000016293611457'); await rp.C.revisarFlex();
+  check('Pegar el número de PACK: se traduce a su orden y se registra como flex-<orden> (no como flex-<pack>)', simOps(rp)?.length === 1 && simOps(rp)[0].orden === '2000019700434260' && simOps(rp)[0].referencia === 'flex-2000019700434260', JSON.stringify(simOps(rp)));
+  check('… y avisa a qué orden se tradujo', rp.C.vista().includes('Pack 2000016293611457 → orden 2000019700434260') && rp.C._fx.plan !== null);
+  rp = await conOrdenes(ORD); escribir(rp, '48648817649'); await rp.C.revisarFlex();
+  check('Pegar el número de ENVÍO: también se traduce a su orden', simOps(rp)?.[0]?.orden === '2000019700434260' && rp.C.vista().includes('Envío 48648817649 → orden 2000019700434260'), JSON.stringify(simOps(rp)));
+  rp = await conOrdenes(ORD); escribir(rp, '2000019700434260'); await rp.C.revisarFlex();
+  check('Pegar el número de ORDEN sigue igual que antes (sin nota de traducción)', simOps(rp)?.[0]?.orden === '2000019700434260' && !rp.C.vista().includes('Se tradujeron'));
+  rp = await conOrdenes(ORD); escribir(rp, '2000016999999999'); await rp.C.revisarFlex();
+  check('Un PACK con varias órdenes NO elige una: avisa cuáles son y no llama a la base', rp.C._fx.error.includes('2 órdenes') && rp.C._fx.error.includes('2000019700000001') && rp.C._fx.error.includes('2000019700000002') && simOps(rp) === undefined && rp.C._fx.plan === null, rp.C._fx.error);
+  rp = await conOrdenes(ORD); escribir(rp, '2000016293611457\n2000019700434260'); await rp.C.revisarFlex();
+  check('Pack + su orden en la misma lista = la misma orden repetida: se rechaza (una bonificación por orden)', /repetida/.test(rp.C._fx.error) && simOps(rp) === undefined, rp.C._fx.error);
+  rp = await conOrdenes(ORD); escribir(rp, '2000011111111111'); await rp.C.revisarFlex();
+  check('Un número que no está en el CRM se manda como está (la base lo rechaza con su aviso)', simOps(rp)?.[0]?.orden === '2000011111111111');
+  rp = await conOrdenes(ORD, (n, a) => (n === 'meli_flex_estado' ? { data: [], error: null } : { data: null, error: { message: 'ORDEN_INEXISTENTE', details: '2000011111111111' } })); escribir(rp, '2000011111111111'); await rp.C.revisarFlex();
+  check('ORDEN_INEXISTENTE dice qué número no se encontró y que se puede pegar orden, pack o envío', rp.C._fx.error.includes('No se encontró: 2000011111111111') && rp.C._fx.error.includes('pack'), rp.C._fx.error);
+  rp = await conOrdenes(ORD, rpcOk, { falloOr: true }); escribir(rp, '2000016293611457'); await rp.C.revisarFlex();
+  check('Si no se puede consultar la traducción: no se acredita nada y lo dice (no manda el pack como si fuera una orden)', rp.C._fx.error.includes('No se pudo consultar a qué orden') && simOps(rp) === undefined && rp.C._fx.cargando === false);
+  // Colisión: el número pegado es la orden A y, a la vez, el pack de otra orden B → no se elige (antes ganaba A en silencio)
+  const COL = [{ meli_order_id: '2000017000000001', ml_pack_id: '2000016000000001', ml_shipment_id: '48000000010' }, { meli_order_id: '2000019000000002', ml_pack_id: '2000017000000001', ml_shipment_id: '48000000011' }];
+  rp = await conOrdenes(COL); escribir(rp, '2000017000000001'); await rp.C.revisarFlex();
+  check('Un número que es la orden A y también el pack de la orden B NO se resuelve solo: avisa las dos y no llama a la base', rp.C._fx.error.includes('2 órdenes') && rp.C._fx.error.includes('2000017000000001') && rp.C._fx.error.includes('2000019000000002') && simOps(rp) === undefined, rp.C._fx.error);
+  // Resultado truncado (mil filas): no se puede asegurar que estén todas las órdenes del pack → no se acredita nada
+  const MUCHAS = Array.from({ length: 1000 }, (_, k) => ({ meli_order_id: String(2000018000000000 + k), ml_pack_id: '2000016888888888', ml_shipment_id: null }));
+  rp = await conOrdenes(MUCHAS); escribir(rp, '2000016888888888'); await rp.C.revisarFlex();
+  check('Si la consulta de traducción vuelve truncada (1000 filas) no se adivina: no se acredita nada y lo dice', rp.C._fx.error.includes('No se pudo consultar a qué orden') && simOps(rp) === undefined);
+  // Un token de sesión que no contesta tampoco deja la comparación «corriendo»
+  const sinTok = entorno({ respuestas: [tanda([], { completo: true })], rpc: rpcOk });
+  sinTok.C.TIEMPO_MAX_MS = 20; sinTok.ctx.window.Meli._token = () => new Promise(() => {});
+  const orig = sinTok.C._tope.bind(sinTok.C); sinTok.C._tope = (p, ms, v) => orig(p, Math.min(ms, 30), v);
+  await sinTok.C.iniciar();
+  check('Si el token de sesión no contesta, la comparación queda EN PAUSA (no «corriendo»)', sinTok.C._est === 'pausado', sinTok.C._est);
+  // Un conteo que vence y responde tarde no pisa el total de la comparación siguiente
+  const tardio = entorno({ respuestas: [tanda([], { completo: true })], total: 99, rpc: rpcOk });
+  tardio.C._cuentaId = 1; tardio.C._desde = '2026-10-01';
+  const viejo = tardio.C._contar();          // arranca el conteo «viejo»
+  tardio.C._contarGen++;                      // …y empieza otra comparación antes de que responda
+  await viejo;
+  check('Un conteo viejo que responde tarde NO deja su total en la comparación nueva', tardio.C._total === null, String(tardio.C._total));
+  // Confirmar nunca queda mudo, ni siquiera sin una revisión vigente
+  const mudo = await conOrdenes(ORD); mudo.C._fx.plan = null; await mudo.C.confirmarFlex();
+  check('Confirmar sin una revisión vigente avisa «apretá Revisar» (antes no hacía nada)', mudo.toasts.some((t) => t.includes('Primero apretá «Revisar»')) && mudo.C._fx.error.includes('Revisar'));
+  // Un servidor que no contesta no deja la comparación «corriendo» para siempre
+  const colgado = entorno({ respuestas: [tanda([], { completo: true })], rpc: rpcOk });
+  colgado.C.TIEMPO_MAX_MS = 20;
+  colgado.ctx.fetch = (url, o) => new Promise((res, rej) => { o.signal.addEventListener('abort', () => rej(new Error('abortado'))); });
+  await colgado.C.iniciar();
+  check('Si el servidor no contesta, la comparación queda EN PAUSA (se puede reanudar), no «corriendo» para siempre', colgado.C._est === 'pausado', colgado.C._est);
   // la confirmación de «NO están en un adelanto» vale solo para UNA revisión: otro lote la pide de nuevo
   const dosL = await nuevo();
   dosL.C.abrirFlex(); escribir(dosL, '2000000000000097'); await dosL.C.revisarFlex();
   dosL.el('mc-flex-sinadelanto').checked = true; dosL.C.cambiaFlex(); await dosL.C.confirmarFlex();
   check('Después de acreditar, la casilla de adelanto vuelve a destildarse', dosL.C._fx.sinAdelanto === false && escr(dosL).length === 1);
   escribir(dosL, '2000000000000099'); await dosL.C.revisarFlex();
-  check('Segundo lote: la casilla NO queda tildada de antes (confirmar deshabilitado y sin escribir) y sigue sin escribir hasta tildarla otra vez', dosL.C._fx.sinAdelanto === false && /id="mc-btn-flex-confirmar"[^>]*disabled/.test(dosL.C.vista()) && !/id="mc-flex-sinadelanto"[^>]* checked/.test(dosL.C.vista()));
+  check('Segundo lote: la casilla NO queda tildada de antes (confirmar avisa que falta tildar y no escribe) y sigue sin escribir hasta tildarla otra vez', dosL.C._fx.sinAdelanto === false && dosL.C.vista().includes('Para confirmar, tildá') && !/id="mc-flex-sinadelanto"[^>]* checked/.test(dosL.C.vista()));
   await dosL.C.confirmarFlex();
   check('…y confirmar el segundo lote sin tildar no escribe', escr(dosL).length === 1);
   // cambiar la lista (o la opción de montos) destilda la casilla y descarta el plan
@@ -576,7 +631,7 @@ console.log('\n══ Pantalla «Comparar pagos con Mercado Pago» ══\n');
   const tr = await nuevo((n, a) => (n === 'meli_flex_estado' ? { data: [], error: null } : { data: plan({ en_adelantos: { cantidad: 2500, monto: 1247500, huella: 'h9', truncada: true, lista: [{ referencia: 'cashback_AAA', monto: 499, adelanto_id: 7 }] } }), error: null }));
   tr.C.abrirFlex(); escribir(tr, '2000000000000097'); await tr.C.revisarFlex();
   tr.el('mc-flex-sinadelanto').checked = true; tr.C.cambiaFlex(); await tr.C.confirmarFlex();
-  check('Si la lista de bonificaciones en adelantos está TRUNCADA se advierte en rojo, el botón queda deshabilitado y confirmar no escribe aunque se fuerce', tr.C.vista().includes('INCOMPLETA') && /id="mc-btn-flex-confirmar"[^>]*disabled/.test(tr.C.vista()) && escr(tr).length === 0 && tr.C._fx.error.includes('demasiadas bonificaciones'));
+  check('Si la lista de bonificaciones en adelantos está TRUNCADA se advierte en rojo, confirmar no escribe y avisa por qué', tr.C.vista().includes('INCOMPLETA') && escr(tr).length === 0 && tr.C._fx.error.includes('demasiadas bonificaciones'));
   // SIN haber comparado nada (comparar no ve estas bonificaciones): el botón está desde el principio, carga por lista de órdenes y muestra el total antes de confirmar
   const ini = entorno({ rpc: (n, a) => (n === 'meli_flex_estado' ? { data: [], error: null } : { data: a.p_simular ? plan({ acreditadas: 7, monto: 3493, detalle: [] }) : { ...plan({ acreditadas: 7, monto: 3493, detalle: [] }), simulado: false }, error: null }) });
   check('Sin comparar nada (estado inicial) ya está el panel Flex con «Registrar en caja» y la explicación de carga por lista de órdenes', ini.C._est === 'inactivo' && ini.C.vista().includes('id="mc-btn-flex-registrar"') && ini.C.vista().includes('no hace falta comparar antes'));

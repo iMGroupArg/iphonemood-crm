@@ -9,6 +9,7 @@ const MeliComparar = {
   DESDE_INICIAL: '2026-10-01',
   TOPE: 20,                       // órdenes por tanda (el servidor además topea los pagos)
   PAUSA_TANDA_MS: 400,            // respiro entre tandas
+  TIEMPO_MAX_MS: 120000,          // si el servidor no contesta en este tiempo, la tanda se corta y queda en pausa (no «corriendo» para siempre)
   MAX_SIN_AVANCE: 3,              // tandas seguidas sin revisar ninguna orden → se pausa (no se insiste a ciegas)
   LIMITE_FILAS: 100,
 
@@ -25,7 +26,7 @@ const MeliComparar = {
   _pedirPausa: false, _sinAvance: 0, _corrida: 0,
   _limite: 100,
   _flex: { total: 0, ordenes: 0, lista: [] },   // bonificaciones Flex (cashback por envío): se acreditan APARTE, no son diferencia
-  _fx: { abierto: false, texto: '', otros: false, sinAdelanto: false, cargando: false, plan: null, ops: null, error: '', hecho: null },   // «Registrar en caja»: formulario → plan (simulación) → confirmación
+  _fx: { abierto: false, texto: '', otros: false, sinAdelanto: false, cargando: false, plan: null, ops: null, error: '', notas: [], hecho: null },   // «Registrar en caja»: formulario → plan (simulación) → confirmación
   _fxGen: 0,                      // se incrementa cuando una simulación en vuelo deja de valer (se volvió a comparar): su respuesta se descarta
   _fxReg: {},
   _fxEstGen: 0,                   // generación de la consulta de «ya registradas»
@@ -79,24 +80,37 @@ const MeliComparar = {
   },
 
   async _post(cuerpo) {
-    const token = window.Meli && Meli._token ? await Meli._token() : '';
-    const r = await fetch('/api/meli/worker', { method: 'POST', headers: { 'x-crm-token': token || '', 'Content-Type': 'application/json' }, body: JSON.stringify(cuerpo) });
-    let json = null;
-    try { json = await r.json(); } catch { /* sin cuerpo */ }
-    return { ok: r.ok, status: r.status, json };
+    let token = '';
+    try { token = window.Meli && Meli._token ? await this._tope(Meli._token(), 15000, null) : ''; } catch { token = null; }
+    if (token === null) return { ok: false, status: 0, json: null };          // sin sesión a tiempo: se corta (la comparación queda en pausa y se puede reanudar)
+    // Con tiempo máximo: si el servidor no contesta, se corta y la comparación queda «en pausa» (se puede reanudar). Sin esto, una consulta colgada la dejaba «corriendo» para siempre y bloqueaba «Registrar en caja».
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const t = ctl ? setTimeout(() => ctl.abort(), this.TIEMPO_MAX_MS) : null;
+    try {
+      const r = await fetch('/api/meli/worker', { method: 'POST', headers: { 'x-crm-token': token || '', 'Content-Type': 'application/json' }, body: JSON.stringify(cuerpo), ...(ctl ? { signal: ctl.signal } : {}) });
+      let json = null;
+      try { json = await r.json(); } catch { /* sin cuerpo */ }
+      return { ok: r.ok, status: r.status, json };
+    } finally { if (t) clearTimeout(t); }
+  },
+
+  // Espera una promesa como mucho `ms`: si no contesta, devuelve `siVence` (nunca queda colgado).
+  _tope(promesa, ms, siVence) {
+    return new Promise((res, rej) => { const t = setTimeout(() => res(siVence), ms); Promise.resolve(promesa).then((v) => { clearTimeout(t); res(v); }, (e) => { clearTimeout(t); rej(e); }); });
   },
 
   _aviso(texto, tipo = '') { this._msg = texto; this._msgTipo = tipo; },
 
   // ── Cuántas órdenes hay en el rango (para la barra de avance): una consulta de conteo con la sesión del usuario ──
   async _contar() {
+    const gen = this._contarGen = (this._contarGen || 0) + 1;          // un conteo que vence y responde tarde NO pisa el total de otra comparación
     this._total = null;
     try {
       let q = supa.from('meli_ordenes').select('id', { count: 'exact', head: true })
         .eq('cuenta_id', this._cuentaId).gte('fecha_orden', this._desde + 'T00:00:00-03:00');
       if (this._hasta) q = q.lt('fecha_orden', this._hasta + 'T00:00:00-03:00');          // el mismo rango que usa el servidor
       const r = await q;
-      if (!r.error && Number.isFinite(r.count)) this._total = r.count;
+      if (!r.error && Number.isFinite(r.count) && gen === this._contarGen) this._total = r.count;
     } catch { /* sin total: la barra queda indeterminada */ }
   },
 
@@ -132,7 +146,7 @@ const MeliComparar = {
     this._cuentaId = c.id; this._desde = desde; this._hasta = hasta;
     this._est = 'corriendo';                  // se marca ANTES del primer await: un segundo clic durante el conteo no lanza otra corrida
     this.pintar();
-    await this._contar();
+    await this._tope(this._contar(), 20000, undefined);          // el conteo solo alimenta la barra: si tarda, se sigue sin total
     return this._correr();
   },
 
@@ -140,7 +154,7 @@ const MeliComparar = {
   _reiniciar() {
     this._est = 'inactivo'; this._cursor = null; this._rev = 0; this._pagos = 0; this._conErrores = 0; this._total = null;
     this._filas = []; this._titulos = {}; this._sinAvance = 0; this._limite = this.LIMITE_FILAS; this._desg = null;
-    this._fx = { abierto: false, texto: '', otros: false, sinAdelanto: false, cargando: false, plan: null, ops: null, error: '', hecho: null }; this._fxReg = {}; this._fxEstado = 'desconocido'; this._fxEstGen++;
+    this._fx = { abierto: false, texto: '', otros: false, sinAdelanto: false, cargando: false, plan: null, ops: null, error: '', notas: [], hecho: null }; this._fxReg = {}; this._fxEstado = 'desconocido'; this._fxEstGen++;
     this._flex = { total: 0, ordenes: 0, lista: [] }; this._ret = { total: 0, ordenes: 0, por_cargo: {}, incompletas: 0 }; this._pedirPausa = false; this._aviso('');
   },
 
@@ -286,7 +300,7 @@ const MeliComparar = {
     this.pintar();
   },
   cerrarFlexForm() { if (this._fx.cargando) return;          // no se descarta el formulario mientras la base está trabajando (el resultado quedaría oculto)
-    this._fx = { abierto: false, texto: '', otros: false, sinAdelanto: false, cargando: false, plan: null, ops: null, error: '', hecho: null }; this.pintar(); },
+    this._fx = { abierto: false, texto: '', otros: false, sinAdelanto: false, cargando: false, plan: null, ops: null, error: '', notas: [], hecho: null }; this.pintar(); },
   cambiaFlex() {                                   // guarda lo escrito (la tarjeta se redibuja) y, si se cambia la lista, el plan anterior ya no vale
     const t = document.getElementById('mc-flex-texto'), c = document.getElementById('mc-flex-otros');
     if (t && t.value !== undefined && t.value !== this._fx.texto) { this._fx.texto = t.value; this._fx.plan = null; this._fx.ops = null; this._fx.hecho = null; this._fx.sinAdelanto = false; }
@@ -297,7 +311,49 @@ const MeliComparar = {
   _errorFlex(e) {
     const msg = String((e && (e.message || e.details || e.hint)) || e || '');
     const cod = Object.keys(this.ERRORES_FLEX).find(k => msg.includes(k));
+    if (cod === 'ORDEN_INEXISTENTE') {
+      const det = String((e && e.details) || '').replace(/[^0-9, ]/g, '').trim().slice(0, 200);
+      return `${this.ERRORES_FLEX[cod]}${det ? ` No se encontró: ${det}.` : ''} Podés pegar el número de orden, de pack o de envío de Mercado Libre; si es de otra cuenta o todavía no se sincronizó, no se puede registrar. No se acreditó nada.`;
+    }
     return cod ? this.ERRORES_FLEX[cod] : 'No se pudo completar y no se sabe si llegó a acreditarse. Apretá «Revisar» de nuevo: si ya se acreditó, va a figurar como «ya estaba». No repitas antes de revisar.';
+  },
+  // Mercado Libre muestra tres números por venta (orden, pack y envío). «Registrar en caja» trabaja con la ORDEN: acá se traduce
+  // cualquiera de los tres a su orden (meli_ordenes: meli_order_id / ml_pack_id / ml_shipment_id). Si un pack tiene VARIAS órdenes NO se
+  // elige una: se avisa y se pide el número de la orden. Un número que no se encuentra queda como está (la base lo rechaza con su aviso).
+  async _resolverNumerosFlex(ops) {
+    const numeros = [...new Set(ops.map(o => o.orden).filter(n => /^\d{1,20}$/.test(n || '')))];
+    const hallados = {};                                        // número escrito → conjunto de órdenes que le corresponden
+    for (let i = 0; i < numeros.length; i += 20) {
+      const g = numeros.slice(i, i + 20);
+      const filtro = g.map(n => `meli_order_id.eq.${n},ml_pack_id.eq.${n},ml_shipment_id.eq.${n}`).join(',');
+      const r = await supa.from('meli_ordenes').select('meli_order_id,ml_pack_id,ml_shipment_id').or(filtro).limit(1000);
+      if (r.error) throw r.error;
+      if ((r.data || []).length >= 1000) throw new Error('RESULTADO_TRUNCADO');          // no se puede asegurar que estén TODAS las órdenes de un pack: no se adivina
+      (r.data || []).forEach(x => {
+        const oid = String(x.meli_order_id || '');
+        [['orden', oid], ['pack', x.ml_pack_id], ['envio', x.ml_shipment_id]].forEach(([tipo, num]) => {
+          const n = String(num || '');
+          if (n && g.includes(n)) ((hallados[n] ||= {})[tipo] ||= new Set()).add(oid);
+        });
+      });
+    }
+    const errores = [], notas = [], salida = [];
+    for (const op of ops) {
+      const h = hallados[op.orden];
+      if (!h) { salida.push(op); continue; }          // no está en el CRM: se manda como está y la base lo rechaza con su aviso
+      // Se juntan los candidatos de los TRES campos antes de decidir: el mismo número puede ser la orden A y el pack de la orden B.
+      const posibles = [...new Set([...(h.orden || []), ...(h.pack || []), ...(h.envio || [])])];
+      if (posibles.length > 1) { errores.push(`El número ${op.orden} corresponde a ${posibles.length} órdenes (${posibles.join(', ')}): pegá el número de la orden que corresponde. No se eligió ninguna.`); continue; }
+      const oid = posibles[0];
+      if (oid === op.orden) { salida.push(op); continue; }          // ya era el número de la orden
+      notas.push(`${h.pack ? 'Pack' : 'Envío'} ${op.orden} → orden ${oid}`);
+      salida.push({ ...op, orden: oid, ...(op.referencia === 'flex-' + op.orden ? { referencia: 'flex-' + oid } : {}) });
+    }
+    const vistas = new Set();
+    salida.forEach(op => { if (vistas.has(op.orden)) errores.push(`La orden ${op.orden} quedó repetida (dos números de la lista son de la misma orden): dejá una sola línea.`); vistas.add(op.orden); });
+    const refs = new Set();
+    salida.forEach(op => { if (refs.has(op.referencia)) errores.push(`El código ${op.referencia} quedó repetido.`); refs.add(op.referencia); });
+    return { ops: salida, errores, notas };
   },
   // Paso 1: SIMULA (no escribe nada): valida todo en la base y devuelve el plan (cuenta, caja, total, cuáles ya estaban).
   async revisarFlex() {
@@ -309,24 +365,35 @@ const MeliComparar = {
     if (errores.length) { fx.error = errores.slice(0, 5).join(' '); this.pintar(); return; }
     if (!ops.length) { fx.error = 'Pegá al menos un número de orden o un código de Mercado Libre.'; this.pintar(); return; }
     const c = this._cuenta(), gen = this._fxGen;
-    fx.cargando = true; fx.error = ''; this.pintar();
+    fx.cargando = true; fx.error = ''; fx.notas = []; this.pintar();
     try {
-      const r = await supa.rpc('meli_flex_acreditar', { p_ops: ops, p_cuenta_id: c ? c.id : null, p_otros_montos: !!fx.otros, p_simular: true });
+      let res;
+      try { res = await this._resolverNumerosFlex(ops); }
+      catch { res = null; }
+      if (gen !== this._fxGen) { fx.cargando = false; this.pintar(); return; }
+      if (!res) { fx.error = 'No se pudo consultar a qué orden corresponde cada número (pack / envío). No se acreditó nada: probá de nuevo o pegá el número de la orden.'; fx.cargando = false; this.pintar(); return; }
+      if (res.errores.length) { fx.error = res.errores.slice(0, 5).join(' '); fx.cargando = false; this.pintar(); return; }
+      fx.notas = res.notas;
+      const r = await supa.rpc('meli_flex_acreditar', { p_ops: res.ops, p_cuenta_id: c ? c.id : null, p_otros_montos: !!fx.otros, p_simular: true });
       if (gen !== this._fxGen) { fx.cargando = false; this.pintar(); return; }          // mientras tanto se volvió a comparar: ese plan ya no vale
       if (r.error) fx.error = this._errorFlex(r.error);
       else if (!r.data || r.data.ok !== true || !r.data.persona_id || !r.data.bolsillo) fx.error = 'La base no devolvió el plan completo. No se acreditó nada (era una simulación).';
-      else { fx.plan = r.data; fx.ops = ops; }
+      else { fx.plan = r.data; fx.ops = res.ops; }
     } catch (e) { fx.error = this._errorFlex(e); }
     fx.cargando = false; this.pintar();
   },
   // Paso 2: SOLO con un plan revisado y la misma lista y opciones: acredita de verdad (todo o nada) exigiendo la MISMA caja que se mostró.
   async confirmarFlex() {
     const fx = this._fx;
-    if (fx.cargando || !fx.plan || !fx.ops || this._bloqueadoFlex()) return;
-    if (!fx.plan.en_adelantos || !fx.plan.en_adelantos.huella) { fx.error = 'La base no devolvió el estado de los adelantos. No se acreditó nada: volvé a revisar.'; fx.plan = null; fx.ops = null; this.pintar(); return; }
-    if (fx.plan.en_adelantos && fx.plan.en_adelantos.truncada) { fx.error = 'Hay demasiadas bonificaciones dentro de adelantos para listarlas todas: desde acá no se puede verificar que estas no estén ya cargadas. No se acreditó nada.'; this.pintar(); return; }
-    if (fx.plan.acreditadas && !fx.sinAdelanto) { fx.error = this.ERRORES_FLEX.ADELANTO_NO_VERIFICADO; this.pintar(); return; }
-    if (!fx.plan.acreditadas) { fx.error = 'No hay nada nuevo para acreditar: todas ya estaban registradas.'; this.pintar(); return; }
+    // TODA salida avisa (en pantalla, junto al botón, y con un toast): antes algunas volvían sin decir nada y el botón parecía muerto.
+    const no = (msg, soltarPlan) => { fx.error = msg; if (soltarPlan) { fx.plan = null; fx.ops = null; fx.sinAdelanto = false; } toast(msg); this.pintar(); };
+    if (fx.cargando) return;          // ya se está acreditando: el botón está deshabilitado y el resultado va a aparecer solo
+    if (this._bloqueadoFlex()) { no('Se está comparando: esperá a que termine (o apretá «Pausar») para registrar en caja. No se acreditó nada.'); return; }
+    if (!fx.plan || !fx.ops) { no('Primero apretá «Revisar»: la lista cambió o venció la revisión anterior. No se acreditó nada.', true); return; }
+    if (!fx.plan.en_adelantos || !fx.plan.en_adelantos.huella) { no('La base no devolvió el estado de los adelantos. No se acreditó nada: volvé a revisar.', true); return; }
+    if (fx.plan.en_adelantos && fx.plan.en_adelantos.truncada) { no('Hay demasiadas bonificaciones dentro de adelantos para listarlas todas: desde acá no se puede verificar que estas no estén ya cargadas. No se acreditó nada.'); return; }
+    if (fx.plan.acreditadas && !fx.sinAdelanto) { no(this.ERRORES_FLEX.ADELANTO_NO_VERIFICADO); return; }
+    if (!fx.plan.acreditadas) { no('No hay nada nuevo para acreditar: todas ya estaban registradas.'); return; }
     fx.cargando = true; fx.error = ''; this.pintar();
     try {
       const r = await supa.rpc('meli_flex_acreditar', { p_ops: fx.ops, p_cuenta_id: fx.plan.cuenta_id, p_otros_montos: !!fx.otros, p_simular: false, p_persona_esperada: fx.plan.persona_id, p_bolsillo_esperado: fx.plan.bolsillo, p_sin_adelanto_confirmado: !!fx.sinAdelanto, p_huella_adelantos: fx.plan.en_adelantos.huella });
@@ -373,12 +440,14 @@ const MeliComparar = {
         <div style="font-size:11.5px;color:var(--text-secondary);word-break:break-all;margin-top:4px">${(plan.detalle || []).slice(0, 40).map(d => `${e(d.referencia)} ${e(this._pesos(d.monto))}${d.resultado === 'ya_acreditada' ? ' (ya estaba)' : ''}`).join(' · ')}</div>
         ${plan.acreditadas ? `<label style="display:flex;gap:6px;align-items:flex-start;font-size:12px;margin-top:6px"><input type="checkbox" id="mc-flex-sinadelanto" onchange="MeliComparar.cambiaFlex()"${fx.sinAdelanto ? ' checked' : ''}${fx.cargando || bloq ? ' disabled' : ''}> <span>Confirmo que estas bonificaciones <b>NO están ya dentro de un adelanto</b> (un adelanto las guarda por código, no por orden, y la base no puede cruzarlas). ${plan.en_adelantos && Number(plan.en_adelantos.cantidad) ? `Hoy hay <b>${e(plan.en_adelantos.cantidad)}</b> bonificación(es) por <b>${e(this._pesos(plan.en_adelantos.monto))}</b> dentro de adelantos.` : ''}</span></label>` : ''}
         ${plan.en_adelantos && Array.isArray(plan.en_adelantos.lista) && plan.en_adelantos.lista.length ? `${plan.en_adelantos.truncada ? `<div style="color:var(--red);font-size:12px;margin-top:4px"><b>La lista de bonificaciones en adelantos está INCOMPLETA</b> (hay ${e(plan.en_adelantos.cantidad)} y se muestran ${e(plan.en_adelantos.lista.length)}): no se puede confirmar desde acá.</div>` : ''}<details style="font-size:11.5px;margin-top:4px"><summary>Ver las bonificaciones que ya están en adelantos (código · monto · adelanto) para contrastarlas con Mercado Pago</summary><div style="word-break:break-all;color:var(--text-secondary)">${plan.en_adelantos.lista.slice(0, 2000).map(x => `${e(x.referencia)} ${e(this._pesos(x.monto))} (adelanto ${e(x.adelanto_id)})`).join(' · ')}</div><div>Si alguna de estas órdenes figura ahí con su código <b>cashback_…</b>, NO la cargues por acá. Un adelanto que se registre después con otro código para la misma bonificación tampoco se detecta.</div></details>` : ''}
-        <div class="mf-acciones" style="justify-content:flex-start"><button class="btn btn-sm btn-primary" id="mc-btn-flex-confirmar" onclick="MeliComparar.confirmarFlex()"${fx.cargando || bloq || !plan.acreditadas || !fx.sinAdelanto || (plan.en_adelantos && plan.en_adelantos.truncada) ? ' disabled' : ''}>Confirmar y acreditar ${e(this._pesos(plan.monto))}</button></div></div>` : '';
+        <div class="mf-acciones" style="justify-content:flex-start"><button class="btn btn-sm btn-primary" id="mc-btn-flex-confirmar" onclick="MeliComparar.confirmarFlex()"${fx.cargando ? ' disabled' : ''}>Confirmar y acreditar ${e(this._pesos(plan.monto))}</button></div>
+        ${fx.error ? `<div style="color:var(--red);font-size:12px;margin-top:6px" id="mc-flex-error2">${e(fx.error)}</div>` : (plan.acreditadas && !fx.sinAdelanto ? '<div style="color:var(--amber);font-size:12px;margin-top:6px">Para confirmar, tildá primero la casilla «Confirmo que estas bonificaciones NO están ya dentro de un adelanto».</div>' : '')}</div>` : '';
     const hecho = fx.hecho ? `<div style="margin-top:8px;color:var(--green)"><b>Listo: se acreditaron ${e(fx.hecho.acreditadas)} bonificación(es) por ${e(this._pesos(fx.hecho.monto))} en ${e(fx.hecho.persona)} · ${e(fx.hecho.bolsillo)}.</b>${fx.hecho.ya_acreditadas ? ` (${e(fx.hecho.ya_acreditadas)} ya estaban)` : ''}</div>` : '';
     return `${estado}<div style="margin-top:8px"><div style="font-size:12px">Una línea por bonificación: el <b>número de orden</b> (se registra como <code>flex-orden</code> por $499), o un código <b>cashback_…</b> con su orden (<code>código;monto;orden</code>, monto $499 si lo dejás vacío: <code>código;;orden</code>). Se cargan solas las órdenes que faltan registrar. La plata entra una sola vez por bonificación y una sola por orden.</div>
       <textarea id="mc-flex-texto" rows="6" onchange="MeliComparar.cambiaFlex()" oninput="MeliComparar.cambiaFlex()" style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;margin-top:4px"${fx.cargando || bloq ? ' disabled' : ''}>${e(fx.texto)}</textarea>
       <label style="display:flex;gap:6px;align-items:center;font-size:12px;margin-top:4px"><input type="checkbox" id="mc-flex-otros" onchange="MeliComparar.cambiaFlex()"${fx.otros ? ' checked' : ''}${fx.cargando || bloq ? ' disabled' : ''}> Confirmo que los montos son correctos aunque no sean $499</label>
-      ${fx.error ? `<div style="color:var(--red);font-size:12px;margin-top:4px" id="mc-flex-error">${e(fx.error)}</div>` : ''}
+      ${fx.error && !fx.plan ? `<div style="color:var(--red);font-size:12px;margin-top:4px" id="mc-flex-error">${e(fx.error)}</div>` : ''}
+      ${fx.notas && fx.notas.length ? `<div style="color:var(--text-secondary);font-size:12px;margin-top:4px" id="mc-flex-notas">Se tradujeron a su orden: ${e(fx.notas.slice(0, 10).join(' · '))}${fx.notas.length > 10 ? ' …' : ''}</div>` : ''}
       ${bloq ? '<div style="color:var(--amber);font-size:12px;margin-top:4px">Se está comparando: esperá a que termine para registrar.</div>' : ''}
       <div class="mf-acciones" style="justify-content:flex-start"><button class="btn btn-sm" id="mc-btn-flex-revisar" onclick="MeliComparar.revisarFlex()"${fx.cargando || bloq ? ' disabled' : ''}>Revisar (no acredita todavía)</button><button class="btn btn-sm" onclick="MeliComparar.cerrarFlexForm()"${fx.cargando ? ' disabled' : ''}>Cancelar</button></div>
       ${detalle}${hecho}</div>`;

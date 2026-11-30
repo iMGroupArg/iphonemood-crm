@@ -994,7 +994,33 @@ const Panel = {
         </div>
         <button class="btn btn-primary" style="width:100%;justify-content:center;margin-top:14px" onclick="Panel.guardarCotizaciones()">✓ Actualizar cotizaciones</button>
       </div>
+      <h3 style="font-size:13px;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:.4px;margin:22px 0 12px;border-bottom:1px solid var(--border);padding-bottom:8px">Comisión del Colegio de Ingenieros</h3>
+      <div class="card">
+        <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:12px;line-height:1.45">Porcentaje que se queda el Colegio cuando un cliente te paga por ahí. La comisión la absorbés vos: se resta de la ganancia de la venta. Un cambio vale para los cobros nuevos; los ya cargados guardan el porcentaje con el que se hicieron.</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+          <div>
+            <label style="font-size:11px;color:var(--text-secondary);font-weight:600;display:block;margin-bottom:4px">En pesos (%)</label>
+            <input type="number" id="cf-colegio-ars" value="${State.colegioComision.ars}" min="0" max="99" step="0.01" inputmode="decimal" style="width:100%;font-size:16px;font-weight:600;padding:9px 12px;border:1px solid var(--border-strong);border-radius:8px">
+          </div>
+          <div>
+            <label style="font-size:11px;color:var(--text-secondary);font-weight:600;display:block;margin-bottom:4px">En dólares (%)</label>
+            <input type="number" id="cf-colegio-usd" value="${State.colegioComision.usd}" min="0" max="99" step="0.01" inputmode="decimal" style="width:100%;font-size:16px;font-weight:600;padding:9px 12px;border:1px solid var(--border-strong);border-radius:8px">
+          </div>
+        </div>
+        <button class="btn btn-primary" style="width:100%;justify-content:center;margin-top:14px" onclick="Panel.guardarColegioComision()">✓ Guardar comisión del Colegio</button>
+      </div>
     `;
+  },
+
+  async guardarColegioComision() {
+    const ars = parseFloat(document.getElementById('cf-colegio-ars')?.value);
+    const usd = parseFloat(document.getElementById('cf-colegio-usd')?.value);
+    const ok = x => Number.isFinite(x) && x >= 0 && x < 100;
+    if (!ok(ars) || !ok(usd)) { toast('Los porcentajes tienen que ser números entre 0 y 99,99.'); return; }
+    const guardado = await DB.guardarColegioComision(ars, usd);
+    toast(guardado
+      ? `Comisión del Colegio guardada: ${String(ars).replace('.', ',')}% en pesos · ${String(usd).replace('.', ',')}% en dólares.`
+      : '⚠️ No se pudo guardar la comisión. Probá de nuevo.');
   },
 
   async guardarCotizaciones() {

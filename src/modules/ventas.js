@@ -138,7 +138,7 @@ const Ventas = {
     // Reportes.calcular (peso 0: sin precios no hay con qué repartir), también si todos los ítems son del rubro.
     if (sel.length === todos.length && W > 0) return v;
     const parte = W > 0 ? Ws / W : 0;
-    return { ...v, items: sel, pagos: (v.pagos || []).map(p => ({ ...p, monto: p.monto * parte })),
+    return { ...v, items: sel, pagos: (v.pagos || []).map(p => ({ ...p, monto: p.monto * parte, comisionUsd: (Number(p.comisionUsd) || 0) * parte })),
       tradeIn: v.tradeIn ? { ...v.tradeIn, valor: (v.tradeIn.valor || 0) * parte } : v.tradeIn,
       costoCanal: this.resultadoVenta(v).costoCanal * parte, meliCotizacion: null, parteRubro: parte };
   },
@@ -154,8 +154,9 @@ const Ventas = {
     const p = vr.parteRubro;
     const total = vr.items.reduce((a, i) => a + i.precio, 0), costo = vr.items.reduce((a, i) => a + (i.costo || 0), 0);
     const margenBruto = total - costo, canal = full.costoCanal * p, quebranto = full.quebranto * p, diferencial = full.diferencial * p;
-    const margenComercial = margenBruto - canal - quebranto;
-    return { ...full, total, costo, cobrado: full.cobrado * p, margenBruto, diferencial, quebranto, pendiente: full.pendiente * p,
+    const comisionColegio = (full.comisionColegio || 0) * p;
+    const margenComercial = margenBruto - canal - quebranto - comisionColegio;
+    return { ...full, total, costo, cobrado: full.cobrado * p, margenBruto, diferencial, quebranto, pendiente: full.pendiente * p, comisionColegio,
       costoCanal: canal, costoCanalReal: full.costoCanalReal * p, canalEstimado: full.canalEstimado === null ? null : full.canalEstimado * p,
       margenComercial, margenReal: margenComercial + diferencial };
   },
@@ -249,9 +250,13 @@ const Ventas = {
     const pendiente   = (cerrada || esMeli) ? 0 : faltante;
     // margenComercial = lo que deja la venta en sí (sin recargos de tarjeta). TODOS los
     // que antes calculaban `margenBruto − quebranto` por su cuenta usan este.
-    const margenComercial = margenBruto - costoCanal - quebranto;
+    // Comisión del Colegio de Ingenieros (USD): la absorbe Franco. El bruto ya cuenta como
+    // cobrado (la deuda del cliente baja por lo que transfirió), pero la comisión es plata
+    // que nunca llega a la caja → resta de la ganancia de la venta.
+    const comisionColegio = (v.pagos || []).reduce((a, p) => a + (p.esColegio ? (Number(p.comisionUsd) || 0) : 0), 0);
+    const margenComercial = margenBruto - costoCanal - quebranto - comisionColegio;
     return {
-      total, costo, cobrado, margenBruto, diferencial, quebranto, pendiente, costoCanal, costoCanalReal, canalEstimado, margenComercial, esMeli,
+      total, costo, cobrado, margenBruto, diferencial, quebranto, pendiente, costoCanal, costoCanalReal, canalEstimado, margenComercial, esMeli, comisionColegio,
       margenReal: margenComercial + diferencial,
     };
   },
@@ -322,7 +327,7 @@ const Ventas = {
         'Costo': n(costoFila), 'Ganancia bruta': n(subtotal - costoFila),
         'Diferencial tarjeta': n(r.diferencial), 'Costo del canal': n(r.costoCanal),
         'Canal': rFull.costoCanalReal > 0 ? 'Real' : (rFull.canalEstimado !== null ? 'Estimado' : ''), 'Sin cobrar': n(r.quebranto),
-        'Pendiente': n(r.pendiente), 'Ganancia real': n(r.margenReal),
+        'Comisión Colegio': n(r.comisionColegio), 'Pendiente': n(r.pendiente), 'Ganancia real': n(r.margenReal),
       });
 
       disp.forEach(i => {
@@ -356,9 +361,11 @@ const Ventas = {
           'Venta': v.id, 'Fecha': v.fecha, 'Cliente': v.cliente,
           'Caja': p.persona || '', 'Bolsillo': p.bolsillo || '',
           'Monto USD': n(p.monto),
-          'Monto en caja': esARS && cotiz ? n(p.monto * cotiz) : n(p.monto),
+          // En un cobro por el Colegio, a la caja entró el NETO (sin la comisión)
+          'Monto en caja': p.esColegio && p.netoCaja != null ? n(p.netoCaja) : (esARS && cotiz ? n(p.monto * cotiz) : n(p.monto)),
           'Cotización': esARS ? (cotiz || '') : '',
           'Tarjeta': p.esTarjeta ? 'Sí' : '',
+          'Colegio de Ingenieros': p.esColegio ? `Sí · comisión ${String(p.comisionPct).replace('.', ',')}%` : '',
           'Diferencial ARS': n(p.diferencialArs || 0),
         });
       });
@@ -372,7 +379,7 @@ const Ventas = {
       'SUBTOTAL': tot('SUBTOTAL'), 'Trade-in': tot('Trade-in'), 'Total pagos': tot('Total pagos'),
       'Total cobrado': tot('Total cobrado'), 'Saldo': tot('Saldo'), 'Costo': tot('Costo'),
       'Ganancia bruta': tot('Ganancia bruta'), 'Diferencial tarjeta': tot('Diferencial tarjeta'),
-      'Costo del canal': tot('Costo del canal'), 'Canal': '', 'Sin cobrar': tot('Sin cobrar'), 'Pendiente': tot('Pendiente'), 'Ganancia real': tot('Ganancia real'),
+      'Costo del canal': tot('Costo del canal'), 'Canal': '', 'Sin cobrar': tot('Sin cobrar'), 'Comisión Colegio': tot('Comisión Colegio'), 'Pendiente': tot('Pendiente'), 'Ganancia real': tot('Ganancia real'),
     });
 
     // ── Diferencial de tipo de cambio del mismo período (operaciones de cueva)
@@ -458,7 +465,8 @@ const Ventas = {
     const porCobrar    = res.reduce((s,r) => s + r.pendiente, 0);
     // Margen real = lo comercial menos lo que quedó sin cobrar en ventas cerradas
     const costoCanal   = res.reduce((s,r) => s + r.costoCanal, 0);
-    const margenReal   = margenBruto - quebranto - costoCanal;
+    const comisionColegio = res.reduce((s,r) => s + (r.comisionColegio || 0), 0);
+    const margenReal   = margenBruto - quebranto - costoCanal - comisionColegio;
     const margenXEquipo = ventas.length ? margenReal / ventas.length : 0;
     const rentabilidad = volumen > 0 ? (margenReal / volumen * 100) : 0;
     const ticketProm = ventas.length ? volumen / ventas.length : 0;
@@ -491,7 +499,7 @@ const Ventas = {
       { label:'Unidades vendidas',         val:String(unidades),            sub:`${ventas.length} transacciones`,                   color:'var(--blue)' },
       { label:'Regalado en el período',    val:State.fmtUSD(valorRegalado), sub:itemsRegalo.length ? `${itemsRegalo.length} ítem(s) regalado(s)` : 'Sin regalos en el período', color:valorRegalado>0?'var(--purple)':'var(--text-secondary)' },
       { label:'Margen por venta',          val:State.fmtUSD(margenXEquipo), sub:'Margen real ÷ cantidad de ventas',                color:margenXEquipo>=0?'var(--green)':'var(--red)' },
-      { label:'Margen real (ventas)',       val:State.fmtUSD(margenReal),    sub:quebranto>0?`Precio − costo − ${State.fmtUSD(quebranto)} sin cobrar`:'Precio venta − costo', color:margenReal>=0?'var(--green)':'var(--red)' },
+      { label:'Margen real (ventas)',       val:State.fmtUSD(margenReal),    sub:(quebranto>0||comisionColegio>0)?`Precio − costo${quebranto>0?` − ${State.fmtUSD(quebranto)} sin cobrar`:''}${comisionColegio>0?` − ${State.fmtUSD(comisionColegio)} comisión Colegio`:''}`:'Precio venta − costo', color:margenReal>=0?'var(--green)':'var(--red)' },
       { label:'Diferencial tarjeta',        val:State.fmtUSD(diferencial),  sub:'Ganancia por recargo posnet',                     color:'var(--purple)' },
       { label:'Sin cobrar (cerradas)',      val:State.fmtUSD(quebranto),    sub:'Ya descontado del margen real',                   color:quebranto>0?'var(--red)':'var(--text-secondary)' },
       { label:'Por cobrar (abiertas)',      val:State.fmtUSD(porCobrar),    sub:'Financiado — todavía no descontado',              color:porCobrar>0?'var(--amber)':'var(--text-secondary)' },
@@ -1569,7 +1577,7 @@ const Ventas = {
         const bg = esVuelto ? 'rgba(255,149,0,0.08)' : 'var(--bg-secondary)';
         const prefijo = esVuelto ? `<span style="color:var(--amber);font-weight:700;margin-right:4px">↩ Vuelto</span>` : '';
         return `<div style="display:flex;justify-content:space-between;align-items:center;padding:7px 10px;background:${bg};border-radius:8px;margin-bottom:5px;font-size:12px${esVuelto?';border:1px dashed var(--amber)':''}">
-          <span>${prefijo}${p.persona} — ${p.bolsillo} — ${textoMonto}${p.esTarjeta?` <span class="badge b-purple" style="font-size:9px">Tarjeta +$${(p.diferencialArs||0).toLocaleString('es-AR')}</span>`:''}</span>
+          <span>${prefijo}${p.persona} — ${p.bolsillo} — ${textoMonto}${p.esTarjeta?` <span class="badge b-purple" style="font-size:9px">Tarjeta +$${(p.diferencialArs||0).toLocaleString('es-AR')}</span>`:''}${p.esColegio ? ` <span class="badge b-blue" style="font-size:9px">Colegio · comisión ${String(p.comisionPct).replace('.', ',')}% · te llegan ${esARS ? State.fmtARS(p.netoCaja) : State.fmtUSD(p.netoCaja)}</span>` : ''}</span>
           <button onclick="Ventas.removePago(${idx})" title="Quitar" style="background:none;border:none;cursor:pointer;font-size:17px;padding:2px 4px;border-radius:5px;opacity:0.75;flex-shrink:0;line-height:1" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=0.75">🗑️</button>
         </div>`;
       }).join('')}
@@ -1586,6 +1594,7 @@ const Ventas = {
         </select>
         <select id="vf-pago-bolsillo" onchange="Ventas.toggleTarjetaWrap();Ventas.actualizarLabelMonto()" style="${this._sel()}">
           <option>ARS cash</option><option>ARS transferencia</option><option>USD cash</option><option>USD transferencia</option><option>USDT</option>
+          <option value="__colegio_ars">Colegio de Ingenieros — pesos</option><option value="__colegio_usd">Colegio de Ingenieros — dólares</option>
         </select>
       </div>
       <div style="margin-bottom:4px">
@@ -1605,6 +1614,7 @@ const Ventas = {
         <input type="number" id="vf-cotiz-ars" value="${State.refBlue}" oninput="Ventas.actualizarLabelMonto()" style="width:100%;font-size:13px;font-weight:600;padding:7px 10px;border:1px solid var(--border-strong);border-radius:8px" inputmode="decimal">
       </div>
       <div id="vf-pago-equiv" style="font-size:11px;color:var(--text-secondary);margin-bottom:4px;min-height:16px"></div>
+      <div id="vf-colegio-preview" style="display:none;background:var(--bg-secondary);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:8px;font-size:14px;line-height:1.8"></div>
       <div id="vf-pago-vuelto" style="display:none;background:rgba(255,149,0,0.07);border:1px dashed var(--amber);border-radius:10px;padding:10px 12px;margin-bottom:8px;font-size:12px">
         <div style="display:flex;align-items:center;gap:8px;color:var(--amber);margin-bottom:0" id="vf-vuelto-info"></div>
         <div id="vf-vuelto-panel" style="display:none;margin-top:10px;padding-top:10px;border-top:1px dashed rgba(255,149,0,0.3);display:none">
@@ -1655,13 +1665,24 @@ const Ventas = {
     const inp = document.getElementById('vf-cotiz-ars');
     if (inp) { inp.value = val; this.actualizarLabelMonto(); }
   },
+  // «Colegio de Ingenieros» vive como dos opciones más del selector de caja: sus valores empiezan con __colegio_. La caja real a la que entra la define State.COLEGIO_CAJAS.
+  _colegioSel(valor) {
+    const v = String(valor || '');
+    if (v !== '__colegio_ars' && v !== '__colegio_usd') return null;
+    const esARS = v === '__colegio_ars';
+    return { esARS, ...State.COLEGIO_CAJAS[esARS ? 'ars' : 'usd'] };
+  },
   toggleTarjetaWrap() {
-    const bolsillo = document.getElementById('vf-pago-bolsillo')?.value || '';
+    const crudo = document.getElementById('vf-pago-bolsillo')?.value || '';
+    const colegio = this._colegioSel(crudo);
+    const bolsillo = colegio ? colegio.bolsillo : crudo;
     const wrap = document.getElementById('vf-tarjeta-check-wrap');
     const cotizWrap = document.getElementById('vf-cotiz-ars-wrap');
     const esARS = bolsillo.startsWith('ARS');
-    const esTransferencia = bolsillo.includes('transferencia');
+    const esTransferencia = bolsillo.includes('transferencia') && !colegio;      // el cobro por el Colegio no es con tarjeta
     if (cotizWrap) cotizWrap.style.display = esARS ? 'block' : 'none';
+    const personaSel = document.getElementById('vf-pago-persona');
+    if (personaSel) personaSel.style.display = colegio ? 'none' : '';              // la persona la define el Colegio (Franco en pesos, la caja del Colegio en dólares)
     if (!wrap) return;
     wrap.style.display = esTransferencia ? 'flex' : 'none';
     if (!esTransferencia) {
@@ -1707,16 +1728,36 @@ const Ventas = {
       preview.innerHTML = filas + `<div style="font-size:11px;color:var(--purple);padding-top:4px">Cubre exacto el precio de lista, sin diferencial.</div>`;
     }
   },
+  // Recuadro «Cliente paga X · te llegan Y · comisión Z» del cobro por el Colegio (se ve ANTES de agregar el pago).
+  _colegioPreviewHTML(ingresado, esARS, cotiz) {
+    const fmt = (x) => esARS ? State.fmtARS(x) : State.fmtUSD(x);
+    const c = State.COLEGIO_CAJAS[esARS ? 'ars' : 'usd'];
+    const pct = State.colegioPct(esARS);
+    const r = State.pagoColegio({ ingresado, esARS, cotiz, pct });
+    const pctTxt = String(pct).replace('.', ',');
+    return `
+      <div style="display:flex;justify-content:space-between"><span style="color:var(--text-secondary)">Cliente paga</span><b>${fmt(r.brutoEnBolsillo)}</b></div>
+      <div style="display:flex;justify-content:space-between"><span style="color:var(--text-secondary)">Comisión del Colegio (${pctTxt}%)</span><span>− ${fmt(r.comisionEnBolsillo)}</span></div>
+      <div style="display:flex;justify-content:space-between;border-top:1px solid var(--border);margin-top:4px;padding-top:4px"><b>Te llegan</b><b>${fmt(r.netoCaja)}</b></div>
+      <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;line-height:1.4">Entran a ${State.esc(c.persona)} · ${State.esc(c.bolsillo)}. La comisión la absorbés vos: la deuda del cliente baja por ${fmt(r.brutoEnBolsillo)}${esARS ? ` (${State.fmtUSD(r.monto)})` : ''}.</div>`;
+  },
   actualizarLabelMonto() {
-    const bolsillo = document.getElementById('vf-pago-bolsillo')?.value || '';
+    const crudo    = document.getElementById('vf-pago-bolsillo')?.value || '';
+    const colegio  = this._colegioSel(crudo);
+    const bolsillo = colegio ? colegio.bolsillo : crudo;
     const label    = document.getElementById('vf-pago-monto-label');
     const equiv    = document.getElementById('vf-pago-equiv');
     const input    = document.getElementById('vf-pago-monto');
     const vueltoEl = document.getElementById('vf-pago-vuelto');
     const esARS    = bolsillo.startsWith('ARS');
     const cotiz    = parseFloat(document.getElementById('vf-cotiz-ars')?.value) || State.refBlue;
-    if (label) label.textContent = esARS ? `Monto en ARS` : 'Monto en USD';
+    if (label) label.textContent = colegio ? `Lo que transfirió el cliente (${esARS ? 'ARS' : 'USD'})` : (esARS ? `Monto en ARS` : 'Monto en USD');
     const val = parseFloat(input?.value) || 0;
+    const prev = document.getElementById('vf-colegio-preview');
+    if (prev) {
+      prev.style.display = colegio && val > 0 ? 'block' : 'none';
+      prev.innerHTML = colegio && val > 0 ? this._colegioPreviewHTML(val, esARS, cotiz) : '';
+    }
     if (equiv && input) {
       equiv.textContent = esARS && val > 0 ? `≈ USD ${(val / cotiz).toFixed(2)} (cotiz: $${cotiz.toLocaleString('es-AR')})` : '';
     }
@@ -1784,7 +1825,37 @@ const Ventas = {
     } else if (equiv) equiv.textContent = '';
   },
 
+  // Lee el recuadro «Dar vuelto» del formulario de pagos. null = sin vuelto; { error } = datos incompletos; si no, el movimiento del vuelto.
+  _leerVueltoForm() {
+    if (!document.getElementById('vf-vuelto-check')?.checked) return null;
+    const vPersona   = document.getElementById('vf-vuelto-persona')?.value;
+    const vBolsillo  = document.getElementById('vf-vuelto-bolsillo')?.value;
+    const vMontoRaw  = parseFloat(document.getElementById('vf-vuelto-monto')?.value) || 0;
+    const vEsARS     = vBolsillo?.startsWith('ARS');
+    const vCotiz     = parseFloat(document.getElementById('vf-cotiz-ars')?.value) || State.refBlue;
+    const vMontoUSD  = vEsARS ? vMontoRaw / (vCotiz || 1) : vMontoRaw;
+    if (!vPersona || !vBolsillo || !vMontoRaw) return { error: true };
+    return { persona: vPersona, bolsillo: vBolsillo, monto: -vMontoUSD, esVuelto: true, diferencialArs: 0, cotizacionDiferencial: vEsARS ? vCotiz : null };
+  },
+
   addPago() {
+    // Cobro vía Colegio de Ingenieros: el pago cuenta por el BRUTO y la caja recibe el NETO (ver State.pagoColegio).
+    const colegio = this._colegioSel(document.getElementById('vf-pago-bolsillo').value);
+    if (colegio) {
+      const ingresado = parseFloat(document.getElementById('vf-pago-monto').value) || 0;
+      const cotizC = parseFloat(document.getElementById('vf-cotiz-ars')?.value) || State.refBlue;
+      if (!(ingresado > 0)) { toast('Ingresá lo que transfirió el cliente.'); return; }
+      if (colegio.esARS && !(cotizC > 0)) { toast('Ingresá una cotización válida.'); return; }
+      if (!(State.personas || []).includes(colegio.persona)) { toast(`No existe la caja «${colegio.persona}»: creala en Cajas antes de cobrar por el Colegio.`); return; }
+      // Si el cliente transfirió de más y se marcó «Dar vuelto», el vuelto se registra igual que en cualquier otro cobro.
+      const vueltoC = this._leerVueltoForm();
+      if (vueltoC && vueltoC.error) { toast('Completá los datos del vuelto.', 'error'); return; }
+      this.draft.pagos.push(State.pagoColegio({ ingresado, esARS: colegio.esARS, cotiz: cotizC }));
+      if (vueltoC) this.draft.pagos.push(vueltoC);
+      document.getElementById('venta-step-body').innerHTML = this.stepPagos();
+      this.guardarBorrador();
+      return;
+    }
     const persona = document.getElementById('vf-pago-persona').value;
     const bolsillo = document.getElementById('vf-pago-bolsillo').value;
     const esTarjeta = document.getElementById('vf-es-tarjeta')?.checked || false;
@@ -1807,20 +1878,8 @@ const Ventas = {
     if (!monto) { toast('Ingresá un monto.'); return; }
 
     // Verificar si hay vuelto a registrar
-    const darVuelto = document.getElementById('vf-vuelto-check')?.checked;
-    let vueltoExtra = null;
-    if (darVuelto) {
-      const vPersona   = document.getElementById('vf-vuelto-persona')?.value;
-      const vBolsillo  = document.getElementById('vf-vuelto-bolsillo')?.value;
-      const vMontoRaw  = parseFloat(document.getElementById('vf-vuelto-monto')?.value) || 0;
-      const vEsARS     = vBolsillo?.startsWith('ARS');
-      const vCotiz     = parseFloat(document.getElementById('vf-cotiz-ars')?.value) || State.refBlue;
-      const vMontoUSD  = vEsARS ? vMontoRaw / (vCotiz || 1) : vMontoRaw;
-      if (!vPersona || !vBolsillo || !vMontoRaw) {
-        toast('Completá los datos del vuelto.', 'error'); return;
-      }
-      vueltoExtra = { persona: vPersona, bolsillo: vBolsillo, monto: -vMontoUSD, esVuelto: true, diferencialArs: 0, cotizacionDiferencial: vEsARS ? vCotiz : null };
-    }
+    const vueltoExtra = this._leerVueltoForm();
+    if (vueltoExtra && vueltoExtra.error) { toast('Completá los datos del vuelto.', 'error'); return; }
 
     this.draft.pagos.push({ persona, bolsillo, monto, esTarjeta, diferencialArs, cotizacionDiferencial });
     if (vueltoExtra) this.draft.pagos.push(vueltoExtra);
@@ -1886,7 +1945,7 @@ const Ventas = {
       </div>
       <div style="margin-bottom:14px"><b>Pagos</b>
         ${d.tradeIn?.valor > 0 ? `<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;color:var(--green)">🔄 Trade-In: ${d.tradeIn.modelo||'Equipo'}<span style="font-weight:600">${State.fmtUSD(d.tradeIn.valor)}</span></div>` : ''}
-        ${d.pagos.map(p=>`<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0">${p.persona} — ${p.bolsillo}${p.esTarjeta?' <span class="badge b-purple" style="font-size:9px">Tarjeta</span>':''}<span>${State.fmtUSD(p.monto)}</span></div>`).join('')}
+        ${d.pagos.map(p=>`<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0">${p.persona} — ${p.bolsillo}${p.esTarjeta?' <span class="badge b-purple" style="font-size:9px">Tarjeta</span>':''}${p.esColegio?` <span class="badge b-blue" style="font-size:9px">Colegio · comisión ${String(p.comisionPct).replace('.', ',')}%</span>`:''}<span>${State.fmtUSD(p.monto)}</span></div>`).join('')}
         ${d.deudaVenta ? `<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;color:var(--amber)">📋 Deuda a plazos (${d.deudaVenta.descripcion})<span style="font-weight:600">${State.fmtUSD(d.deudaVenta.monto)}</span></div>` : ''}
       </div>
       ${(()=>{
@@ -2049,14 +2108,20 @@ const Ventas = {
     // no entra a su caja, los demás se deshacen solos. Antes el resultado se
     // descartaba: un cobro rechazado se "revertía" después igual, y la caja
     // perdía una plata que nunca había recibido.
-    const cobrosCaja = d.pagos.map(p => {
-      let montoEnBolsillo = p.monto;
-      if (p.bolsillo.startsWith('ARS')) montoEnBolsillo = p.monto * (p.cotizacionDiferencial || State.refBlue);
-      // A centavos UNA vez: el cobro y su reverso (si la venta no se guarda) usan el
-      // mismo valor, así el reverso devuelve exactamente lo que entró.
-      return { persona: p.persona, bolsillo: p.bolsillo, delta: State.cent(montoEnBolsillo),
-               ref: { tipo: 'venta', descripcion: `Cobro de venta a ${d.cliente}` } };
-    });
+    // Un solo criterio de "cuánto entró a la caja" (el mismo que usa el reverso al anular):
+    // _montoCajaDePago. En un pago del Colegio de Ingenieros es el NETO (sin comisión).
+    let cobrosCaja;
+    try {
+      cobrosCaja = d.pagos.map(p => {
+        let montoEnBolsillo = p.monto;
+        if (p.esColegio) montoEnBolsillo = this._montoCajaDePago(p);
+        else if (p.bolsillo.startsWith('ARS')) montoEnBolsillo = p.monto * (p.cotizacionDiferencial || State.refBlue);
+        // A centavos UNA vez: el cobro y su reverso (si la venta no se guarda) usan el
+        // mismo valor, así el reverso devuelve exactamente lo que entró.
+        return { persona: p.persona, bolsillo: p.bolsillo, delta: State.cent(montoEnBolsillo),
+                 ref: { tipo: 'venta', descripcion: `Cobro de venta a ${d.cliente}` } };
+      });
+    } catch (e) { toast('⚠️ ' + e.message); return; }
     const cajaOk = await State.moverVarias(cobrosCaja);
 
     // Guardar la venta en Supabase (solo si la plata ya está en las cajas)
@@ -2121,7 +2186,8 @@ const Ventas = {
 
     const venta = {
       id: ventaId, fecha: 'Hoy', cliente: d.cliente, vendedor: d.vendedor,
-      items: d.items, pagos: d.pagos.map(p => ({ id: p.id || null, caja: `${p.persona}-${p.bolsillo}`, monto: p.monto, persona: p.persona, bolsillo: p.bolsillo, esTarjeta: !!p.esTarjeta, diferencialArs: p.diferencialArs || 0, cotizacionDiferencial: p.cotizacionDiferencial || null })),
+      items: d.items, pagos: d.pagos.map(p => ({ id: p.id || null, caja: `${p.persona}-${p.bolsillo}`, monto: p.monto, persona: p.persona, bolsillo: p.bolsillo, esTarjeta: !!p.esTarjeta, diferencialArs: p.diferencialArs || 0, cotizacionDiferencial: p.cotizacionDiferencial || null,
+        ...(p.esColegio ? { esColegio: true, comisionPct: p.comisionPct, comisionUsd: p.comisionUsd, netoCaja: p.netoCaja } : {}) })),
       estado, tradeIn: d.tradeIn, stockMovs, tradeInStockId: savedTradeInId
     };
     State.ventas.unshift(venta);
@@ -3055,6 +3121,7 @@ const Ventas = {
               <label style="font-size:11px;color:var(--text-secondary);display:block;margin-bottom:4px">Forma de pago</label>
               <select id="cobro-bolsillo" onchange="Ventas._cobroRefrescar()" style="width:100%;font-size:13px;padding:8px 10px;background:var(--bg-secondary);border:1px solid var(--border-strong);border-radius:8px;color:var(--text)">
                 <option>ARS cash</option><option>ARS transferencia</option><option>USD cash</option><option>USD transferencia</option><option>USDT</option>
+                <option value="__colegio_ars">Colegio de Ingenieros · pesos</option><option value="__colegio_usd">Colegio de Ingenieros · dólares</option>
               </select>
             </div>
           </div>
@@ -3097,12 +3164,14 @@ const Ventas = {
   // ARS, dólares si no. Antes solo aceptaba dólares y no se podía registrar una
   // transferencia en pesos sin hacer la cuenta a mano.
   _cobroDatos() {
-    const bolsillo = document.getElementById('cobro-bolsillo')?.value || '';
+    const crudo = document.getElementById('cobro-bolsillo')?.value || '';
+    const colegio = this._colegioSel(crudo);          // «Colegio de Ingenieros»: la caja la define State.COLEGIO_CAJAS
+    const bolsillo = colegio ? colegio.bolsillo : crudo;
     const esARS = bolsillo.startsWith('ARS');
     const cotiz = parseFloat(document.getElementById('cobro-cotiz')?.value) || State.refBlue;
     const ingresado = parseFloat(document.getElementById('cobro-monto')?.value) || 0;
     const montoUSD = esARS ? (cotiz > 0 ? ingresado / cotiz : 0) : ingresado;
-    return { bolsillo, esARS, cotiz, ingresado, montoUSD };
+    return { bolsillo, esARS, cotiz, ingresado, montoUSD, colegio };
   },
 
   _cobroSetCotiz(v) {
@@ -3120,11 +3189,13 @@ const Ventas = {
   },
 
   _cobroRefrescar() {
-    const { esARS, cotiz, ingresado, montoUSD } = this._cobroDatos();
+    const { esARS, cotiz, ingresado, montoUSD, colegio } = this._cobroDatos();
     const wrap = document.getElementById('cobro-cotiz-wrap');
     if (wrap) wrap.style.display = esARS ? 'block' : 'none';
+    const perSel = document.getElementById('cobro-persona');
+    if (perSel) perSel.disabled = !!colegio;     // la caja la define el Colegio
     const lbl = document.getElementById('cobro-monto-label');
-    if (lbl) lbl.textContent = esARS ? 'Monto en PESOS que entra a la caja' : 'Monto en USD';
+    if (lbl) lbl.textContent = colegio ? `Lo que transfirió el cliente (${esARS ? 'ARS' : 'USD'})` : (esARS ? 'Monto en PESOS que entra a la caja' : 'Monto en USD');
     const btn = document.getElementById('cobro-btn-saldo');
     const saldo = this._cobroSaldoUSD || 0;
     if (btn) btn.textContent = esARS
@@ -3137,7 +3208,9 @@ const Ventas = {
       ? 'Ingresá los pesos que recibís. Se convierten a dólares con la cotización de arriba.'
       : 'Ingresá el monto en dólares.'; return; }
     const restante = saldo - montoUSD;
-    const detalle = esARS
+    const detalle = colegio
+      ? this._colegioPreviewHTML(ingresado, esARS, cotiz)
+      : esARS
       ? `Entran <b>${State.fmtARS(ingresado)}</b> = <b>${State.fmtUSD(montoUSD)}</b> a cuenta de la venta.`
       : `Entran <b>${State.fmtUSD(montoUSD)}</b> a la caja.`;
     const cierre = restante <= 0.005
@@ -3148,27 +3221,36 @@ const Ventas = {
 
   async submitCobro(id) {
     if (this._bloquearMeli(State.ventas.find(x => x.id === id))) return;
-    const { esARS, cotiz, ingresado, montoUSD } = this._cobroDatos();
+    const { esARS, cotiz, ingresado, montoUSD, colegio } = this._cobroDatos();
     if (!ingresado) { toast('Ingresá un monto.'); return; }
     if (esARS && cotiz <= 0) { toast('Ingresá una cotización válida.'); return; }
     const monto = +montoUSD.toFixed(2);   // en la venta los pagos van en USD
     if (!monto) { toast('El monto convertido da cero. Revisá la cotización.'); return; }
-    const persona  = document.getElementById('cobro-persona')?.value;
-    const bolsillo = document.getElementById('cobro-bolsillo')?.value;
     const v = State.ventas.find(x => x.id === id);
     if (!v) { toast('Error: venta no encontrada.'); return; }
+    let persona  = document.getElementById('cobro-persona')?.value;
+    let bolsillo = document.getElementById('cobro-bolsillo')?.value;
+    let pago;
+    if (colegio) {
+      // Cobro vía Colegio de Ingenieros: el bruto baja la deuda, a la caja entra el neto.
+      pago = State.pagoColegio({ ingresado, esARS, cotiz, pct: State.colegioPct(esARS) });
+      persona = pago.persona; bolsillo = pago.bolsillo;
+      pago.monto = monto;                          // en USD, a centavos, igual que el resto de los cobros
+      pago.caja = `${persona}-${bolsillo}`;
+    } else {
+      // Guardar la cotización usada: es lo que permite revertir el cobro por el
+      // mismo importe aunque el blue haya cambiado.
+      pago = {
+        persona, bolsillo, monto, caja: `${persona}-${bolsillo}`,
+        esTarjeta: false, diferencialArs: 0,
+        cotizacionDiferencial: esARS ? cotiz : null,
+      };
+    }
     document.getElementById('cobro-overlay')?.remove();
-    // Guardar la cotización usada: es lo que permite revertir el cobro por el
-    // mismo importe aunque el blue haya cambiado.
-    const pago = {
-      persona, bolsillo, monto, caja: `${persona}-${bolsillo}`,
-      esTarjeta: false, diferencialArs: 0,
-      cotizacionDiferencial: esARS ? cotiz : null,
-    };
     // A la caja en pesos entra exactamente lo que se tipeó, sin re-redondeos.
     // Primero la plata y SOLO si entró se registra el pago: antes el pago se
     // anotaba (y la venta podía cerrarse) sin esperar a que la caja lo aceptara.
-    const montoEnBolsillo = State.cent(esARS ? ingresado : monto);
+    const montoEnBolsillo = colegio ? State.cent(pago.netoCaja) : State.cent(esARS ? ingresado : monto);
     const entro = await State.acreditarCaja(persona, bolsillo, montoEnBolsillo,
       { tipo: 'venta', referencia: id, descripcion: `Cobro adicional de la venta #${id}` });
     if (!entro) return;   // State ya avisó; el cobro NO se registró
@@ -3232,6 +3314,12 @@ const Ventas = {
   // los tres caminos de reverso (eliminar pago, anular venta y Cajas): como
   // comparten la clave eliminar-pago-<id>, tienen que pedir exactamente lo mismo.
   _montoCajaDePago(p) {
+    // Cobro vía Colegio de Ingenieros: a la caja entró el NETO (lo que pagó el cliente menos la comisión), que se guarda tal cual en el pago:
+    // anular o eliminar devuelve exactamente eso. Un pago del Colegio sin su neto no se puede revertir a ciegas con el bruto.
+    if (p.esColegio) {
+      if (p.netoCaja == null || !Number.isFinite(Number(p.netoCaja))) throw new Error('Un pago del Colegio de Ingenieros no tiene guardado lo que entró a la caja (neto): no se puede devolver. Revisalo desde Cajas.');
+      return State.cent(p.netoCaja);
+    }
     const base = p.bolsillo?.startsWith('ARS') ? p.monto * (p.cotizacionDiferencial || State.refBlue) : p.monto;
     return State.cent(base);
   },
@@ -3246,7 +3334,7 @@ const Ventas = {
     // dejaba la plata en la caja sin ningún pago que la explique).
     let montoEnBolsillo = 0;
     if (pago) {
-      montoEnBolsillo = this._montoCajaDePago(pago);
+      try { montoEnBolsillo = this._montoCajaDePago(pago); } catch (e) { toast('⚠️ ' + e.message); return; }
       // Clave ESTABLE: si después falla el borrado del registro y se repite la
       // acción (incluso tras recargar), la base reconoce el débito ya hecho y no
       // saca la plata dos veces. Por eso acá NO se compensa: se reintenta.
@@ -3295,10 +3383,14 @@ const Ventas = {
       toast('Esta venta tiene un pago sin identificar (recién cargado): recargá la página y volvé a anularla.');
       return;
     }
-    const okCajas = await State.moverVarias(v.pagos.map(p => {
-      return { persona: p.persona, bolsillo: p.bolsillo, delta: -this._montoCajaDePago(p),
-               ref: { clave: `eliminar-pago-${p.id}`, tipo: 'venta_anulada', referencia: id, descripcion: `Se anuló la venta #${id}` } };
-    }), { atomico: false });
+    let reversos;
+    try {
+      reversos = v.pagos.map(p => {
+        return { persona: p.persona, bolsillo: p.bolsillo, delta: -this._montoCajaDePago(p),
+                 ref: { clave: `eliminar-pago-${p.id}`, tipo: 'venta_anulada', referencia: id, descripcion: `Se anuló la venta #${id}` } };
+      });
+    } catch (e) { toast('⚠️ ' + e.message); return; }
+    const okCajas = await State.moverVarias(reversos, { atomico: false });
     if (!okCajas) { toast('La venta NO se anuló del todo: no se pudo devolver la plata de alguna caja. Volvé a tocar «Anular»: lo que ya se devolvió no se repite.'); return; }
     // PUNTO SIN RETORNO: con la plata ya devuelta se borra la venta enseguida,
     // antes de tocar el stock (que sí se repetiría si hubiera que volver a

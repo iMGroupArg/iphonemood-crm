@@ -167,7 +167,10 @@ const DB = {
       pagosPorVenta[p.venta_id].push({
         id: p.id, caja: `${persona}-${p.bolsillo}`, monto: Number(p.monto), persona, bolsillo: p.bolsillo,
         esTarjeta: !!p.es_tarjeta, diferencialArs: Number(p.diferencial_ars) || 0,
-        cotizacionDiferencial: p.cotizacion_diferencial ? Number(p.cotizacion_diferencial) : null
+        cotizacionDiferencial: p.cotizacion_diferencial ? Number(p.cotizacion_diferencial) : null,
+        // Cobro vía Colegio de Ingenieros (script 40): `monto` es el BRUTO que pagó el cliente; a la caja entró `netoCaja`.
+        esColegio: !!p.es_colegio, comisionPct: p.comision_pct != null ? Number(p.comision_pct) : null,
+        comisionUsd: p.comision_usd != null ? Number(p.comision_usd) : 0, netoCaja: p.neto_caja != null ? Number(p.neto_caja) : null
       });
     });
     // Las ventas ANULADAS (hoy solo las de Mercado Libre revertidas: esas no se borran,
@@ -283,6 +286,15 @@ const DB = {
     if (cfg.ref_blue)  State.refBlue      = Number(cfg.ref_blue);
     if (cfg.ref_usdt) { State.refUsdt = Number(cfg.ref_usdt); State._refUsdtCustomizado = true; }
     if (cfg.ref_blue_compra) State.refBlueCompra = Number(cfg.ref_blue_compra);
+    // Comisión del Colegio de Ingenieros (% en pesos y en dólares): se edita en Panel; sin nada cargado valen 3,5 y 4.
+    State.colegioComision = { ...State.COLEGIO_PCT_DEFECTO };
+    if (cfg.colegio_comision) {
+      try {
+        const c = JSON.parse(cfg.colegio_comision);
+        if (c && Number.isFinite(Number(c.ars)) && Number(c.ars) >= 0 && Number(c.ars) < 100) State.colegioComision.ars = Number(c.ars);
+        if (c && Number.isFinite(Number(c.usd)) && Number(c.usd) >= 0 && Number(c.usd) < 100) State.colegioComision.usd = Number(c.usd);
+      } catch (e) { console.warn('colegio_comision con formato inválido, se usan los porcentajes de siempre:', e); }
+    }
 
     // Colores y capacidades que se fueron agregando por modelo desde el CRM,
     // sin tocar código. Extienden el catálogo fijo de stock.js: cuando sale un
@@ -1160,7 +1172,8 @@ const DB = {
     const pagosToInsert = draft.pagos.map(p => ({
       venta_id: ventaRow.id, persona_id: this.personaId(p.persona), bolsillo: p.bolsillo, monto: p.monto,
       es_tarjeta: !!p.esTarjeta, diferencial_ars: p.diferencialArs || 0,
-      cotizacion_diferencial: p.bolsillo?.startsWith('ARS') ? (p.cotizacionDiferencial || State.refBlue) : null
+      cotizacion_diferencial: p.bolsillo?.startsWith('ARS') ? (p.cotizacionDiferencial || State.refBlue) : null,
+      ...this._camposColegio(p)
     }));
     if (pagosToInsert.length) {
       const { data: pagosInserted, error: pagosErr } = await supa.from('venta_pagos').insert(pagosToInsert).select();
@@ -1211,6 +1224,18 @@ const DB = {
     return (data && data.length) ? true : 'ya_borrada';
   },
 
+  // Columnas del cobro vía Colegio de Ingenieros: SOLO viajan si el pago es del Colegio, así los demás cobros siguen funcionando aunque el script 40 todavía no se haya corrido.
+  _camposColegio(p) {
+    if (!p || !p.esColegio) return {};
+    return { es_colegio: true, comision_pct: p.comisionPct, comision_usd: p.comisionUsd, neto_caja: p.netoCaja };
+  },
+  async guardarColegioComision(ars, usd) {
+    const { error } = await supa.from('configuracion').upsert({ clave: 'colegio_comision', valor: JSON.stringify({ ars: Number(ars), usd: Number(usd) }) });
+    if (error) { console.error('No se pudo guardar la comisión del Colegio:', error); return false; }
+    State.colegioComision = { ars: Number(ars), usd: Number(usd) };
+    return true;
+  },
+
   // Guarda la cotización usada y devuelve el id del pago.
   // Sin la cotización, al revertir el cobro se usaba el blue del día de la
   // reversión y la caja quedaba descuadrada. Sin el id, el pago recién
@@ -1221,7 +1246,8 @@ const DB = {
       bolsillo: pago.bolsillo, monto: pago.monto,
       es_tarjeta: !!pago.esTarjeta, diferencial_ars: pago.diferencialArs || 0,
       cotizacion_diferencial: pago.bolsillo?.startsWith('ARS')
-        ? (pago.cotizacionDiferencial || State.refBlue) : null
+        ? (pago.cotizacionDiferencial || State.refBlue) : null,
+      ...this._camposColegio(pago)
     }).select().single();
     if (error) { console.error('No se pudo guardar el pago:', error); return null; }
     return data?.id || null;

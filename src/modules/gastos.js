@@ -590,6 +590,7 @@ const Gastos = {
     const quebrantoUSD   = res.reduce((s, r) => s + r.quebranto, 0);
     const porCobrarUSD   = res.reduce((s, r) => s + r.pendiente, 0);
     const margenUSD      = res.reduce((s, r) => s + r.margenComercial, 0);
+    const comisionColegioUSD = res.reduce((s, r) => s + (r.comisionColegio || 0), 0);   // ya restada dentro de margenComercial
     const diferencialUSD = res.reduce((s, r) => s + r.diferencial, 0);
 
     // La misma función de período que usan Ventas, Cueva y Dashboard, en vez de
@@ -608,6 +609,7 @@ const Gastos = {
       margenARS:      margenUSD * blue,
       diferencialARS: diferencialUSD * blue,
       quebrantoARS:   quebrantoUSD * blue,
+      comisionColegioARS: comisionColegioUSD * blue,
       porCobrarARS:   porCobrarUSD * blue,
       spreadCuevaARS,
       totalIngresos,
@@ -650,6 +652,7 @@ const Gastos = {
             <tr><td>Facturación (${R.ventas.length} venta(s), precio de lista)</td><td style="text-align:right">${State.fmtARS(R.facturacionARS)}</td></tr>
             <tr><td style="color:var(--red)">− Costo de los equipos vendidos</td><td style="text-align:right;color:var(--red)">−${State.fmtARS(R.costoARS)}</td></tr>
             ${R.quebrantoARS > 0 ? `<tr><td style="color:var(--red)">− Sin cobrar (ventas cerradas)</td><td style="text-align:right;color:var(--red)">−${State.fmtARS(R.quebrantoARS)}</td></tr>` : ''}
+            ${R.comisionColegioARS > 0 ? `<tr><td style="color:var(--red)">− Comisión del Colegio de Ingenieros</td><td style="text-align:right;color:var(--red)">−${State.fmtARS(R.comisionColegioARS)}</td></tr>` : ''}
             <tr style="border-top:1px solid var(--border)"><td><b>Margen de las ventas</b></td><td style="text-align:right"><b>${State.fmtARS(R.margenARS)}</b></td></tr>
             <tr><td style="color:var(--purple)">+ Diferencial de tarjeta</td><td style="text-align:right;color:var(--purple)">${State.fmtARS(R.diferencialARS)}</td></tr>
             <tr><td style="color:var(--purple)">+ Spread de cueva</td><td style="text-align:right;color:var(--purple)">${R.spreadCuevaARS >= 0 ? '' : '−'}${State.fmtARS(Math.abs(R.spreadCuevaARS))}</td></tr>

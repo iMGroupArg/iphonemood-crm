@@ -121,11 +121,13 @@ const Reportes = {
         quebranto:   r.quebranto   * peso,
         pendiente:   r.pendiente   * peso,
         costoCanal:  r.costoCanal  * peso,
+        comisionColegio: (r.comisionColegio || 0) * peso,
       };
     });
     const gananciaBruta = res.reduce((s, r) => s + r.margenBruto, 0);
     const sinCobrar     = res.reduce((s, r) => s + r.quebranto, 0);
     const costoCanal    = res.reduce((s, r) => s + (r.costoCanal || 0), 0);
+    const comisionColegio = res.reduce((s, r) => s + (r.comisionColegio || 0), 0);
     const porCobrar     = res.reduce((s, r) => s + r.pendiente, 0);
     const difTarjeta    = res.reduce((s, r) => s + r.diferencial, 0);
 
@@ -143,13 +145,13 @@ const Reportes = {
 
     const rentabilidad  = volumen > 0 ? (gananciaBruta / volumen) * 100 : 0;
     const ticketProm    = unidades > 0 ? volumen / unidades : 0;
-    const gananciaNeta  = gananciaBruta + difTarjeta + difCambio - sinCobrar - costoCanal;
+    const gananciaNeta  = gananciaBruta + difTarjeta + difCambio - sinCobrar - costoCanal - comisionColegio;
 
     return {
       mes, nicho, ventas, cantidadVentas: ventas.length,
       volumen, unidades, costoTotal, nichos,
       gananciaBruta, rentabilidad, ticketProm,
-      difTarjeta, difCambio, sinCobrar, costoCanal, porCobrar, gananciaNeta,
+      difTarjeta, difCambio, sinCobrar, costoCanal, comisionColegio, porCobrar, gananciaNeta,
       opsCambio: cambios.length,
     };
   },
@@ -222,7 +224,8 @@ const Reportes = {
             ${fila('Diferencial con tarjeta', 'Suma de todos los diferenciales con tarjeta', State.fmtUSD(r.difTarjeta), 'var(--purple)')}
             ${fila('Diferencial por tipo de cambio', `Spread de ${r.opsCambio} operación(es) de cueva`, State.fmtUSD(r.difCambio), r.difCambio >= 0 ? 'var(--green)' : 'var(--red)')}
             ${r.sinCobrar > 0.005 ? fila('Sin cobrar (ventas cerradas)', 'Descuentos y comisiones que se comieron margen', '− ' + State.fmtUSD(r.sinCobrar), 'var(--red)') : ''}
-            ${fila('Ganancia neta', 'Bruta + tarjeta + tipo de cambio' + (r.sinCobrar > 0.005 ? ' − sin cobrar' : ''), State.fmtUSD(r.gananciaNeta), r.gananciaNeta >= 0 ? 'var(--green)' : 'var(--red)', true)}
+            ${r.comisionColegio > 0.005 ? fila('Comisión del Colegio de Ingenieros', 'Lo que se queda el Colegio en las transferencias que te hicieron por ahí (la absorbés vos)', '− ' + State.fmtUSD(r.comisionColegio), 'var(--red)') : ''}
+            ${fila('Ganancia neta', 'Bruta + tarjeta + tipo de cambio' + (r.sinCobrar > 0.005 ? ' − sin cobrar' : '') + (r.comisionColegio > 0.005 ? ' − comisión del Colegio' : ''), State.fmtUSD(r.gananciaNeta), r.gananciaNeta >= 0 ? 'var(--green)' : 'var(--red)', true)}
           </tbody>
         </table>
       </div>
@@ -302,6 +305,7 @@ const Reportes = {
       { 'Ítem': 'Diferencial con tarjeta',       'Detalle': 'Suma de todos los diferenciales con tarjeta',    'Valor (USD)': n(r.difTarjeta) },
       { 'Ítem': 'Diferencial por tipo de cambio','Detalle': `Spread de ${r.opsCambio} operación(es) de cueva`,'Valor (USD)': n(r.difCambio) },
       { 'Ítem': 'Sin cobrar (ventas cerradas)',  'Detalle': 'Descuentos y comisiones que se comieron margen', 'Valor (USD)': -n(r.sinCobrar) },
+      ...(r.comisionColegio > 0.005 ? [{ 'Ítem': 'Comisión del Colegio de Ingenieros', 'Detalle': 'Comisión de las transferencias vía Colegio (la absorbe el negocio)', 'Valor (USD)': -n(r.comisionColegio) }] : []),
       { 'Ítem': 'GANANCIA NETA',                 'Detalle': 'Bruta + tarjeta + tipo de cambio − sin cobrar',  'Valor (USD)': n(r.gananciaNeta) },
       { 'Ítem': 'Por cobrar (ventas abiertas)',  'Detalle': 'No descontado — plata que te deben',             'Valor (USD)': n(r.porCobrar) },
     ];
@@ -315,7 +319,7 @@ const Reportes = {
         'Ítems': v.items.map(i => i.nombre + (i.regalo ? ' (regalo)' : '')).join(' · '),
         'Total venta': n(x.total), 'Costo': n(x.costo), 'Cobrado': n(x.cobrado),
         'Ganancia bruta': n(x.margenBruto), 'Diferencial tarjeta': n(x.diferencial),
-        'Sin cobrar': n(x.quebranto), 'Pendiente': n(x.pendiente), 'Ganancia real': n(x.margenReal),
+        'Sin cobrar': n(x.quebranto), 'Comisión Colegio': n(x.comisionColegio), 'Pendiente': n(x.pendiente), 'Ganancia real': n(x.margenReal),
       };
     });
 

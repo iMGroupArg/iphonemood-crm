@@ -11,13 +11,13 @@ const caso = (nombre, fn) => { n++; fn(); console.log(`ok ${n} - ${nombre}`); };
 
 // El criterio es el de las pantallas de Ventas para una venta YA guardada: pagos (su monto) + canje.
 function cargar({ ventas = [], deudas = [], errorCierre = null, filasCierre = 1 } = {}) {
-  const abiertos = [], escritos = [], toasts = [], consultas = [], alertas = [];
+  const ins = [], abiertos = [], escritos = [], toasts = [], consultas = [], alertas = [];
   const ctx = { console, Math, Number, Array, Object, String, Date, Intl, window: { innerWidth: 1200, __APP_CONFIG__: { SUPABASE_URL: 'u', SUPABASE_ANON_KEY: 'k' }, open: (url) => { abiertos.push(url); return { document: { write: (h) => escritos.push(h), close() {} } }; } }, document: {}, toast: (t) => toasts.push(String(t)), DB: { personaId: () => 'p1' }, __cfg: 1,
     alert: (t) => alertas.push(String(t)), confirm: () => true,
     supabase: { createClient: () => ({ from: (t) => {
       const st = { t, op: 'select' };
       const b = {
-        select() { st.sel = true; return b; }, insert(o) { st.op = 'insert'; return b; }, update(o) { st.op = 'update'; st.val = o; return b; }, delete() { st.op = 'delete'; return b; },
+        select() { st.sel = true; return b; }, insert(o) { st.op = 'insert'; st.ins = o; ins.push([st.t, o]); return b; }, update(o) { st.op = 'update'; st.val = o; return b; }, delete() { st.op = 'delete'; return b; },
         eq(c, v) { st.id = v; return b; }, single() { st.single = true; return b; },
         then(res, rej) {
           consultas.push([st.t, st.val, st.id, st.op]);
@@ -35,7 +35,7 @@ function cargar({ ventas = [], deudas = [], errorCierre = null, filasCierre = 1 
     State: { ventas, deudas, deudaPagos: [], refBlue: 1500, parseFecha: (f) => new Date(f), esc: (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])) } };
   vm.createContext(ctx);
   vm.runInContext(`${codigo}\nthis.__CC = CuentaCorriente;`, ctx);
-  return { CC: ctx.__CC, ctx, abiertos, escritos, toasts, consultas, alertas };
+  return { CC: ctx.__CC, ctx, ins, abiertos, escritos, toasts, consultas, alertas };
 }
 const venta = (id, { total = 700, pagos = [], canje = 0, cliente = 'Cliente A', tel = '3411111111', tipo = 'minorista', canjeModelo = 'iPhone 12' } = {}) => ({
   id, cliente, clienteTel: tel, fecha: '10/11/2026', fechaISO: '2026-11-10', estado: 'abierta', tipoVenta: tipo, items: [{ nombre: 'iPhone 15', precio: total }], pagos,
@@ -187,5 +187,19 @@ await caso2('borrar el pago y reabrir la venta cuando la base confirma: queda ab
   await CC.borrarPagoDeuda(77, 7, 700);
   assert.strictEqual(v.estado, 'abierta');
   assert.strictEqual(alertas.length, 0);
+});
+await caso2('cobro por el Colegio de Ingenieros: la venta guarda el bruto como pago y el neto / la comisión; la venta se cierra por el bruto', async () => {
+  const v = venta(21, { total: 350, pagos: [] });
+  const { CC, ctx, ins } = cargar({ ventas: [v] });
+  ctx.DB._camposColegio = (p) => ({ es_colegio: true, comision_pct: p.comisionPct, comision_usd: p.comisionUsd, neto_caja: p.netoCaja });
+  ctx.State.COLEGIO_CAJAS = { ars: { persona: 'Franco', bolsillo: 'ARS transferencia' }, usd: { persona: 'Caja de ingenieros', bolsillo: 'USD transferencia' } };
+  await CC._pagarVenta(21, 350, 'USD', 'Caja de ingenieros', 'USD transferencia', { comisionPct: 4, comisionUsd: 14, netoCaja: 336 });
+  const fila = ins.find((x) => x[0] === 'venta_pagos')[1];
+  assert.strictEqual(fila.monto, 350);
+  assert.strictEqual(fila.es_colegio, true); assert.strictEqual(fila.neto_caja, 336); assert.strictEqual(fila.comision_usd, 14);
+  assert.strictEqual(v.estado, 'cerrada');
+  assert.strictEqual(v.pagos[0].esColegio, true); assert.strictEqual(v.pagos[0].netoCaja, 336);
+  assert.strictEqual(CC._colegioSel('__colegio_ars').bolsillo, 'ARS transferencia');
+  assert.strictEqual(CC._colegioSel('USD cash'), null);
 });
 console.log(`\n${n} casos ok`);

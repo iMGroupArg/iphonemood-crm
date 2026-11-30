@@ -195,6 +195,37 @@ const State = {
   // lo que entró (+1,125 entra como +1,13: el reverso tiene que ser −1,13).
   cent(n) { return Math.round((Number(n) + Number.EPSILON) * 100) / 100; },
 
+  // ── Cobro por «Transferencia vía Colegio de Ingenieros» ──────────────────────────────────────────────
+  // El cliente transfiere al Colegio y el Colegio deposita descontando su comisión: la comisión NO se le recarga al cliente, la absorbe el negocio.
+  // · El pago de la venta cuenta por el BRUTO (lo que pagó el cliente): la deuda del cliente baja por el total.
+  // · La caja recibe el NETO (bruto − comisión): en pesos a «ARS transferencia» de Franco; en dólares a la caja del Colegio («Caja de ingenieros · USD transferencia»).
+  // · La comisión se guarda en el pago (comisionPct / comisionUsd) y RESTA del resultado de la venta (Ventas.resultadoVenta): no es un gasto aparte.
+  // Los porcentajes se editan en Panel (configuracion.colegio_comision); estos son los de siempre si no hay nada cargado.
+  COLEGIO_PCT_DEFECTO: { ars: 3.5, usd: 4 },
+  colegioComision: { ars: 3.5, usd: 4 },
+  COLEGIO_CAJAS: { ars: { persona: 'Franco', bolsillo: 'ARS transferencia' }, usd: { persona: 'Caja de ingenieros', bolsillo: 'USD transferencia' } },
+  colegioPct(esARS) {
+    const v = Number((this.colegioComision || {})[esARS ? 'ars' : 'usd']);
+    return Number.isFinite(v) && v >= 0 && v < 100 ? v : this.COLEGIO_PCT_DEFECTO[esARS ? 'ars' : 'usd'];
+  },
+  // Cuenta del cobro en la moneda en que transfirió el cliente. `ingresado` = lo que transfirió (ARS o USD); `cotiz` solo se usa en pesos.
+  // Devuelve el pago listo para guardar (monto = bruto en USD, como cualquier pago en pesos) y lo que entra a la caja (netoCaja, en la moneda de la caja).
+  pagoColegio({ ingresado, esARS, cotiz, pct }) {
+    const bruto = this.cent(ingresado);
+    const p = pct === undefined || pct === null ? this.colegioPct(esARS) : Number(pct);
+    const comision = this.cent(bruto * p / 100);
+    const neto = this.cent(bruto - comision);
+    const caja = this.COLEGIO_CAJAS[esARS ? 'ars' : 'usd'];
+    const c = esARS ? (Number(cotiz) || this.refBlue || 1) : 1;
+    return {
+      persona: caja.persona, bolsillo: caja.bolsillo,
+      monto: esARS ? bruto / c : bruto,                 // USD, sin redondear: igual que el resto de los pagos en pesos
+      esTarjeta: false, diferencialArs: 0, cotizacionDiferencial: esARS ? c : null,
+      esColegio: true, comisionPct: p, comisionUsd: esARS ? comision / c : comision, netoCaja: neto,
+      brutoEnBolsillo: bruto, comisionEnBolsillo: comision,
+    };
+  },
+
   // Aviso de "falta la migración": se muestra UNA vez por sesión. Pero NO se
   // recuerda que la función falta: cada movimiento vuelve a probarla, así en
   // cuanto se corre la migración las pestañas abiertas pasan solas al camino

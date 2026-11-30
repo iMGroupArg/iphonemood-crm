@@ -2891,6 +2891,104 @@ const entornoVenta = (extra = {}, cfg = {}) => {
   check('La pantalla guarda ese link en la reparación nueva antes de mostrarla', /o\.tokenSeguimiento\s*=\s*await DB\.crearReparacion\(o\)/.test(rep));
 }
 
+// 100. Cobro «Transferencia vía Colegio de Ingenieros»: el BRUTO baja la deuda, a la caja entra el NETO y la comisión resta de la ganancia
+{
+  const S0 = nuevoEntorno().State;
+  const r1 = S0.pagoColegio({ ingresado: 515000, esARS: true, cotiz: 1471, pct: 3.5 });
+  check('Colegio en pesos: 515.000 → comisión 18.025 y te llegan 496.975 (a Franco · ARS transferencia)',
+    r1.comisionEnBolsillo === 18025 && r1.netoCaja === 496975 && r1.persona === 'Franco' && r1.bolsillo === 'ARS transferencia', JSON.stringify(r1));
+  check('… la deuda baja por el BRUTO: 515.000 ÷ 1.471 en dólares, y la comisión en dólares es 18.025 ÷ 1.471',
+    Math.abs(r1.monto - 515000 / 1471) < 1e-9 && Math.abs(r1.comisionUsd - 18025 / 1471) < 1e-9, JSON.stringify(r1));
+  const r2 = S0.pagoColegio({ ingresado: 1000, esARS: false, pct: 4 });
+  check('Colegio en dólares: 1.000 → comisión 40 y te llegan 960, a «Caja de ingenieros · USD transferencia»',
+    r2.comisionUsd === 40 && r2.netoCaja === 960 && r2.monto === 1000 && r2.persona === 'Caja de ingenieros' && r2.bolsillo === 'USD transferencia', JSON.stringify(r2));
+  const r3 = S0.pagoColegio({ ingresado: 100.01, esARS: false, pct: 3.5 });
+  check('Los centavos cuadran: bruto = neto + comisión (100,01 al 3,5 %)', Math.abs(r3.netoCaja + r3.comisionUsd - 100.01) < 1e-9, JSON.stringify(r3));
+}
+{
+  // Confirmar una venta cobrada por el Colegio en pesos: a la caja entra el neto; la venta guarda bruto, comisión y neto
+  const creadas = [];
+  const ee = nuevoEntorno({ modulos: ['stock.js', 'ventas.js'],
+    dbExtra: { async crearVenta(d) { creadas.push(d); return 500; }, async actualizarImeisStock() { return true; }, async actualizarCantidadStock() { return true; }, async actualizarEstadoInventario() { return true; } } });
+  ee.sembrar({ Franco: { 'ARS transferencia': 100000 } });
+  Object.assign(ee.State, { stock: [{ id: 1, nombre: 'iPhone 15', cat: 'iphone', cantidad: 1, cantidadDeclarada: 1, costoUSD: 800, estadoInventario: 'disponible' }], ventas: [], garantias: [] });
+  const pago = ee.State.pagoColegio({ ingresado: 1500000, esARS: true, cotiz: 1500, pct: 3.5 });
+  const draft = { ...ventaBase(), pagos: [pago] };
+  Object.assign(ee.mod.Ventas, { closeModal() {}, renderList() {}, draft });
+  await ee.mod.Ventas._confirmSale();
+  check('Venta por el Colegio en pesos: a la caja entran 1.447.500 (el neto), no los 1.500.000 que pagó el cliente',
+    ee.base['Franco||ARS transferencia'] === 100000 + 1447500 && creadas.length === 1, JSON.stringify(ee.base));
+  check('… la venta se guarda con el pago marcado Colegio (comisión 3,5 %, neto 1.447.500) y el libro de cajas cuadra',
+    creadas[0]?.pagos[0].esColegio === true && creadas[0].pagos[0].comisionPct === 3.5 && creadas[0].pagos[0].netoCaja === 1447500 && cuadra(ee.base, ee.libro).length === 0,
+    JSON.stringify(creadas[0]?.pagos));
+  // La venta recién creada (SIN recargar) conserva los campos del Colegio: resultado y reversión correctos al instante
+  const enMem = ee.State.ventas[0];
+  const pm = enMem.pagos[0];
+  check('La venta recién creada guarda en memoria esColegio / comisión / neto (sin recargar la pantalla)',
+    pm.esColegio === true && pm.comisionPct === 3.5 && pm.netoCaja === 1447500 && Math.abs(pm.comisionUsd - 35) < 1e-9, JSON.stringify(pm));
+  check('… y su resultado ya descuenta la comisión (35) y revertirla devuelve el neto', Math.abs(ee.mod.Ventas.resultadoVenta(enMem).comisionColegio - 35) < 1e-9 && ee.mod.Ventas._montoCajaDePago(pm) === 1447500);
+  // El resultado de la venta: el bruto cuenta como cobrado (queda cerrada, sin faltante) y la comisión (USD 35) resta de la ganancia
+  const v = { id: 500, estado: 'cerrada', items: [{ precio: 1000, costo: 800 }], pagos: [{ ...pago, monto: 1000, comisionUsd: 35 }] };
+  const R = ee.mod.Ventas.resultadoVenta(v);
+  check('Resultado de la venta: cobrado 1.000 (el bruto), sin faltante, comisión 35 y ganancia 165 (200 − 35)',
+    Math.abs(R.cobrado - 1000) < 1e-9 && R.quebranto === 0 && R.pendiente === 0 && Math.abs(R.comisionColegio - 35) < 1e-9 && Math.abs(R.margenComercial - 165) < 1e-9 && Math.abs(R.margenReal - 165) < 1e-9, JSON.stringify(R));
+  // Borrar ese pago devuelve a la caja lo que ENTRÓ (neto), no el bruto
+  ee.State.ventas = [{ id: 500, estado: 'cerrada', items: [{ precio: 1000 }], pagos: [{ id: 9, persona: 'Franco', bolsillo: 'ARS transferencia', monto: 1000, cotizacionDiferencial: 1500, esColegio: true, comisionPct: 3.5, comisionUsd: 35, netoCaja: 1447500 }] }];
+  Object.assign(ee.mod.Ventas, { renderList() {}, viewSale() {} });
+  ee.State.aplicarRespuestaStock = ee.State.aplicarRespuestaStock || (() => {});
+  const base0 = ee.base['Franco||ARS transferencia'];
+  const ok2 = ee.mod.Ventas._montoCajaDePago(ee.State.ventas[0].pagos[0]);
+  check('Revertir un pago del Colegio devuelve el NETO (1.447.500), no el bruto (1.500.000) → la caja no pierde plata que no le entró', ok2 === 1447500 && base0 === 1547500, `rev=${ok2} base=${base0}`);
+  let error = null;
+  try { ee.mod.Ventas._montoCajaDePago({ persona: 'Franco', bolsillo: 'ARS transferencia', monto: 1000, esColegio: true }); } catch (e) { error = e.message; }
+  check('Un pago del Colegio sin el neto guardado NO se revierte «a ojo»: avisa y frena', !!error && /neto/.test(error), String(error));
+  check('Un pago común sigue igual: ARS 1.500.000 ÷ cotización guardada', ee.mod.Ventas._montoCajaDePago({ bolsillo: 'ARS cash', monto: 1000, cotizacionDiferencial: 1500 }) === 1500000);
+}
+{
+  // Colegio en dólares: va a «Caja de ingenieros · USD transferencia»
+  const creadas = [];
+  const ee = nuevoEntorno({ modulos: ['stock.js', 'ventas.js'],
+    dbExtra: { async crearVenta(d) { creadas.push(d); return 501; }, async actualizarImeisStock() { return true; }, async actualizarCantidadStock() { return true; }, async actualizarEstadoInventario() { return true; } } });
+  ee.sembrar({ 'Caja de ingenieros': { 'USD transferencia': 0 } });
+  Object.assign(ee.State, { stock: [{ id: 1, nombre: 'iPhone 15', cat: 'iphone', cantidad: 1, cantidadDeclarada: 1, costoUSD: 800, estadoInventario: 'disponible' }], ventas: [], garantias: [] });
+  const pago = ee.State.pagoColegio({ ingresado: 1000, esARS: false, pct: 4 });
+  Object.assign(ee.mod.Ventas, { closeModal() {}, renderList() {}, draft: { ...ventaBase(), pagos: [pago] } });
+  await ee.mod.Ventas._confirmSale();
+  check('Venta por el Colegio en dólares: a «Caja de ingenieros · USD transferencia» entran 960 (no 1.000)',
+    ee.base['Caja de ingenieros||USD transferencia'] === 960 && cuadra(ee.base, ee.libro).length === 0, JSON.stringify(ee.base));
+}
+
+{
+  // Borrar el pago / anular la venta de un cobro por el Colegio: la caja devuelve el NETO que entró
+  const borrados = [], anuladas = [];
+  const ee = nuevoEntorno({ modulos: ['stock.js', 'ventas.js'],
+    dbExtra: { async eliminarPagoVenta(id) { borrados.push(id); return true; }, async actualizarEstadoVenta() {}, async anularVenta(id) { anuladas.push(id); return true; },
+               async actualizarCantidadStock() { return true; }, async cancelarDeudaDeVenta() { return []; }, async actualizarImeisStock() { return true; }, async actualizarEstadoInventario() { return true; }, async buscarStockTradeInDeVenta() { return []; } } });
+  ee.sembrar({ Franco: { 'ARS transferencia': 1447500 } });
+  Object.assign(ee.mod.Ventas, { renderList() {}, viewSale() {}, closeModal() {} });
+  const pagoOk = { id: 9, persona: 'Franco', bolsillo: 'ARS transferencia', monto: 1000, cotizacionDiferencial: 1500, esColegio: true, comisionPct: 3.5, comisionUsd: 35, netoCaja: 1447500 };
+  ee.State.ventas = [{ id: 500, estado: 'cerrada', items: [{ precio: 1000 }], pagos: [{ ...pagoOk, netoCaja: undefined }] }];
+  await ee.mod.Ventas.eliminarPago(500, 9);
+  check('Borrar un pago del Colegio al que le falta el neto: NO se borra ni se toca la caja, y avisa',
+    borrados.length === 0 && ee.base['Franco||ARS transferencia'] === 1447500 && ee.toasts.some(t => /neto/.test(t)), JSON.stringify({ borrados, base: ee.base, toasts: ee.toasts }));
+  ee.State.ventas = [{ id: 500, estado: 'cerrada', items: [{ precio: 1000 }], pagos: [{ ...pagoOk }] }];
+  await ee.mod.Ventas.eliminarPago(500, 9);
+  check('Borrar un pago del Colegio: la caja devuelve 1.447.500 (lo que entró) y queda en 0, no en −52.500',
+    borrados.length === 1 && ee.base['Franco||ARS transferencia'] === 0 && cuadra(ee.base, ee.libro).length === 0, JSON.stringify({ borrados, base: ee.base }));
+}
+
+{
+  // Cobro del Colegio con exceso y «Dar vuelto»: el vuelto se registra igual que en cualquier otro cobro (no se pierde)
+  const ee = nuevoEntorno({ modulos: ['stock.js', 'ventas.js'], dom: { 'vf-pago-bolsillo': '__colegio_usd', 'vf-pago-monto': '120', 'vf-vuelto-check': true,
+    'vf-vuelto-persona': 'Franco', 'vf-vuelto-bolsillo': 'USD cash', 'vf-vuelto-monto': '20' } });
+  ee.State.personas = ['Franco', 'Caja de ingenieros'];
+  Object.assign(ee.mod.Ventas, { stepPagos: () => '', guardarBorrador() {}, draft: { items: [{ precio: 100 }], pagos: [] } });
+  ee.mod.Ventas.addPago();
+  const pg = ee.mod.Ventas.draft.pagos;
+  check('Colegio con vuelto: se agregan el cobro (bruto 120, neto 115,20) y el vuelto de −20 desde la caja elegida',
+    pg.length === 2 && pg[0].esColegio === true && pg[0].netoCaja === 115.2 && pg[1].esVuelto === true && pg[1].monto === -20 && pg[1].bolsillo === 'USD cash', JSON.stringify(pg));
+}
+
 // ── Salida ───────────────────────────────────────────────────────────────
 const w = Math.max(...casos.map(c => c[1].length));
 casos.forEach(([est, n, d]) => {

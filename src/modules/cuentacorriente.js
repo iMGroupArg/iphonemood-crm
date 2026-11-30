@@ -843,7 +843,7 @@ const CuentaCorriente = {
       : 'background:var(--bg-elevated);border-radius:var(--radius-lg);width:480px;padding:24px;max-height:85vh;overflow-y:auto;align-self:center;box-shadow:0 20px 60px rgba(0,0,0,.4)';
 
     const personasOpts = (State.personas || []).map(p => `<option value="${p}">${p}</option>`).join('');
-    const bolsillosOpts = State.opcionesBolsillo(null, (State.personas || [])[0]);
+    const bolsillosOpts = this._bolsillosOpts((State.personas || [])[0]);
     const aplicarOpts = opciones.map((o, i) => `<option value="${i}">${o.label}</option>`).join('');
 
     box.innerHTML = `
@@ -859,26 +859,20 @@ const CuentaCorriente = {
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
           <div>
             <label style="font-size:12px;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:.5px;display:block;margin-bottom:6px">Persona (caja)</label>
-            <select id="cc-p-persona" onchange="(function(){const s=document.getElementById('cc-p-bolsillo');const a=s.value;s.innerHTML=State.opcionesBolsillo(null,document.getElementById('cc-p-persona').value);if([...s.options].some(o=>o.value===a))s.value=a;s.dispatchEvent(new Event('change'))})()" style="width:100%;padding:10px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg);color:var(--text);font-size:14px">${personasOpts}</select>
+            <select id="cc-p-persona" onchange="(function(){const s=document.getElementById('cc-p-bolsillo');const a=s.value;s.innerHTML=CuentaCorriente._bolsillosOpts(document.getElementById('cc-p-persona').value);if([...s.options].some(o=>o.value===a))s.value=a;s.dispatchEvent(new Event('change'))})()" style="width:100%;padding:10px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg);color:var(--text);font-size:14px">${personasOpts}</select>
           </div>
           <div>
             <label style="font-size:12px;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:.5px;display:block;margin-bottom:6px">Bolsillo</label>
-            <select id="cc-p-bolsillo" onchange="(function(){
-              const b=document.getElementById('cc-p-bolsillo').value;
-              const esARS=b.startsWith('ARS');
-              document.getElementById('cc-p-monto-label').textContent=esARS?'Monto en ARS':'Monto en USD';
-              const cw=document.getElementById('cc-cotiz-wrap');
-              if(cw) cw.style.display=esARS?'block':'none';
-              document.getElementById('cc-p-monto').dispatchEvent(new Event('input'));
-            })()" style="width:100%;padding:10px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg);color:var(--text);font-size:14px">${bolsillosOpts}</select>
+            <select id="cc-p-bolsillo" onchange="CuentaCorriente._cambioBolsillo()" style="width:100%;padding:10px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg);color:var(--text);font-size:14px">${bolsillosOpts}</select>
           </div>
         </div>
         <div>
           <label id="cc-p-monto-label" style="font-size:12px;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:.5px;display:block;margin-bottom:6px">Monto en ARS</label>
           <input id="cc-p-monto" type="number" placeholder="0" inputmode="decimal"
-            oninput="(function(){const b=document.getElementById('cc-p-bolsillo').value;const esARS=b.startsWith('ARS');const cotiz=parseFloat(document.getElementById('cc-p-cotiz')?.value)||State.refBlue;const v=parseFloat(document.getElementById('cc-p-monto').value)||0;const eq=document.getElementById('cc-p-equiv');if(eq)eq.textContent=esARS&&v>0?'≈ USD '+(v/cotiz).toFixed(2)+' (cotiz $'+Math.round(cotiz).toLocaleString('es-AR')+')':'';})()"
+            oninput="CuentaCorriente._refrescarMonto()"
             style="width:100%;padding:10px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg);color:var(--text);font-size:14px;box-sizing:border-box">
           <div id="cc-p-equiv" style="font-size:11px;color:var(--text-secondary);margin-top:4px;min-height:16px"></div>
+          <div id="cc-p-colegio" style="display:none;font-size:13px;line-height:1.7;background:var(--bg-secondary);border-radius:8px;padding:10px 12px;margin-top:6px"></div>
         </div>
         <div id="cc-cotiz-wrap" style="display:none">
           <label style="font-size:12px;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:.5px;display:block;margin-bottom:6px">Cotización a usar</label>
@@ -907,18 +901,25 @@ const CuentaCorriente = {
 
     document.getElementById('cc-p-guardar').addEventListener('click', async () => {
       const idx      = parseInt(document.getElementById('cc-p-aplicar').value);
-      const bolsillo = document.getElementById('cc-p-bolsillo').value;
-      const persona  = document.getElementById('cc-p-persona').value;
+      const bolsilloSel = document.getElementById('cc-p-bolsillo').value;
+      // «Colegio de Ingenieros»: la caja la define State.COLEGIO_CAJAS; el cliente paga el bruto, a la caja entra el neto.
+      const colegioSel = this._colegioSel(bolsilloSel);
+      const bolsilloBase = colegioSel ? colegioSel.bolsillo : bolsilloSel;
       const notas    = document.getElementById('cc-p-notas').value.trim();
       const montoRaw = parseFloat(document.getElementById('cc-p-monto').value);
-      const esARS    = bolsillo.startsWith('ARS');
+      const esARS    = bolsilloBase.startsWith('ARS');
       const moneda   = esARS ? 'ARS' : 'USD';
       const cotizUsada = esARS ? (parseFloat(document.getElementById('cc-p-cotiz')?.value) || State.refBlue) : 1;
+      const pagoColegio = colegioSel && montoRaw > 0 ? State.pagoColegio({ ingresado: montoRaw, esARS, cotiz: cotizUsada, pct: State.colegioPct(esARS) }) : null;
+      const bolsillo = pagoColegio ? pagoColegio.bolsillo : bolsilloSel;
+      const persona  = pagoColegio ? pagoColegio.persona : document.getElementById('cc-p-persona').value;
       // Convertir siempre a USD para almacenar usando la cotización elegida
-      const monto    = esARS ? montoRaw / cotizUsada : montoRaw;
+      const monto    = pagoColegio ? +pagoColegio.monto.toFixed(2) : (esARS ? montoRaw / cotizUsada : montoRaw);
       const errEl    = document.getElementById('cc-p-error');
 
       if (!montoRaw || montoRaw <= 0) { errEl.textContent = 'Ingresá un monto válido'; errEl.style.display = 'block'; return; }
+      if (pagoColegio && !(monto > 0)) { errEl.textContent = 'El monto convertido a dólares da cero: revisá el monto y la cotización.'; errEl.style.display = 'block'; return; }
+      if (colegioSel && opciones[idx]?.tipo !== 'venta') { errEl.textContent = 'El cobro por el Colegio de Ingenieros se aplica sólo a una venta. Para una deuda usá otra forma de pago.'; errEl.style.display = 'block'; return; }
       errEl.style.display = 'none';
 
       const btn = document.getElementById('cc-p-guardar');
@@ -933,7 +934,7 @@ const CuentaCorriente = {
         // A la caja va lo que se tipeó, en la moneda del bolsillo: antes entraba
         // el equivalente en dólares aun a un bolsillo en pesos (100.000 ARS
         // quedaban como $93).
-        const montoCaja = esARS ? montoRaw : monto;
+        const montoCaja = pagoColegio ? State.cent(pagoColegio.netoCaja) : (esARS ? montoRaw : monto);
         const entro = await State.acreditarCaja(persona, bolsillo, montoCaja,
           { tipo: 'cuenta_corriente', descripcion: 'Cobro de deuda en cuenta corriente' });
         if (!entro) throw new Error('No se pudo acreditar la plata en la caja (mirá el aviso anterior). El cobro NO se registró.');
@@ -942,7 +943,7 @@ const CuentaCorriente = {
           if (opcion.tipo === 'deuda') {
             resultadoPago = await this._pagarDeudaManual(opcion.id, monto, moneda, persona, bolsillo, notas, cotizUsada);
           } else {
-            resultadoPago = await this._pagarVenta(opcion.id, monto, moneda, persona, bolsillo);
+            resultadoPago = await this._pagarVenta(opcion.id, monto, moneda, persona, bolsillo, pagoColegio ? { ...pagoColegio, monto } : null);
           }
         } catch (errRegistro) {
           // La plata ya había entrado pero el cobro no quedó anotado: se saca.
@@ -1111,7 +1112,48 @@ const CuentaCorriente = {
     return `La venta #${ventaId} quedó cubierta pero NO se pudo marcar como cerrada. El cobro SÍ quedó registrado: no lo repitas. Avisá para cerrarla a mano.`;
   },
 
-  async _pagarVenta(ventaId, montoUSD, moneda, persona, bolsillo) {
+  // Opciones de bolsillo del modal de pago: las cajas de la persona + el cobro vía Colegio de Ingenieros.
+  _bolsillosOpts(persona) {
+    return State.opcionesBolsillo(null, persona)
+      + '<option value="__colegio_ars">Colegio de Ingenieros · pesos</option><option value="__colegio_usd">Colegio de Ingenieros · dólares</option>';
+  },
+  // Mismo criterio que Ventas._colegioSel: las dos opciones «Colegio de Ingenieros» del selector valen __colegio_ars / __colegio_usd.
+  _colegioSel(valor) {
+    const v = String(valor || '');
+    if (v !== '__colegio_ars' && v !== '__colegio_usd') return null;
+    const esARS = v === '__colegio_ars';
+    return { esARS, ...State.COLEGIO_CAJAS[esARS ? 'ars' : 'usd'] };
+  },
+  _infoBolsillo() {
+    const crudo = document.getElementById('cc-p-bolsillo')?.value || '';
+    const colegio = this._colegioSel(crudo);
+    const base = colegio ? colegio.bolsillo : crudo;
+    return { colegio, esARS: base.startsWith('ARS') };
+  },
+  _cambioBolsillo() {
+    const { colegio, esARS } = this._infoBolsillo();
+    const lbl = document.getElementById('cc-p-monto-label');
+    if (lbl) lbl.textContent = colegio ? `Lo que transfirió el cliente (${esARS ? 'ARS' : 'USD'})` : (esARS ? 'Monto en ARS' : 'Monto en USD');
+    const cw = document.getElementById('cc-cotiz-wrap');
+    if (cw) cw.style.display = esARS ? 'block' : 'none';
+    const per = document.getElementById('cc-p-persona');
+    if (per) per.disabled = !!colegio;      // la caja la define el Colegio
+    this._refrescarMonto();
+  },
+  _refrescarMonto() {
+    const { colegio, esARS } = this._infoBolsillo();
+    const cotiz = parseFloat(document.getElementById('cc-p-cotiz')?.value) || State.refBlue;
+    const v = parseFloat(document.getElementById('cc-p-monto')?.value) || 0;
+    const eq = document.getElementById('cc-p-equiv');
+    if (eq) eq.textContent = esARS && v > 0 ? '≈ USD ' + (v / cotiz).toFixed(2) + ' (cotiz $' + Math.round(cotiz).toLocaleString('es-AR') + ')' : '';
+    const box = document.getElementById('cc-p-colegio');
+    if (box) {
+      box.style.display = colegio && v > 0 ? 'block' : 'none';
+      box.innerHTML = colegio && v > 0 ? Ventas._colegioPreviewHTML(v, esARS, cotiz) : '';
+    }
+  },
+
+  async _pagarVenta(ventaId, montoUSD, moneda, persona, bolsillo, colegio = null) {
     // montoUSD ya viene convertido a USD desde el llamador
     const { SUPABASE_URL, SUPABASE_ANON_KEY } = window.__APP_CONFIG__;
     const supa2 = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
@@ -1121,7 +1163,8 @@ const CuentaCorriente = {
 
     const { data: pagoData, error } = await supa2.from('venta_pagos').insert({
       venta_id: ventaId, persona_id: personaId, bolsillo,
-      monto: montoUSD, es_tarjeta: false
+      monto: montoUSD, es_tarjeta: false,
+      ...(colegio ? DB._camposColegio(colegio) : {})
     }).select().single();
     if (error) throw error;
 
@@ -1132,7 +1175,8 @@ const CuentaCorriente = {
         id: pagoData?.id || null,
         persona, bolsillo, monto: montoUSD,
         esTarjeta: false, diferencialArs: 0,
-        caja: `${persona}-${bolsillo}`
+        caja: `${persona}-${bolsillo}`,
+        ...(colegio ? { esColegio: true, comisionPct: colegio.comisionPct, comisionUsd: colegio.comisionUsd, netoCaja: colegio.netoCaja } : {})
       });
       // Cerrar venta si el total queda cubierto (incluye trade-in)
       const total = v.items.reduce((s, i) => s + i.precio, 0);

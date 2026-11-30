@@ -1305,8 +1305,12 @@ const DB = {
   // `idsRepuestos` acota qué repuestos de stock se borran. Antes borraba TODOS
   // los de la orden, incluidos los que no se habían podido devolver: se perdía
   // el único rastro de qué quedaba pendiente y el reintento no devolvía nada.
-  async limpiarMovimientosReparacion(reparacionId, idsRepuestos = null) {
-    const r1 = await supa.from('reparacion_pagos').delete().eq('reparacion_id', reparacionId);
+  // `idsPagos` (opcional) acota qué pagos se borran: SOLO los que se revirtieron en esta pantalla. Sin él borraba todos los de la orden, también un cobro
+  // que otra pestaña acababa de cargar y que nunca se devolvió a su caja.
+  async limpiarMovimientosReparacion(reparacionId, idsRepuestos = null, idsPagos = null) {
+    let qp = supa.from('reparacion_pagos').delete().eq('reparacion_id', reparacionId);
+    if (Array.isArray(idsPagos)) qp = idsPagos.length ? qp.in('id', idsPagos) : null;
+    const r1 = qp ? await qp : { error: null };
     let q = supa.from('reparacion_repuestos').delete().eq('reparacion_id', reparacionId).eq('de_stock', true);
     if (Array.isArray(idsRepuestos)) {
       if (!idsRepuestos.length) return !r1.error;   // nada confirmado: no se borra ninguno
@@ -1315,6 +1319,21 @@ const DB = {
     const r2 = await q;
     if (r1.error || r2.error) { console.error('No se pudieron limpiar los movimientos de la reparación:', r1.error || r2.error); return false; }
     return true;
+  },
+
+  // Borra la orden en la base con UNA llamada atómica (script 41, reparacion_borrar): la base bloquea la orden, comprueba que no queden pagos ni
+  // repuestos de stock y recién entonces borra la orden y lo que cuelga. No toca cajas ni stock. Devuelve { ok:true } o { error: CÓDIGO }.
+  async eliminarReparacion(reparacionId) {
+    try {
+      const { data, error } = await supa.rpc('reparacion_borrar', { p_id: String(reparacionId) });
+      if (error) {
+        const m = String(error.message || error.details || '');
+        const cod = ['TIENE_MOVIMIENTOS', 'CAJA_CON_COBRO', 'ORDEN_INEXISTENTE', 'no autorizado'].find(c => m.includes(c));
+        if (!cod) console.error('No se pudo borrar la reparación:', error);
+        return { error: cod || 'DESCONOCIDO', detalle: String(error.details || '') };
+      }
+      return data && data.ok === true ? { ok: true } : { error: 'DESCONOCIDO' };
+    } catch (e) { console.error('No se pudo borrar la reparación:', e); return { error: 'DESCONOCIDO' }; }
   },
 
   // ── Devolución de repuestos al cancelar una reparación ──────────────

@@ -1236,6 +1236,76 @@ const convDom = () => ({ 'conv-monto': '1000', 'conv-pct': '2', 'conv-p-origen':
     JSON.stringify({ base: e.base, st: e.State.stock[0], o: e.State.reparaciones[0] }));
 }
 {
+  // 29f. «Borrar orden»: sin movimientos borra con confirmación clara; con movimientos revierte primero y SOLO si todo volvió, borra
+  const crear = (opts = {}) => {
+    const llamadas = { eliminar: 0, contar: 0 }; const textos = [];
+    const e = nuevoEntorno({ modulos: ['reparaciones.js'], fallaEscritura: opts.fallaEscritura, dbExtra: {
+      async limpiarMovimientosReparacion(id, repu, pagos) { llamadas.limpiar = { repu, pagos }; return true; }, async actualizarReparacion() { return true; },
+      marcarRepuestosPendientes: async () => true, reclamarDevolucionRepuesto: async () => true, marcarDevolucionRepuesto: async () => true,
+      async eliminarReparacion() { llamadas.eliminar++; return opts.tieneMov ? { error: 'TIENE_MOVIMIENTOS' } : opts.eliminarOk === false ? { error: 'DESCONOCIDO' } : { ok: true }; } } });
+    e.ctx.confirm = (t) => { textos.push(t); return opts.confirma !== false; };
+    e.sembrar({ Franco: { 'ARS cash': 80000 } });
+    Object.assign(e.mod.Reparaciones, { renderList() {}, renderDetail() {}, syncMobileView() {}, currentId: 'R1' });
+    e.State.stock = [{ id: 4, nombre: 'pantalla', cantidad: 2 }];
+    return { e, llamadas, textos };
+  };
+  const base = (o = {}) => ({ id: 'R1', cliente: 'Ana Pérez', equipo: 'iPhone 12', estado: 'en_curso', pagos: [], repuestos: [], ...o });
+  const dos = () => [{ id: 1, persona: 'Franco', bolsillo: 'ARS cash', monto: 50000 }, { id: 2, persona: 'Franco', bolsillo: 'ARS cash', monto: 30000 }];
+  const rep1 = () => [{ id: 91, fromStock: true, stockId: 4, nombre: 'pantalla' }];
+
+  let c = crear(); c.e.State.reparaciones = [base(), base({ id: 'R2' })];
+  await c.e.mod.Reparaciones.borrarOrden();
+  check('Borrar una orden SIN movimientos: confirma mostrando orden, cliente y equipo, y la borra (base + lista); la caja no se toca',
+    c.textos.length === 1 && /R1/.test(c.textos[0]) && /Ana Pérez/.test(c.textos[0]) && /iPhone 12/.test(c.textos[0]) && c.llamadas.eliminar === 1 && c.e.State.reparaciones.length === 1 && c.e.State.reparaciones[0].id === 'R2' && c.e.base['Franco||ARS cash'] === 80000,
+    JSON.stringify({ t: c.textos, l: c.llamadas, r: c.e.State.reparaciones.map((x) => x.id) }));
+
+  c = crear({ confirma: false }); c.e.State.reparaciones = [base()];
+  await c.e.mod.Reparaciones.borrarOrden();
+  check('Si Franco no confirma, no se borra nada', c.llamadas.eliminar === 0 && c.e.State.reparaciones.length === 1);
+
+  c = crear(); c.e.State.reparaciones = [base({ pagos: dos(), repuestos: rep1() })];
+  await c.e.mod.Reparaciones.borrarOrden();
+  check('Con pagos y repuesto: el aviso dice qué tiene («2 pagos por $80.000 en caja Franco · ARS cash», «1 repuesto de stock») y ofrece revertir',
+    /2 pagos por \$\s?80\.000 en caja Franco · ARS cash/.test(c.textos[0]) && /1 repuesto de stock \(pantalla\)/.test(c.textos[0]) && /revertir/.test(c.textos[0]), c.textos[0]);
+  check('… y revierte ANTES de borrar: la plata vuelve a su caja (80.000 → 0), el repuesto vuelve al stock (+1) y la orden se borra una sola vez',
+    c.e.base['Franco||ARS cash'] === 0 && c.e.State.stock[0].cantidad === 3 && c.llamadas.eliminar === 1 && c.e.State.reparaciones.length === 0, JSON.stringify({ base: c.e.base, st: c.e.State.stock[0], l: c.llamadas }));
+  check('… el historial de caja NO se borra: los reversos quedan como movimientos nuevos y el libro cuadra',
+    c.e.libro.filter((x) => x.tipo === 'reparacion_cancelada').length === 2 && cuadra(c.e.base, c.e.libro).length === 0, JSON.stringify(c.e.libro.map((x) => [x.tipo, x.delta])));
+
+  c = crear({ fallaEscritura: () => true }); c.e.State.reparaciones = [base({ pagos: dos() })];
+  await c.e.mod.Reparaciones.borrarOrden();
+  check('Si un reverso de caja falla: NO se borra la orden ni se pierde el cobro, y avisa',
+    c.llamadas.eliminar === 0 && c.e.State.reparaciones.length === 1 && c.e.State.reparaciones[0].pagos.length === 2 && c.e.toasts.some((t) => /NO se borró/.test(t)), JSON.stringify({ l: c.llamadas, t: c.e.toasts }));
+
+  c = crear(); c.e.State.reparaciones = [base({ repuestos: [{ id: 92, fromStock: true, stockId: 4, nombre: 'pantalla', devolucionEstado: 'incierto' }] })];
+  await c.e.mod.Reparaciones.borrarOrden();
+  check('Si un repuesto quedó sin confirmar (incierto): NO se borra la orden (sería perder el rastro) y avisa',
+    c.llamadas.eliminar === 0 && c.e.State.reparaciones.length === 1 && c.e.toasts.some((t) => /NO se borró/.test(t)), JSON.stringify(c.e.toasts));
+
+  c = crear({ tieneMov: true }); c.e.State.reparaciones = [base()];
+  await c.e.mod.Reparaciones.borrarOrden();
+  check('Si la BASE todavía tiene un pago o repuesto de stock que esta pantalla no conocía: no se borra (queda en la lista) y manda a recargar',
+    c.llamadas.eliminar === 1 && c.e.State.reparaciones.length === 1 && c.e.toasts.some((t) => /Recargá/.test(t)), JSON.stringify(c.e.toasts));
+
+  c = crear(); c.e.State.reparaciones = [base({ pagos: dos(), repuestos: rep1() })];
+  await c.e.mod.Reparaciones.borrarOrden();
+  check('Al limpiar tras revertir se borran SOLO los cobros revertidos (por id), no «todos los de la orden»: un cobro cargado en otra pestaña no se pierde',
+    JSON.stringify(c.llamadas.limpiar && c.llamadas.limpiar.pagos) === '[1,2]' && JSON.stringify(c.llamadas.limpiar.repu) === '[91]', JSON.stringify(c.llamadas.limpiar));
+
+  c = crear({ eliminarOk: false }); c.e.State.reparaciones = [base()];
+  await c.e.mod.Reparaciones.borrarOrden();
+  check('Si la base no confirma el borrado, la orden sigue en la lista y avisa', c.e.State.reparaciones.length === 1 && c.e.toasts.some((t) => /No se pudo borrar/.test(t)));
+
+  c = crear(); c.e.State.reparaciones = [base({ repuestos: [{ id: 93, fromStock: false, nombre: 'tornillos', costo: 2 }] })];
+  await c.e.mod.Reparaciones.borrarOrden();
+  check('Un repuesto anotado SIN stock no frena el borrado (no hay nada que devolver)', c.llamadas.eliminar === 1 && c.e.State.reparaciones.length === 0 && /sin stock/.test(c.textos[0]), c.textos[0]);
+}
+{
+  const fuente = fs.readFileSync(MODULOS + 'reparaciones.js', 'utf8');
+  check('El botón «Borrar orden» vive dentro de «Más acciones» (details), en rojo y con 44 px de alto táctil (celular primero)',
+    /<details class="rep-mas"[\s\S]*?<button class="btn btn-red" id="rep-btn-borrar" onclick="Reparaciones\.borrarOrden\(\)" style="min-height:44px/.test(fuente));
+}
+{
   // 29e. Una clave estable CANCELADA (la base dudó y la cerró): el reintento usa una clave nueva y la plata se mueve igual
   const e = nuevoEntorno({ modulos: ['gastos.js'], dbExtra: { async eliminarGasto() { return true; } } });
   e.sembrar({ Franco: { 'USD cash': 100 } });

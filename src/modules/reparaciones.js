@@ -379,6 +379,12 @@ const Reparaciones = {
         </div>
         <button class="btn btn-primary" onclick="Reparaciones.saveOrder()">✅ Guardar cambios</button>
       </div>
+      <!-- Más acciones: «Borrar orden» vive acá adentro y en rojo, con un área táctil de 44 px, para que no se toque sin querer -->
+      <details class="rep-mas" style="margin:0 0 24px;border-top:1px solid var(--border);padding-top:10px">
+        <summary style="min-height:44px;display:flex;align-items:center;cursor:pointer;font-size:13px;color:var(--text-secondary);list-style:none">⋯ Más acciones</summary>
+        <button class="btn btn-red" id="rep-btn-borrar" onclick="Reparaciones.borrarOrden()" style="min-height:44px;width:100%;justify-content:center;margin-top:6px"><i class="ti ti-trash"></i> Borrar orden</button>
+        <div style="font-size:11px;color:var(--text-secondary);margin-top:6px">Borra la orden para siempre. Si tiene pagos o repuestos de stock, primero se revierten (la plata vuelve a su caja y el repuesto al inventario) y queda el rastro en el historial de caja.</div>
+      </details>
     `;
     setTimeout(() => this._cargarMsgsSeguimiento(), 0);
   },
@@ -1040,6 +1046,18 @@ const Reparaciones = {
     const o = State.reparaciones.find(x => x.id === this.currentId);
     if (!o) return;
     if (!confirm(`¿Cancelar la orden ${o.id}? Los pagos se revertirán en sus cajas y los repuestos de stock volverán al inventario.`)) return;
+    const r = await this._revertirMovimientos(o);
+    if (r.error) { toast(r.error); return; }
+    this.renderList(); this.renderDetail();
+    toast(r.avisos.length
+      ? 'Orden cancelada, pero quedaron cosas sin resolver.'
+      : 'Orden cancelada y movimientos revertidos.');
+    if (r.avisos.length) toast('⚠️ ' + r.avisos.join(' · '));
+  },
+
+  // Revierte los cobros (a sus cajas) y devuelve los repuestos de stock de UNA orden, y la deja «rechazada». Lo usan «Cancelar orden» y «Borrar orden».
+  // Devuelve { error } si no pudo avanzar (con el texto para mostrar) o { avisos, inicializado } si terminó (avisos = lo que quedó sin resolver).
+  async _revertirMovimientos(o) {
     // Cada reverso lleva una clave ESTABLE: la del pago (id permanente que le da la
     // base), así un cobro nuevo e idéntico nunca reutiliza la clave de uno viejo.
     // Orden de pasos, pensado para poder repetir «Cancelar» sin perder nada:
@@ -1050,13 +1068,12 @@ const Reparaciones = {
     // Los pagos y repuestos se borran AL FINAL: hasta no haber repuesto el stock, la
     // base todavía sabe qué repuestos hay que devolver.
     if (o.pagos.some(p => !p.id)) {
-      toast('Esta orden tiene un cobro sin identificar (recién cargado): recargá la página y volvé a cancelar.');
-      return;
+      return { error: 'Esta orden tiene un cobro sin identificar (recién cargado): recargá la página y volvé a cancelar.' };
     }
     const revertido = await State.moverVarias(o.pagos.map(p => ({
       persona: p.persona, bolsillo: p.bolsillo, delta: -State.cent(p.monto),
       ref: { clave: `rep-cancelar-${o.id}-${p.id}`, tipo: 'reparacion_cancelada', referencia: o.id, descripcion: `Se canceló la reparación ${o.id}` } })), { atomico: false });
-    if (!revertido) { toast('La orden NO se canceló del todo: alguna caja no devolvió la plata. Volvé a tocar «Cancelar»: lo que ya volvió no se repite.'); return; }
+    if (!revertido) return { error: 'La orden NO se canceló del todo: alguna caja no devolvió la plata. Volvé a tocar «Cancelar»: lo que ya volvió no se repite.' };
     // El estado de la ORDEN ya no decide si hay que devolver stock: eso lo dice
     // `devolucionEstado` de cada repuesto. Antes se usaba `o.estado === 'rechazado'`
     // como comprobante, y si fallaba el segundo repuesto de dos, el reintento no
@@ -1078,8 +1095,7 @@ const Reparaciones = {
     o.estado = 'rechazado'; o.equipoDevuelto = true; o.custodio = '';
     if (!(await DB.actualizarReparacion(o))) {
       Object.assign(o, previo);
-      toast('⚠️ La plata ya volvió a las cajas, pero no se pudo marcar la orden como cancelada. Volvé a tocar «Cancelar»: no se devuelve dos veces.');
-      return;
+      return { error: '⚠️ La plata ya volvió a las cajas, pero no se pudo marcar la orden como cancelada. Volvé a tocar «Cancelar»: no se devuelve dos veces.' };
     }
     const avisos = [];
     const devueltos = [];   // ids de repuestos con devolución CONFIRMADA: los únicos que se borran
@@ -1136,7 +1152,8 @@ const Reparaciones = {
         avisos.push(`no se pudo confirmar la devolución de "${r.nombre || r.stockId}" — ⚠️ verificá el stock antes de ajustar`);
       }
     }
-    if (!(await DB.limpiarMovimientosReparacion(o.id, devueltos))) {
+    const idsPagos = (o.pagos || []).map(x => x.id);          // solo los cobros que se revirtieron acá (un cobro que esta pantalla no conoce NO se borra sin devolverlo)
+    if (!(await DB.limpiarMovimientosReparacion(o.id, devueltos, idsPagos))) {
       avisos.push('no se pudieron borrar los pagos y repuestos de la orden (la plata YA volvió; borralos a mano)');
     } else {
       o.pagos = [];
@@ -1145,11 +1162,65 @@ const Reparaciones = {
       o.repuestos = o.repuestos.filter(r => !r.fromStock || !devueltos.includes(r.id));
     }
     if (!inicializado) avisos.push('no se pudo preparar la devolución de los repuestos: NO se devolvió ninguno');
-    this.renderList(); this.renderDetail();
-    toast(avisos.length
-      ? 'Orden cancelada, pero quedaron cosas sin resolver.'
-      : 'Orden cancelada y movimientos revertidos.');
-    if (avisos.length) toast('⚠️ ' + avisos.join(' · '));
+    return { avisos, inicializado };
+  },
+
+  // ── Borrar la orden ───────────────────────────────────
+  // Qué tiene la orden, en palabras: «2 pagos por $X (Franco · ARS cash) y 1 repuesto de stock».
+  _resumenMovimientos(o) {
+    const pagos = o.pagos || [], reps = o.repuestos || [];
+    const deStock = reps.filter(r => r.fromStock), otros = reps.length - deStock.length;
+    const porCaja = {};
+    pagos.forEach(p => { const k = `${p.persona} · ${p.bolsillo}`; porCaja[k] = (porCaja[k] || 0) + (Number(p.monto) || 0); });
+    const fmt = (k, v) => (k.split(' · ')[1] || '').startsWith('ARS') ? State.fmtARS(v) : State.fmtUSD(v);
+    const partes = [];
+    if (pagos.length) partes.push(`${pagos.length} pago${pagos.length === 1 ? '' : 's'} por ${Object.entries(porCaja).map(([k, v]) => `${fmt(k, v)} en caja ${k}`).join(' y ')}`);
+    if (deStock.length) partes.push(`${deStock.length} repuesto${deStock.length === 1 ? '' : 's'} de stock (${deStock.map(r => r.nombre || r.stockId).join(', ')})`);
+    if (otros) partes.push(`${otros} repuesto${otros === 1 ? '' : 's'} anotado${otros === 1 ? '' : 's'} sin stock`);
+    return { texto: partes.join(' y '), conPlata: pagos.length > 0, conStock: deStock.length > 0 };
+  },
+
+  // Borra la orden para siempre. Sin pagos ni repuestos de stock: confirma y borra. Con ellos: dice qué tiene, ofrece revertir PRIMERO
+  // (plata de vuelta a su caja con el reverso de siempre y repuestos al stock) y recién si todo volvió, borra. Si algo falla, NO borra.
+  async borrarOrden() {
+    const o = State.reparaciones.find(x => x.id === this.currentId);
+    if (!o || this._borrando) return;
+    const ficha = `Orden ${o.id} · ${o.cliente} · ${o.equipo}`;
+    const res = this._resumenMovimientos(o);
+    if (!this.hasMovimientos(o)) {
+      if (!confirm(`¿Borrar esta orden para siempre?\n\n${ficha}\n\nNo tiene pagos ni repuestos. No se puede deshacer.`)) return;
+    } else {
+      if (!confirm(`${ficha}\n\nTiene ${res.texto}.\n\nPara borrarla primero hay que revertir: ${res.conPlata ? 'los cobros vuelven a su caja' : ''}${res.conPlata && res.conStock ? ' y ' : ''}${res.conStock ? 'los repuestos de stock vuelven al inventario' : ''}${!res.conPlata && !res.conStock ? 'los repuestos anotados se borran con la orden' : ''}. Queda el rastro en el historial de caja (los reversos son movimientos nuevos).\n\n¿Revertir y borrar la orden? No se puede deshacer.`)) return;
+    }
+    this._borrando = true;
+    try {
+      if (this.hasMovimientos(o)) {
+        const r = await this._revertirMovimientos(o);
+        if (r.error) { toast(r.error + ' La orden NO se borró.'); this.renderList(); this.renderDetail(); return; }
+        this.renderList(); this.renderDetail();
+        const quedaStock = (o.repuestos || []).some(x => x.fromStock);
+        if (r.avisos.length || !r.inicializado || (o.pagos || []).length || quedaStock) {
+          toast('⚠️ La orden NO se borró: quedaron cosas sin resolver. ' + (r.avisos.join(' · ') || 'Revisá los pagos y repuestos de la orden.'));
+          return;
+        }
+      }
+      // El borrado lo hace la BASE de una sola vez: bloquea la orden, comprueba que no queden pagos ni repuestos de stock (incluso uno que esta pantalla no conozca) y borra.
+      const b = await DB.eliminarReparacion(o.id);
+      if (!b.ok) {
+        toast(b.error === 'CAJA_CON_COBRO'
+          ? 'La orden NO se borró: el libro de cajas muestra plata de esta orden que entró y no volvió (¿un cobro recién cargado en otra pestaña?). Recargá la página, revisá la orden y volvé a intentar.'
+          : b.error === 'TIENE_MOVIMIENTOS'
+          ? 'La orden NO se borró: en la base todavía tiene pagos o repuestos de stock que esta pantalla no conocía. Recargá la página y revisá la orden.'
+          : b.error === 'ORDEN_INEXISTENTE' ? 'La orden ya no existe en la base. Recargá la página.'
+          : b.error === 'no autorizado' ? 'Tu usuario no está autorizado para borrar órdenes.'
+          : 'No se pudo borrar la orden en la base. Sigue en la lista: probá de nuevo (si recién se aplicó una actualización, falta correr el script 41).');
+        return;
+      }
+      State.reparaciones = State.reparaciones.filter(x => x.id !== o.id);
+      this.currentId = State.reparaciones[0] ? State.reparaciones[0].id : null;
+      this.renderList(); this.renderDetail(); this.syncMobileView(false);
+      toast(`Orden ${o.id} borrada.`);
+    } finally { this._borrando = false; }
   },
 };
 

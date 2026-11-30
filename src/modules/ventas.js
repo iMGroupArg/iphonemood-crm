@@ -2741,7 +2741,8 @@ const Ventas = {
     const v = State.ventas.find(x => x.id === id);
     if (!v) return;
     const total = v.items.reduce((s, i) => s + i.precio, 0);
-    const pagado = v.pagos.reduce((s, p) => s + p.monto, 0);
+    // El equipo entregado en parte de pago (canje) cuenta como pagado: igual que en la ficha, el cobro y el recibo.
+    const pagado = v.pagos.reduce((s, p) => s + p.monto, 0) + (v.tradeIn?.valor || 0);
     const cobroV = this._cobroVisible(v, total, pagado);
     const saldo = cobroV.dif;
     const profitTotal = v.items.reduce((s,i)=>s+(i.precio-(i.costo||0)),0);
@@ -2811,7 +2812,7 @@ const Ventas = {
     <div class="section">
       <h3>PAGOS REGISTRADOS</h3>
       <table><thead><tr><th>Fecha</th><th>Método</th><th>Monto</th></tr></thead>
-      <tbody>${v.pagos.map(p=>`<tr><td>${v.fecha}</td><td>${p.bolsillo}${p.esTarjeta?' (Tarjeta)':''}</td><td>${p.bolsillo?.startsWith('ARS')?`$ ${(p.monto*(p.cotizacionDiferencial||State.refBlue)).toLocaleString('es-AR')} ARS (USD ${p.monto} @ $${(p.cotizacionDiferencial||State.refBlue).toLocaleString('es-AR')})`:State.fmtUSD(p.monto)}</td></tr>`).join('')}</tbody>
+      <tbody>${v.pagos.map(p=>`<tr><td>${v.fecha}</td><td>${p.bolsillo}${p.esTarjeta?' (Tarjeta)':''}</td><td>${p.bolsillo?.startsWith('ARS')?`$ ${(p.monto*(p.cotizacionDiferencial||State.refBlue)).toLocaleString('es-AR')} ARS (USD ${p.monto} @ $${(p.cotizacionDiferencial||State.refBlue).toLocaleString('es-AR')})`:State.fmtUSD(p.monto)}</td></tr>`).join('')}${v.tradeIn?.valor > 0 ? `<tr><td>${v.fecha}</td><td>Canje: ${State.esc(v.tradeIn.modelo || 'equipo entregado')}</td><td>${State.fmtUSD(v.tradeIn.valor)}</td></tr>` : ''}</tbody>
       </table>
     </div>
 

@@ -10,12 +10,32 @@ let n = 0;
 const caso = (nombre, fn) => { n++; fn(); console.log(`ok ${n} - ${nombre}`); };
 
 // El criterio es el de las pantallas de Ventas para una venta YA guardada: pagos (su monto) + canje.
-function cargar({ ventas = [], deudas = [] } = {}) {
-  const abiertos = [], escritos = [];
-  const ctx = { console, Math, Number, Array, Object, String, Date, Intl, window: { innerWidth: 1200, open: (url) => { abiertos.push(url); return { document: { write: (h) => escritos.push(h), close() {} } }; } }, document: {}, State: { ventas, deudas, deudaPagos: [], refBlue: 1500, parseFecha: (f) => new Date(f), esc: (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])) } };
+function cargar({ ventas = [], deudas = [], errorCierre = null, filasCierre = 1 } = {}) {
+  const abiertos = [], escritos = [], toasts = [], consultas = [], alertas = [];
+  const ctx = { console, Math, Number, Array, Object, String, Date, Intl, window: { innerWidth: 1200, __APP_CONFIG__: { SUPABASE_URL: 'u', SUPABASE_ANON_KEY: 'k' }, open: (url) => { abiertos.push(url); return { document: { write: (h) => escritos.push(h), close() {} } }; } }, document: {}, toast: (t) => toasts.push(String(t)), DB: { personaId: () => 'p1' }, __cfg: 1,
+    alert: (t) => alertas.push(String(t)), confirm: () => true,
+    supabase: { createClient: () => ({ from: (t) => {
+      const st = { t, op: 'select' };
+      const b = {
+        select() { st.sel = true; return b; }, insert(o) { st.op = 'insert'; return b; }, update(o) { st.op = 'update'; st.val = o; return b; }, delete() { st.op = 'delete'; return b; },
+        eq(c, v) { st.id = v; return b; }, single() { st.single = true; return b; },
+        then(res, rej) {
+          consultas.push([st.t, st.val, st.id, st.op]);
+          let r = { data: null, error: null };
+          if (st.t === 'ventas' && st.op === 'update') r = errorCierre ? { data: null, error: errorCierre } : { data: st.sel ? Array.from({ length: filasCierre }, () => ({ id: st.id })) : null, error: null };
+          else if (st.t === 'deuda_pagos' && st.op === 'insert') r = { data: { id: 77 }, error: null };
+          else if (st.t === 'deuda_pagos' && st.op === 'select' && st.single) r = { data: { monto: 10 }, error: null };
+          else if (st.t === 'deuda_pagos' && st.op === 'select') r = { data: [{ monto: 5 }], error: null };
+          else if (st.t === 'venta_pagos' && st.op === 'insert') r = { data: { id: 78 }, error: null };
+          return Promise.resolve(r).then(res, rej);
+        },
+      };
+      return b;
+    } }) },
+    State: { ventas, deudas, deudaPagos: [], refBlue: 1500, parseFecha: (f) => new Date(f), esc: (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])) } };
   vm.createContext(ctx);
   vm.runInContext(`${codigo}\nthis.__CC = CuentaCorriente;`, ctx);
-  return { CC: ctx.__CC, ctx, abiertos, escritos };
+  return { CC: ctx.__CC, ctx, abiertos, escritos, toasts, consultas, alertas };
 }
 const venta = (id, { total = 700, pagos = [], canje = 0, cliente = 'Cliente A', tel = '3411111111', tipo = 'minorista', canjeModelo = 'iPhone 12' } = {}) => ({
   id, cliente, clienteTel: tel, fecha: '10/11/2026', fechaISO: '2026-11-10', estado: 'abierta', tipoVenta: tipo, items: [{ nombre: 'iPhone 15', precio: total }], pagos,
@@ -97,5 +117,75 @@ caso('el modelo del canje (texto libre) se escapa en el historial y en el compro
   CC.generarComprobante(v, { nombre: 'Cliente A', tel: '' });
   const h = escritos.join('');
   assert.ok(!h.includes('<img src=x') && h.includes('&lt;img'), h.slice(-700));
+});
+const caso2 = (nombre, fn) => { n++; return fn().then(() => console.log(`ok ${n} - ${nombre}`)); };
+await caso2('al cobrar lo que falta de una venta con canje, la venta se cierra (el canje cuenta) y se guarda el cierre en la base', async () => {
+  const v = venta(11, { total: 700, canje: 600, pagos: [] });
+  const { CC, consultas } = cargar({ ventas: [v] });
+  await CC._pagarVenta(11, 100, 'USD', 'Franco', 'USD cash');
+  assert.strictEqual(v.estado, 'cerrada');
+  assert.ok(consultas.some((c) => c[0] === 'ventas' && c[1].estado === 'cerrada' && c[2] === 11));
+});
+await caso2('si la base falla al cerrar la venta, NO se marca cerrada en pantalla y se avisa (el cobro ya quedó registrado)', async () => {
+  const v = venta(12, { total: 700, canje: 600, pagos: [] });
+  const { CC } = cargar({ ventas: [v], errorCierre: { message: 'falló' } });
+  const r = await CC._pagarVenta(12, 100, 'USD', 'Franco', 'USD cash');
+  assert.strictEqual(v.estado, 'abierta');
+  assert.ok(r && r.aviso.includes('venta #12') && r.aviso.includes('NO se pudo marcar como cerrada') && r.aviso.includes('no lo repitas'), JSON.stringify(r));
+});
+await caso2('si el cobro no alcanza para cubrir (con el canje), la venta no se cierra ni se toca la base', async () => {
+  const v = venta(13, { total: 700, canje: 300, pagos: [] });
+  const { CC, consultas } = cargar({ ventas: [v] });
+  await CC._pagarVenta(13, 100, 'USD', 'Franco', 'USD cash');
+  assert.strictEqual(v.estado, 'abierta');
+  assert.ok(!consultas.some((c) => c[0] === 'ventas'));
+});
+n++;
+{   // El PDF de detalle de Ventas también resta el canje (mismo bug de plata)
+  const rutaVentas = RAIZ + ['src', 'modules', 'ventas'].join('/') + '.js';
+  const src = fs.readFileSync(rutaVentas, 'utf8').replace(/export default [A-Za-z]+;?\s*$/m, '');
+  const htmls = [];
+  const ctx = { console, Math, Number, Array, Object, String, Date, Intl, JSON, Set, Map, window: {}, document: {}, localStorage: { getItem: () => null, setItem() {} },
+    State: { ventas: [venta(20, { total: 700, canje: 350, pagos: [pago(100)], canjeModelo: '<img src=x onerror=alert(1)>' })], stock: [], refBlue: 1500, esc: (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])), fmtUSD: (x) => 'USD ' + Number(x).toFixed(2), fmtARS: (x) => String(x) },
+    toast() {}, Stock: {}, DB: {} };
+  vm.createContext(ctx);
+  vm.runInContext(`${src}\nthis.__V = Ventas;`, ctx);
+  ctx.__V._abrirVentanaPDF = (h) => htmls.push(h);
+  ctx.__V.generarDetallePDF(20);
+  const h = htmls[0] || '';
+  assert.ok(/Total Pagado: <b>\$450\.00 USD/.test(h) && /Saldo: <b>\$-250\.00 USD/.test(h) && h.includes('Total Venta: <b>$700.00 USD') && h.includes('Canje: &lt;img src=x') && !h.includes('<img src=x') && h.includes('<td>USD 350.00</td>'), h.slice(-700));
+  console.log(`ok ${n} - el PDF de detalle de Ventas descuenta el canje (pagado 450; el saldo pendiente de 250 sale como −250, la convención de ese PDF) y lo lista entre los pagos`);
+}
+await caso2('un update que NO toca ninguna fila (sin error, por ejemplo por permisos) tampoco cuenta como cerrado: la venta sigue abierta y se avisa', async () => {
+  const v = venta(14, { total: 700, canje: 600, pagos: [] });
+  const { CC } = cargar({ ventas: [v], filasCierre: 0 });
+  const r = await CC._pagarVenta(14, 100, 'USD', 'Franco', 'USD cash');
+  assert.strictEqual(v.estado, 'abierta');
+  assert.ok(r && r.aviso.includes('venta #14'));
+});
+await caso2('cobrar la deuda manual de una venta cubierta cierra la venta; si la base falla, avisa sin pedir repetir el cobro', async () => {
+  for (const [errorCierre, cierra] of [[null, true], [{ message: 'x' }, false]]) {
+    const v = venta(15, { total: 700, canje: 600, pagos: [] });
+    const { CC, ctx } = cargar({ ventas: [v], errorCierre, deudas: [{ id: 5, cliente: 'Cliente A', clienteTel: '3411111111', moneda: 'USD', monto: 100, montoPagado: 0, estado: 'activa', concepto: '15', descripcion: 'venta' }] });
+    const r = await CC._pagarDeudaManual(5, 100, 'USD', 'Franco', 'USD cash', '', 1);
+    assert.strictEqual(v.estado === 'cerrada', cierra);
+    assert.strictEqual(!!(r && r.aviso), !cierra);
+  }
+});
+await caso2('borrar el pago que cubría una venta cerrada: si la base no reabre, la venta queda marcada cerrada en pantalla y se avisa con una alerta (no un toast que se pisa)', async () => {
+  const v = venta(16, { total: 700, canje: 0, pagos: [pago(700)] }); v.estado = 'cerrada';
+  const { CC, ctx, alertas, toasts } = cargar({ ventas: [v], errorCierre: { message: 'x' }, deudas: [{ id: 6, cliente: 'Cliente A', clienteTel: '3411111111', moneda: 'USD', monto: 700, montoPagado: 700, estado: 'pagada', concepto: '16', descripcion: 'venta' }] });
+  ctx.State.showToast = () => {}; ctx.State.deudaPagos = [{ id: 77, deudaId: 6 }]; CC._rerender = () => {};
+  await CC.borrarPagoDeuda(77, 6, 700);
+  assert.strictEqual(v.estado, 'cerrada');
+  assert.ok(alertas.some((a) => a.includes('venta #16') && a.includes('CERRADA')), alertas.join('|'));
+});
+await caso2('borrar el pago y reabrir la venta cuando la base confirma: queda abierta y sin alertas', async () => {
+  const v = venta(17, { total: 700, canje: 0, pagos: [pago(700)] }); v.estado = 'cerrada';
+  const { CC, ctx, alertas } = cargar({ ventas: [v], deudas: [{ id: 7, cliente: 'Cliente A', clienteTel: '3411111111', moneda: 'USD', monto: 700, montoPagado: 700, estado: 'pagada', concepto: '17', descripcion: 'venta' }] });
+  ctx.State.showToast = () => {}; ctx.State.deudaPagos = [{ id: 77, deudaId: 7 }]; CC._rerender = () => {};
+  await CC.borrarPagoDeuda(77, 7, 700);
+  assert.strictEqual(v.estado, 'abierta');
+  assert.strictEqual(alertas.length, 0);
 });
 console.log(`\n${n} casos ok`);

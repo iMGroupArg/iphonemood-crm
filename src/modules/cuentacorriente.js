@@ -937,11 +937,12 @@ const CuentaCorriente = {
         const entro = await State.acreditarCaja(persona, bolsillo, montoCaja,
           { tipo: 'cuenta_corriente', descripcion: 'Cobro de deuda en cuenta corriente' });
         if (!entro) throw new Error('No se pudo acreditar la plata en la caja (mirá el aviso anterior). El cobro NO se registró.');
+        let resultadoPago;
         try {
           if (opcion.tipo === 'deuda') {
-            await this._pagarDeudaManual(opcion.id, monto, moneda, persona, bolsillo, notas, cotizUsada);
+            resultadoPago = await this._pagarDeudaManual(opcion.id, monto, moneda, persona, bolsillo, notas, cotizUsada);
           } else {
-            await this._pagarVenta(opcion.id, monto, moneda, persona, bolsillo);
+            resultadoPago = await this._pagarVenta(opcion.id, monto, moneda, persona, bolsillo);
           }
         } catch (errRegistro) {
           // La plata ya había entrado pero el cobro no quedó anotado: se saca.
@@ -960,6 +961,8 @@ const CuentaCorriente = {
         if (!this._clienteActual) this._vista = 'lista';
         this._rerender();
         State.showToast?.('Pago registrado correctamente');
+        // Si la venta quedó cubierta pero la base no confirmó el cierre: aviso que no se pierde entre toasts y sin pedir repetir el cobro.
+        if (resultadoPago && resultadoPago.aviso) alert(resultadoPago.aviso);
       } catch (e) {
         errEl.textContent = 'Error: ' + e.message;
         errEl.style.display = 'block';
@@ -1016,6 +1019,7 @@ const CuentaCorriente = {
 
     // Si la deuda está vinculada a una venta (concepto = ventaId), sincronizar venta_pagos
     const ventaId = deuda.concepto ? parseInt(deuda.concepto) : null;
+    let aviso = null;
     if (ventaId) {
       const personaId = DB.personaId(persona);
       if (personaId) {
@@ -1035,11 +1039,12 @@ const CuentaCorriente = {
         const total = v.items.reduce((s, i) => s + i.precio, 0);
         const pagado = this.pagadoVenta(v);
         if ((total - pagado) <= 0.5) {
-          await supa2.from('ventas').update({ estado: 'cerrada' }).eq('id', ventaId);
-          v.estado = 'cerrada';
+          if (await this._cambiarEstadoVenta(supa2, ventaId, 'cerrada')) v.estado = 'cerrada';
+          else aviso = this._avisoCierreFallido(ventaId);
         }
       }
     }
+    return aviso ? { aviso } : undefined;
   },
 
   async borrarPagoDeuda(pagoId, deudaId, monto) {
@@ -1060,6 +1065,7 @@ const CuentaCorriente = {
       const { data: pagosRestantes } = await supa2.from('deuda_pagos').select('monto').eq('deuda_id', deudaId);
       const nuevoPagado = (pagosRestantes || []).reduce((s, p) => s + Number(p.monto), 0);
 
+      let avisoReabrir = null;
       // 4. Actualizar deuda en DB y en memoria
       await supa2.from('deudas_manuales').update({ monto_pagado: nuevoPagado, estado: 'activa' }).eq('id', deudaId);
 
@@ -1073,8 +1079,9 @@ const CuentaCorriente = {
         if (ventaId) {
           const v = (State.ventas || []).find(x => x.id === ventaId);
           if (v && v.estado === 'cerrada') {
-            await supa2.from('ventas').update({ estado: 'abierta' }).eq('id', ventaId);
-            v.estado = 'abierta';
+            // Solo se reabre en pantalla si la base lo confirmó; si no, se avisa al final (un toast no se pisa con el de «Pago eliminado»).
+            if (await this._cambiarEstadoVenta(supa2, ventaId, 'abierta')) v.estado = 'abierta';
+            else avisoReabrir = `El pago se borró, pero la venta #${ventaId} quedó CERRADA y ya tiene saldo pendiente: no se pudo reabrir. Avisá para corregirla.`;
           }
         }
       }
@@ -1082,6 +1089,7 @@ const CuentaCorriente = {
       State.deudaPagos = (State.deudaPagos || []).filter(p => p.id !== pagoId);
       State.showToast?.('Pago eliminado');
       toast?.('Pago eliminado');
+      if (avisoReabrir) alert(avisoReabrir);
       // Re-renderizar
       const clientes = this.getClientesConDeuda();
       const key = this._clienteActual?.key;
@@ -1091,6 +1099,16 @@ const CuentaCorriente = {
     } catch(e) {
       alert('Error al borrar el pago: ' + e.message);
     }
+  },
+
+  // Cambia el estado de una venta y confirma que la base LO HIZO (sin error y exactamente una fila): un update que no toca ninguna fila (p. ej. por permisos) no da error y no se puede dar por hecho.
+  async _cambiarEstadoVenta(supa2, ventaId, estado) {
+    const { data, error } = await supa2.from('ventas').update({ estado }).eq('id', ventaId).select('id');
+    if (error) { console.error('No se pudo cambiar el estado de la venta:', error); return false; }
+    return Array.isArray(data) && data.length === 1;
+  },
+  _avisoCierreFallido(ventaId) {
+    return `La venta #${ventaId} quedó cubierta pero NO se pudo marcar como cerrada. El cobro SÍ quedó registrado: no lo repitas. Avisá para cerrarla a mano.`;
   },
 
   async _pagarVenta(ventaId, montoUSD, moneda, persona, bolsillo) {
@@ -1120,8 +1138,9 @@ const CuentaCorriente = {
       const total = v.items.reduce((s, i) => s + i.precio, 0);
       const pagado = this.pagadoVenta(v);
       if ((total - pagado) <= 0.5) {
-        await supa2.from('ventas').update({ estado: 'cerrada' }).eq('id', ventaId);
-        v.estado = 'cerrada';
+        // Solo se marca cerrada en pantalla si la base lo confirmó: si no, la venta sigue abierta y se avisa sin pedir repetir el cobro.
+        if (await this._cambiarEstadoVenta(supa2, ventaId, 'cerrada')) v.estado = 'cerrada';
+        else return { aviso: this._avisoCierreFallido(ventaId) };
       }
     }
   },

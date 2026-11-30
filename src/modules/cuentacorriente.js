@@ -10,10 +10,24 @@ const CuentaCorriente = {
 
   // ── Helpers de cálculo ───────────────────────────────────────────────────────
 
+  // Lo que cubre un pago: su monto, igual que en las pantallas de Ventas para una venta ya guardada (lista, ficha y cobro). El diferencial de tarjeta no se descuenta acá
+  // porque Ventas tampoco lo descuenta en lo guardado: así las dos pantallas muestran el MISMO saldo.
+  pagoCubre(p) { return Number(p.monto) || 0; },
+  // El equipo que el cliente entregó como parte de pago (canje / trade-in) cuenta como pagado, igual que en Ventas.
+  canjeVenta(v) { return Number(v.tradeIn?.valor) || 0; },
+  pagadoVenta(v) { return (v.pagos || []).reduce((s, p) => s + this.pagoCubre(p), 0) + this.canjeVenta(v); },
+
+  // Fila del historial con el equipo entregado. El modelo es un texto libre cargado a mano: se escapa.
+  _filaCanje(v) {
+    return `<div style="display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--border);font-size:13px">
+          <div><span style="color:var(--text-secondary)">Venta #${State.esc(v.id)}</span> · Canje: ${State.esc(v.tradeIn?.modelo || 'equipo entregado')}</div>
+          <div style="font-weight:600;color:var(--green)">+USD ${this.canjeVenta(v).toFixed(2)}</div>
+        </div>`;
+  },
+
   saldoVenta(v) {
     const total  = v.items.reduce((s, i) => s + i.precio, 0);
-    const pagado = v.pagos.reduce((s, p) => s + p.monto, 0);
-    return Math.max(0, total - pagado);
+    return Math.max(0, total - this.pagadoVenta(v));
   },
 
   saldoDeuda(d) { return Math.max(0, d.monto - d.montoPagado); },
@@ -316,7 +330,7 @@ const CuentaCorriente = {
     );
     const pagosVentas = c.ventasAbiertas.flatMap(v => v.pagos.map(p => ({ ...p, ventaId: v.id, fecha: v.fecha })));
 
-    if (pagosDeudas.length + pagosVentas.length > 0) {
+    if (pagosDeudas.length + pagosVentas.length + c.ventasAbiertas.filter(v => this.canjeVenta(v) > 0).length > 0) {
       const pagoDeudaHTML = p => {
         const esARS = p.bolsillo?.startsWith('ARS');
         const montoDisplay = `+USD ${p.monto.toFixed(2)}${esARS ? ` (~$${Math.round(p.monto * State.refBlue).toLocaleString('es-AR')} ARS)` : ''}`;
@@ -335,6 +349,7 @@ const CuentaCorriente = {
           <div><span style="color:var(--text-secondary)">Venta #${p.ventaId}</span> · ${p.persona} · ${p.bolsillo}</div>
           <div style="font-weight:600;color:var(--green)">+USD ${p.monto.toFixed(2)}</div>
         </div>`),
+        ...c.ventasAbiertas.filter(v => this.canjeVenta(v) > 0).map(v => this._filaCanje(v)),
         ...pagosDeudas.map(p => pagoDeudaHTML(p))
       ];
       body.appendChild(this._seccion('Historial de pagos', items.join('')));
@@ -371,8 +386,8 @@ const CuentaCorriente = {
 
   _cardVenta(v) {
     const total  = v.items.reduce((s, i) => s + i.precio, 0);
-    const pagado = v.pagos.reduce((s, p) => s + p.monto, 0);
-    const saldo  = Math.max(0, total - pagado);
+    const pagado = this.pagadoVenta(v);
+    const saldo  = this.saldoVenta(v);
     const dias   = this.antiguedadDias(v);
     const color  = dias > 30 ? 'var(--red)' : dias > 15 ? 'var(--amber)' : 'var(--text-secondary)';
     return `
@@ -388,7 +403,7 @@ const CuentaCorriente = {
           </div>
         </div>
         <div style="margin-top:8px;display:flex;gap:6px;font-size:12px;justify-content:space-between;align-items:center">
-          <span style="color:var(--text-secondary)">Total: USD ${total.toFixed(2)} · Pagado: USD ${pagado.toFixed(2)}</span>
+          <span style="color:var(--text-secondary)">Total: USD ${total.toFixed(2)} · Pagado: USD ${pagado.toFixed(2)}${this.canjeVenta(v) > 0 ? ` (incluye canje USD ${this.canjeVenta(v).toFixed(2)})` : ''}</span>
           <button data-comprobante="${v.id}" style="background:var(--bg);border:1px solid var(--border);border-radius:var(--radius-sm);padding:4px 10px;font-size:11px;cursor:pointer;display:flex;align-items:center;gap:4px"><i class="ti ti-file-text" style="font-size:13px"></i>Comprobante</button>
         </div>
       </div>`;
@@ -1018,7 +1033,7 @@ const CuentaCorriente = {
       if (v) {
         v.pagos.push({ persona, bolsillo, monto: montoUSD, esTarjeta: false, diferencialArs: 0, caja: `${persona}-${bolsillo}` });
         const total = v.items.reduce((s, i) => s + i.precio, 0);
-        const pagado = v.pagos.reduce((s, p) => s + p.monto, 0) + (v.tradeIn?.valor || 0);
+        const pagado = this.pagadoVenta(v);
         if ((total - pagado) <= 0.5) {
           await supa2.from('ventas').update({ estado: 'cerrada' }).eq('id', ventaId);
           v.estado = 'cerrada';
@@ -1103,7 +1118,7 @@ const CuentaCorriente = {
       });
       // Cerrar venta si el total queda cubierto (incluye trade-in)
       const total = v.items.reduce((s, i) => s + i.precio, 0);
-      const pagado = v.pagos.reduce((s, p) => s + p.monto, 0) + (v.tradeIn?.valor || 0);
+      const pagado = this.pagadoVenta(v);
       if ((total - pagado) <= 0.5) {
         await supa2.from('ventas').update({ estado: 'cerrada' }).eq('id', ventaId);
         v.estado = 'cerrada';
@@ -1115,8 +1130,7 @@ const CuentaCorriente = {
 
   generarComprobante(v, c) {
     const total  = v.items.reduce((s, i) => s + i.precio, 0);
-    const pagado = v.pagos.reduce((s, p) => s + p.monto, 0);
-    const saldo  = Math.max(0, total - pagado);
+    const saldo  = this.saldoVenta(v);
     const fecha  = new Date().toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric' });
     const num    = String(v.id).padStart(4, '0');
 
@@ -1172,13 +1186,17 @@ td { padding:10px 0; border-bottom:1px solid #f0f0f0; font-size:13px; }
     <tr class="total-row"><td>Total</td><td class="right">USD ${total.toFixed(2)}</td></tr>
   </tfoot>
 </table>
-${v.pagos.length ? `
+${v.pagos.length || this.canjeVenta(v) > 0 ? `
 <div style="margin-top:16px">
   <div class="meta-label" style="margin-bottom:8px">Pagos recibidos</div>
   ${v.pagos.map(p => `<div style="display:flex;justify-content:space-between;font-size:13px;padding:4px 0">
     <span style="color:#555">${p.persona} · ${p.bolsillo}</span>
-    <span style="font-weight:600">USD ${p.monto.toFixed(2)}</span>
+    <span style="font-weight:600">USD ${this.pagoCubre(p).toFixed(2)}</span>
   </div>`).join('')}
+  ${this.canjeVenta(v) > 0 ? `<div style="display:flex;justify-content:space-between;font-size:13px;padding:4px 0">
+    <span style="color:#555">Canje: ${State.esc(v.tradeIn?.modelo || 'equipo entregado')}</span>
+    <span style="font-weight:600">USD ${this.canjeVenta(v).toFixed(2)}</span>
+  </div>` : ''}
 </div>` : ''}
 <div class="saldo-box">
   <div><div class="saldo-label">Saldo pendiente</div><div style="font-size:12px;color:#aaa;margin-top:2px">A abonar al retirar</div></div>

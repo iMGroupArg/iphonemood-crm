@@ -26,6 +26,10 @@
       "destination": "/api/meli/conectar?_f=publicaciones"
     },
     {
+      "source": "/api/tiendanube/:accion",
+      "destination": "/api/meli/conectar?_f=tn&accion=:accion"
+    },
+    {
       "source": "/api/push/clave",
       "destination": "/api/meli/conectar?_f=push"
     },

@@ -11,6 +11,7 @@ const ctx = { State, console, toast: m => mensajes.push(m), alert: m => mensajes
   MeliOrdenes: { pintar() {}, filtrar(k) { this.filtro = k; } }, confirm: () => true };
 ctx.window = ctx; vm.createContext(ctx); vm.runInContext(fuente, ctx);
 const M = ctx.MeliFacturas, o = State.meliOrdenes[0];
+M.ATRASADAS_ACTIVA = true;   // las pruebas de la herramienta de atrasadas la ejercitan encendida; abajo hay pruebas de que por defecto está DESACTIVADA
 const datos = { tipo: 'C', pto_venta: 3, numero: 1234, emitida_el: '2020-01-01' };
 const limpiar = () => { State.meliFacturas = []; State.meliFacturasError = false; State.meliFacturasAusente = false; };
 let n = 0;
@@ -462,4 +463,20 @@ await caso('Engarces reales y vista de órdenes', () => {
   assert.match(db, /marcarFactura\(args\) \{ return supa.rpc\('meli_factura_marcar', args\); \}/);
   assert.match(ordenes, /o\.revertidaEn/); assert.match(ordenes, /o\.cerradaManual/); assert.match(leer('src/modules/meli-vincular.js'), /o\.cerradaManual/);
 });
+await caso('Atrasadas DESACTIVADA por defecto: la tarjeta avisa, no tiene campos ni botón de emitir, y las acciones no hacen nada', async () => {
+  const mf = ctx.MeliFacturas; const antes = mf.ATRASADAS_ACTIVA; mf.ATRASADAS_ACTIVA = false; State.meliFacturasAusente = false; State.meliFacturasError = false; State.atrasadas = { abierta: true, resumen: { cantidad: 9, total_centavos: 1 }, modo: 'produccion' };
+  try {
+    const h = mf.tarjetaAtrasadas();
+    assert.match(h, /Emitir facturas atrasadas/); assert.match(h, /Desactivada/); assert.match(h, /Mercado Libre ya factura estas ventas \(punto de venta 2\)\. Esta herramienta queda desactivada para no duplicar\./);
+    assert.doesNotMatch(h, /id="atr-desde"/); assert.doesNotMatch(h, /atr-emitir/); assert.doesNotMatch(h, /atrasadasEmitir|atrasadasVer/); assert.match(h, /<button[^>]*disabled/);
+    const toasts = []; const orig = ctx.toast; ctx.toast = (t) => toasts.push(t); let fetches = 0; const of = ctx.fetch; ctx.fetch = async () => { fetches++; return { ok: true, json: async () => ({}) }; };
+    await mf.atrasadasEmitir(null); await mf.atrasadasVer(null); mf.alternarAtr();
+    assert.equal(fetches, 0); assert.ok(toasts.some((t) => /queda desactivada/.test(t))); ctx.toast = orig; ctx.fetch = of;
+  } finally { mf.ATRASADAS_ACTIVA = antes; State.atrasadas = null; }
+});
+await caso('Atrasadas: el interruptor de pantalla está APAGADO en el código (no solo en las pruebas)', async () => {
+  const fuente = (await import('node:fs')).readFileSync(new URL('../src/modules/meli-facturas.js', import.meta.url), 'utf8');
+  assert.match(fuente, /ATRASADAS_ACTIVA: false,/);
+});
+
 console.log(`${n} casos pasan`);

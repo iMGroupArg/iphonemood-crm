@@ -156,4 +156,39 @@ await caso('El máximo por corrida se pasa a la base (4 por defecto, configurabl
   assert.equal(t.rpcs[0].args.p_limite, 2);
 });
 
+// ── Desactivada para ventas posteriores al 01/11/2026 (Mercado Libre ya las factura en el punto de venta 2) ──
+const { exigirHabilitada, LIMITE_SIN_INTERRUPTOR, MENSAJE_DESACTIVADA } = require('../api/_facturacion_atrasadas.js');
+await caso('Desactivada: un rango que llega después del 01/11/2026 se RECHAZA antes de tocar la base o ARCA', async () => {
+  for (const hasta of ['2026-11-02', '2026-11-30', '2026-12-07']) {
+    const t = armar(); let err = null;
+    try { await correr({ rpc: t.rpc, emitir: t.emitir }, { desde: '2026-10-01', hasta, fecha: '2026-11-04', pto_venta: 4 }); } catch (e) { err = e; }
+    assert.ok(err && codigo(err, 'ATRASADAS_DESACTIVADA'), hasta); assert.equal(err.message, MENSAJE_DESACTIVADA); assert.equal(t.rpcs.length, 0); assert.equal(t.emisiones.length, 0);
+  }
+});
+await caso('Desactivada: el caso real del 16/11 al 07/12 en el pto 4 con fecha 30/11 NO emite ni consulta nada', async () => {
+  const t = armar(); await assert.rejects(() => correr({ rpc: t.rpc, emitir: t.emitir, ahora: () => new Date('2026-12-07T10:00:00-03:00') }, { desde: '2026-11-16', hasta: '2026-12-07', fecha: '2026-11-30', pto_venta: 4 }), (e) => codigo(e, 'ATRASADAS_DESACTIVADA'));   // «hoy» = 07/12, como cuando se intentó
+  assert.equal(t.rpcs.length + t.emisiones.length, 0);
+});
+await caso('Hasta el 01/11/2026 inclusive sigue funcionando como antes (el límite es la fecha, sin sorpresas)', async () => {
+  assert.equal(LIMITE_SIN_INTERRUPTOR, '2026-11-01');
+  for (const hasta of ['2026-10-31', '2026-11-01']) { const t = armar({ ordenes: ['1'] }); const r = await correr({ rpc: t.rpc, emitir: t.emitir }, { desde: '2026-10-01', hasta, fecha: '2026-10-31', pto_venta: 4 }); assert.equal(r.estado, 'ok'); assert.equal(t.emisiones.length, 1); }
+});
+await caso('Interruptor explícito: con ARCA_ATRASADAS_POSTERIORES=SI sí deja (solo ese valor exacto; otros no)', async () => {
+  const p = { desde: '2026-11-16', hasta: '2026-12-07', fecha: '2026-11-04', pto_venta: 4 };
+  const t = armar({ ordenes: ['1'] }); const r = await correr({ rpc: t.rpc, emitir: t.emitir, env: { ...ENV, ARCA_ATRASADAS_POSTERIORES: 'SI' } }, p); assert.equal(r.estado, 'ok'); assert.equal(t.emisiones.length, 1);
+  for (const v of ['si', 'true', '1', 'SÍ', '', ' no ', undefined]) await assert.rejects(() => correr({ rpc: armar().rpc, emitir: armar().emitir, env: { ...ENV, ARCA_ATRASADAS_POSTERIORES: v } }, p), (e) => codigo(e, 'ATRASADAS_DESACTIVADA'), String(v));
+  assert.equal((await correr({ rpc: armar({ ordenes: ['1'] }).rpc, emitir: armar().emitir, env: { ...ENV, ARCA_ATRASADAS_POSTERIORES: ' SI ' } }, p)).estado, 'ok');   // los espacios no cuentan
+});
+await caso('Desactivada: no se puede esquivar con una fecha de comprobante vieja ni con otro punto de venta', async () => {
+  for (const [fecha, pto] of [['2026-10-31', 4], ['2026-10-31', 2], ['2026-11-01', 3]]) { const t = armar(); await assert.rejects(() => correr({ rpc: t.rpc, emitir: t.emitir }, { desde: '2026-11-02', hasta: '2026-12-07', fecha, pto_venta: pto }), (e) => codigo(e, 'ATRASADAS_DESACTIVADA')); assert.equal(t.emisiones.length, 0); }
+});
+await caso('exigirHabilitada: solo mira «hasta»; el mensaje es el pedido', () => {
+  assert.doesNotThrow(() => exigirHabilitada({ hasta: '2026-11-01' }, {})); assert.throws(() => exigirHabilitada({ hasta: '2026-11-02' }, {}), (e) => codigo(e, 'ATRASADAS_DESACTIVADA'));
+  assert.equal(MENSAJE_DESACTIVADA, 'Mercado Libre ya factura estas ventas (punto de venta 2). Esta herramienta queda desactivada para no duplicar.');
+});
+await caso('Worker: el rechazo sale como error con su código y el mensaje, sin emitir (acción arca_atrasadas)', async () => {
+  const w = (await import('node:fs')).readFileSync(new URL('../api/meli/worker.js', import.meta.url), 'utf8');
+  assert.match(w, /req\.body\.accion === 'arca_atrasadas'/); assert.match(w, /estado: 'error', codigo, mensaje: e instanceof ErrorArca \? e\.message : null/);
+});
+
 console.log(`\n${n - fallos}/${n} ok`); process.exit(fallos ? 1 : 0);

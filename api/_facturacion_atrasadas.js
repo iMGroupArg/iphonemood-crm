@@ -17,6 +17,15 @@ const A = require('./_arca.js');
 const { emitirFacturaOrden } = require('./_facturacion.js');
 
 const primera = (x) => (Array.isArray(x) ? x[0] : x);
+
+// Mercado Libre ya factura estas ventas en el punto de venta 2: emitirlas desde acá las DUPLICA (ya pasó con 103 facturas, anuladas con notas de crédito).
+// Por eso el servidor RECHAZA cualquier pedido que incluya ventas posteriores a esta fecha, salvo que alguien encienda a propósito la variable
+// ARCA_ATRASADAS_POSTERIORES=SI en Vercel. Así una llamada directa (sin pasar por la pantalla) tampoco emite.
+const LIMITE_SIN_INTERRUPTOR = '2026-11-01';
+const MENSAJE_DESACTIVADA = 'Mercado Libre ya factura estas ventas (punto de venta 2). Esta herramienta queda desactivada para no duplicar.';
+function exigirHabilitada({ hasta }, env) {
+  if (hasta > LIMITE_SIN_INTERRUPTOR && String((env && env.ARCA_ATRASADAS_POSTERIORES) || '').trim() !== 'SI') throw new A.ErrorArca('ATRASADAS_DESACTIVADA', MENSAJE_DESACTIVADA);
+}
 const FECHA = /^(\d{4})-(\d{2})-(\d{2})$/;
 const hoyAR = (ahora) => new Date(ahora.getTime() - 3 * 3600e3).toISOString().slice(0, 10);
 
@@ -43,6 +52,7 @@ function validarPedido(p = {}, ahora = new Date()) {
 // Una corrida: emite hasta `maxPorCorrida` facturas. Devuelve { estado, emitidas, omitidas, quedan, detenido, ambiente, ptoVenta, fecha }.
 async function correrAtrasadas({ pedido, rpc, meliGet, env = process.env, fetchImpl = A.fetchArca, ahora = () => new Date(), pres, limite = Infinity, maxPorCorrida = 4, emitir = emitirFacturaOrden } = {}) {
   const { desde, hasta, fecha, pto } = validarPedido(pedido, ahora());
+  exigirHabilitada({ hasta }, env);                 // ANTES de tocar la base o ARCA
   const cfg = A.configuracion(env);
   if (cfg.modo === 'simulacion') return { estado: 'simulacion', mensaje: 'ARCA está en modo simulación: no se emitió ni se guardó nada.' };
 
@@ -83,4 +93,4 @@ async function correrAtrasadas({ pedido, rpc, meliGet, env = process.env, fetchI
   return salida;
 }
 
-module.exports = { correrAtrasadas, validarPedido };
+module.exports = { correrAtrasadas, validarPedido, exigirHabilitada, LIMITE_SIN_INTERRUPTOR, MENSAJE_DESACTIVADA };

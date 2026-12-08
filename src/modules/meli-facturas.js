@@ -188,8 +188,17 @@ const MeliFacturas = {
     const [y, m] = this.hoy().split('-').map(Number), ultimo = new Date(Date.UTC(y, m - 1, 0)), pm = String(ultimo.getUTCMonth() + 1).padStart(2, '0');
     return { desde: `${ultimo.getUTCFullYear()}-${pm}-01`, hasta: `${ultimo.getUTCFullYear()}-${pm}-${String(ultimo.getUTCDate()).padStart(2, '0')}` };
   },
+  // «Emitir facturas atrasadas» está DESACTIVADA: Mercado Libre ya factura todas estas ventas en el punto de venta 2 y emitirlas desde acá las DUPLICA
+  // (ya pasó con 103 facturas, anuladas con notas de crédito). El servidor también la rechaza para ventas posteriores al 01/11/2026 (api/_facturacion_atrasadas.js).
+  ATRASADAS_ACTIVA: false,
+  MSG_ATRASADAS_DESACTIVADA: 'Mercado Libre ya factura estas ventas (punto de venta 2). Esta herramienta queda desactivada para no duplicar.',
   tarjetaAtrasadas() {
     if (State.meliFacturasAusente || State.meliFacturasError) return '';
+    if (!this.ATRASADAS_ACTIVA) {
+      return `<div class="card" style="margin-bottom:10px;font-size:12.5px"><div class="mf-cab"><span class="mf-tit"><b>Emitir facturas atrasadas</b></span><span class="badge b-gray">Desactivada</span></div>
+        <div style="margin-top:8px;line-height:1.5">${State.esc(this.MSG_ATRASADAS_DESACTIVADA)}</div>
+        <div style="margin-top:10px"><button class="btn btn-sm" disabled title="Desactivada">Emitir facturas atrasadas</button></div></div>`;
+    }
     const e = s => State.esc(String(s ?? '')), a = this._atr(), mes = this._mesAnterior();
     const v = { desde: a.desde || mes.desde, hasta: a.hasta || mes.hasta, fecha: a.fecha || mes.hasta, pto: a.pto || 4 };
     const r = a.resumen, an = State.facturacionAnual;
@@ -241,6 +250,7 @@ const MeliFacturas = {
   },
   // Abre o cierra la tarjeta conservando lo que ya escribiste en los campos.
   alternarAtr() {
+    if (!this.ATRASADAS_ACTIVA) return;
     const a = this._atr(), d = this._atrDatos(), r = a.resumen;
     if (d.desde || d.hasta) Object.assign(a, { desde: d.desde, hasta: d.hasta, fecha: d.fecha, pto: d.pto_venta });
     const abierta = a.abierta !== undefined ? !!a.abierta : !!(r || a.corriendo || a.mensaje);
@@ -260,6 +270,7 @@ const MeliFacturas = {
     } catch { return null; }
   },
   async atrasadasVer(btn) {
+    if (!this.ATRASADAS_ACTIVA) { toast(this.MSG_ATRASADAS_DESACTIVADA); return; }
     const d = this._atrDatos(), a = this._atr();
     if (!d.desde || !d.hasta || d.desde > d.hasta) { toast('Revisá el rango de fechas de las ventas.'); return; }
     if (btn) btn.disabled = true;
@@ -273,6 +284,7 @@ const MeliFacturas = {
     } catch { toast('No se pudo calcular. Probá de nuevo.'); } finally { if (btn) btn.disabled = false; }
   },
   async atrasadasEmitir(btn) {
+    if (!this.ATRASADAS_ACTIVA) { toast(this.MSG_ATRASADAS_DESACTIVADA); return; }
     const a = this._atr(), r = a.resumen, c = a.consulta, ui = this._atrDatos();
     if (!r || !c || !(Number(r.cantidad) > 0) || a.corriendo) return;
     // Se emite EXACTAMENTE lo que se consultó (copia fija), y solo si lo que hay en pantalla coincide con eso.

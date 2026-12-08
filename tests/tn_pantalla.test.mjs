@@ -1,0 +1,142 @@
+// Pantalla «Tiendanube» (src/modules/tiendanube.js): lista, sincronizar, sonda, sugerencias y vínculo. Sin red ni navegador: DOM, base y fetch simulados.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const deq = (a, b) => assert.deepStrictEqual(JSON.parse(JSON.stringify(a)), JSON.parse(JSON.stringify(b)));   // los objetos del contexto simulado son de otro «reino»
+let n = 0, fallos = 0;
+async function caso(nombre, fn) { n++; try { await fn(); console.log(`ok ${n} - ${nombre}`); } catch (e) { fallos++; console.log(`NO OK ${n} - ${nombre}\n   ${e && (e.stack || e.message)}`); } }
+const leer = (p) => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8');
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const STOCK = [
+  { id: 's-asad100', nombre: 'Lattafa Asad EDP 100 ml', categoria: 'perfumeria', cantidad: 4, estado_inventario: 'disponible', a_pedido: false, imeis: [] },
+  { id: 's-asad30', nombre: 'Lattafa Asad EDP 30 ml', categoria: 'perfumeria', cantidad: 2, estado_inventario: 'disponible', a_pedido: false, imeis: [] },
+  { id: 's-decant5', nombre: 'Lattafa Asad decant 5 ml', categoria: 'decant', cantidad: 9, estado_inventario: 'disponible', a_pedido: false, imeis: [] },
+  { id: 's-pedido', nombre: 'Armaf Club de Nuit Intense 105 ml', categoria: 'perfumeria', cantidad: 0, estado_inventario: 'disponible', a_pedido: true, imeis: [] },
+  { id: 's-iphone', nombre: 'iPhone 15 Pro 256 GB', categoria: 'iPhone', cantidad: 1, estado_inventario: 'disponible', a_pedido: false, imeis: ['3563'] },
+];
+const PUBS = () => [
+  { id: 1, store_id: 7535111, producto_id: 11, variante_id: 110, sku: 'AS100', titulo: 'Lattafa Asad EDP 100 ml', titulo_variante: null, cantidad_tn: 3, precio_tn: '89900.00', publicado: true, stock_id: null, version: 1, leido_en: '2026-12-08T10:00:00Z' },
+  { id: 2, store_id: 7535111, producto_id: 12, variante_id: 120, sku: null, titulo: 'Armaf Club de Nuit Intense 105 ml', titulo_variante: null, cantidad_tn: null, precio_tn: '99000.00', publicado: false, stock_id: 's-pedido', version: 3, leido_en: '2026-12-08T10:00:00Z' },
+  { id: 3, store_id: 7535111, producto_id: 13, variante_id: 130, sku: 'X<b>', titulo: '<img src=x onerror=alert(1)> Producto raro', titulo_variante: null, cantidad_tn: 1, precio_tn: null, publicado: true, stock_id: null, version: 1, leido_en: '2026-12-08T10:00:00Z' },
+];
+function entorno({ pubs = PUBS(), tienda = { store_id: 7535111, nombre: null, activa: true, ultimo_ok: '2026-12-08T10:00:00Z', ultimo_error: null }, errorTabla = null, fetchRespuestas = [], rpcRes = {}, confirma = true } = {}) {
+  const raiz = { innerHTML: '' }, el = { 'tn-buscar': { value: '', focus() {}, setSelectionRange() {} }, 'tn-candidatos': { innerHTML: '' }, 'tn-filtros': { innerHTML: '' }, 'tn-accion': { innerHTML: '' } };
+  const llamadasRpc = [], llamadasFetch = [];
+  const datos = { tn_tiendas: tienda ? [tienda] : [], tn_publicaciones: pubs, stock: STOCK };
+  const from = (t) => { const b = { select() { return b; }, order() { return b; }, limit() { return b; }, neq() { return b; }, range() { return b; }, then(ok, ko) { return Promise.resolve(errorTabla && t.startsWith('tn_') ? { data: null, error: errorTabla } : { data: datos[t], error: null }).then(ok, ko); } }; return b; };
+  const ctx = { console, setTimeout: (f) => { f(); return 0; }, clearTimeout() {}, State: { esc }, confirm: () => confirma, AbortController,
+    supa: { auth: { getSession: async () => ({ data: { session: { access_token: 'tok' } } }) }, from, rpc: async (nombre, args) => { llamadasRpc.push({ nombre, args }); return rpcRes[nombre] || { data: 2, error: null }; } },
+    fetch: async (url, op) => { llamadasFetch.push({ url, body: JSON.parse(op.body), headers: op.headers }); const r = fetchRespuestas.shift() || { status: 200, json: { ok: true, completo: true, variantes_leidas: 0 } }; return { ok: r.status < 400, status: r.status, json: async () => r.json }; },
+    document: { getElementById: (id) => (id === 'meli-tiendanube-root' ? raiz : el[id] || null) } };
+  ctx.window = ctx; vm.createContext(ctx);
+  vm.runInContext(leer('src/modules/meli-vincular.js').replace(/^const MeliVincular/m, 'var MeliVincular'), ctx);
+  vm.runInContext(leer('src/modules/tiendanube.js').replace(/^const Tiendanube/m, 'var Tiendanube'), ctx);
+  return { T: ctx.Tiendanube, raiz, el, llamadasRpc, llamadasFetch, ctx };
+}
+
+await caso('Carga: lee tienda, publicaciones y stock y muestra una tarjeta por producto con su estado', async () => {
+  const { T, raiz } = entorno(); await T.entrar();
+  assert.equal(T._pubs.length, 3); assert.equal(T._stock.length, 5);
+  assert.match(raiz.innerHTML, /Lattafa Asad EDP 100 ml/); assert.match(raiz.innerHTML, /Sin vincular/); assert.match(raiz.innerHTML, /Vinculado<\/span> <span[^>]*>→ Armaf Club de Nuit/);
+  assert.match(raiz.innerHTML, /oculto/); assert.match(raiz.innerHTML, /sin control de stock/); assert.match(raiz.innerHTML, /3 u\. en Tiendanube/);
+});
+await caso('Todo texto de Tiendanube se escapa (nombre y código) y los botones llevan el id de la variante, no la posición', async () => {
+  const { T, raiz } = entorno(); await T.entrar();
+  assert.ok(!/<img src=x/.test(raiz.innerHTML)); assert.match(raiz.innerHTML, /&lt;img src=x/); assert.match(raiz.innerHTML, /X&lt;b&gt;/);
+  assert.match(raiz.innerHTML, /data-v="110" onclick="Tiendanube\.vincular\(this\.dataset\.v\)"/); assert.match(raiz.innerHTML, /data-v="120"[^>]*>Cambiar/);
+});
+await caso('Móvil primero: campos de 16 px y botones/filas de 44 px', async () => {
+  const { T, raiz } = entorno(); await T.entrar(); T.vincular('110');
+  assert.match(raiz.innerHTML, /id="tn-buscar"[^>]*font-size:16px[^>]*min-height:44px/s); assert.match(raiz.innerHTML, /min-height:44px/);
+  assert.ok(!/<input[^>]*font-size:1[0-5](\.\d)?px/.test(raiz.innerHTML), 'ningún campo con letra menor a 16 px');
+  assert.ok(![...raiz.innerHTML.matchAll(/<button[^>]*class="btn[^"]*"[^>]*>/g)].some((m) => !/min-height:44px/.test(m[0])), 'todos los botones de 44 px');
+});
+await caso('Sin el script 42 (tabla inexistente): dice qué falta y ofrece reintentar', async () => {
+  const { T, raiz } = entorno({ errorTabla: { code: '42P01', message: 'relation "tn_tiendas" does not exist' } }); await T.entrar();
+  assert.match(raiz.innerHTML, /script 42/); assert.match(raiz.innerHTML, /Reintentar/);
+});
+await caso('Lista vacía: invita a sincronizar', async () => {
+  const { T, raiz } = entorno({ pubs: [], tienda: null }); await T.entrar(); assert.match(raiz.innerHTML, /Todavía no hay productos/); assert.match(raiz.innerHTML, /Todavía no se leyeron productos/);
+});
+await caso('Buscador de la lista y «solo sin vincular»', async () => {
+  const { T, raiz } = entorno(); await T.entrar();
+  T.buscarLista('club de nuit'); assert.match(raiz.innerHTML, /Armaf Club/); assert.ok(!/Lattafa Asad EDP 100/.test(raiz.innerHTML.replace(/value="[^"]*"/g, '')));
+  T.buscarLista(''); T.soloSin(true); assert.ok(!/Armaf Club de Nuit/.test(raiz.innerHTML)); assert.match(raiz.innerHTML, /Solo sin vincular \(2\)/);
+});
+await caso('Sugerencias: mismo nombre y MISMOS ml; el de 30 ml no se sugiere para el de 100 ml; nunca se elige solo', async () => {
+  const { T } = entorno(); await T.entrar(); T.vincular('110');
+  const sug = T._sugerencias('Lattafa Asad EDP 100 ml'); deq(sug.map((s) => s.id), ['s-asad100']); assert.equal(T._elegido, null);
+});
+await caso('Un celular/producto con IMEI no se ofrece; uno «a pedido» SÍ', async () => {
+  const { T } = entorno(); await T.entrar(); T._rubro = 'todos';
+  const ids = T._candidatos().map((s) => s.id); assert.ok(!ids.includes('s-iphone')); assert.ok(ids.includes('s-pedido'));
+});
+await caso('Panel: filtra por rubro (decant aparte) y por texto; el rubro inicial sale del tamaño en ml', async () => {
+  const { T } = entorno(); await T.entrar();
+  assert.equal(T._rubroInicial('Asad 5 ml'), 'decant'); assert.equal(T._rubroInicial('Asad 100 ml'), 'perfumeria'); assert.equal(T._rubroInicial('Set regalo'), 'combo');
+  T.vincular('110'); T.rubro('decant'); deq(T._candidatos().map((s) => s.id), ['s-decant5']); T.rubro('perfumeria'); T.buscar('30 ml'); deq(T._candidatos().map((s) => s.id), ['s-asad30']);
+});
+await caso('Vincular: llama a la base con tienda, variante, stock elegido y la VERSIÓN que vio, y recarga', async () => {
+  const x = entorno(); await x.T.entrar(); x.T.vincular('110'); x.T.elegir('s-asad100'); await x.T.confirmar();
+  deq(x.llamadasRpc, [{ nombre: 'tn_publicacion_vincular', args: { p_store_id: 7535111, p_variante_id: 110, p_stock_id: 's-asad100', p_version_esperada: 1 } }]);
+  assert.match(x.T._msg.texto, /Vinculado/); assert.equal(x.T._sel, null);
+});
+await caso('Vincular sin elegir stock no hace nada; sin selección tampoco', async () => {
+  const x = entorno(); await x.T.entrar(); await x.T.confirmar(); x.T.vincular('110'); await x.T.confirmar(); assert.equal(x.llamadasRpc.length, 0);
+});
+await caso('Errores de la base se traducen: cambio concurrente, IMEI, stock inexistente, sesión vencida', async () => {
+  for (const [msg, re] of [['VINCULO_CAMBIO_CONCURRENTE', /Alguien cambió/], ['STOCK_CON_IMEI', /IMEI/], ['STOCK_INEXISTENTE', /ya no está disponible/], ['no autorizado', /sesión venció/]]) {
+    const x = entorno({ rpcRes: { tn_publicacion_vincular: { data: null, error: { message: msg } } } }); await x.T.entrar(); x.T.vincular('110'); x.T.elegir('s-asad100'); await x.T.confirmar();
+    assert.match(x.T._msg.texto, re, msg); assert.equal(x.T._msg.ok, false);
+  }
+});
+await caso('Desvincular: pide confirmar; si se cancela no llama; si se acepta llama con la versión', async () => {
+  const a = entorno({ confirma: false }); await a.T.entrar(); await a.T.desvincular('120'); assert.equal(a.llamadasRpc.length, 0);
+  const b = entorno(); await b.T.entrar(); await b.T.desvincular('120');
+  deq(b.llamadasRpc, [{ nombre: 'tn_publicacion_desvincular', args: { p_store_id: 7535111, p_variante_id: 120, p_version_esperada: 3 } }]); assert.match(b.T._msg.texto, /desvinculado/);
+  const c = entorno(); await c.T.entrar(); await c.T.desvincular('110'); assert.equal(c.llamadasRpc.length, 0, 'uno sin vínculo no se desvincula');
+});
+await caso('Sincronizar: pide páginas hasta completar, muestra el total y recarga; solo manda la página', async () => {
+  const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, variantes_leidas: 400, completo: false, siguiente_pagina: 9, paginas: 8 } }, { status: 200, json: { ok: true, variantes_leidas: 30, completo: true } }] });
+  await x.T.entrar(); await x.T.sincronizar();
+  deq(x.llamadasFetch.map((l) => [l.url, l.body]), [['/api/tiendanube/sincronizar', { pagina: 1 }], ['/api/tiendanube/sincronizar', { pagina: 9 }]]);
+  assert.equal(x.llamadasFetch[0].headers['x-crm-token'], 'tok'); assert.match(x.T._msg.texto, /se leyeron 430 productos/); assert.equal(x.T._msg.ok, true); assert.equal(x.T._ocupado, false);
+});
+await caso('Sincronizar: ante el límite de Tiendanube espera y sigue desde donde quedó', async () => {
+  const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, variantes_leidas: 100, completo: false, siguiente_pagina: 3, corte: 'limite' } }, { status: 200, json: { ok: true, variantes_leidas: 5, completo: true } }] });
+  await x.T.entrar(); await x.T.sincronizar(); deq(x.llamadasFetch.map((l) => l.body.pagina), [1, 3]); assert.equal(x.T._msg.ok, true);
+});
+await caso('Sincronizar: un error del servidor se muestra en castellano con lo que alcanzó a leer, y la pantalla queda usable', async () => {
+  const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, variantes_leidas: 50, completo: false, siguiente_pagina: 2 } }, { status: 502, json: { codigo: 'SIN_PERMISO' } }] });
+  await x.T.entrar(); await x.T.sincronizar(); assert.match(x.T._msg.texto, /permisos de la aplicación/); assert.match(x.T._msg.texto, /50/); assert.equal(x.T._msg.ok, false); assert.equal(x.T._ocupado, false);
+  const y = entorno({ fetchRespuestas: [{ status: 401, json: { error: 'No autorizado' } }] }); await y.T.entrar(); await y.T.sincronizar(); assert.equal(y.T._msg.ok, false);
+});
+await caso('Sincronizar: una respuesta sin avance no entra en un bucle infinito', async () => {
+  const x = entorno({ fetchRespuestas: Array.from({ length: 70 }, () => ({ status: 200, json: { ok: true, variantes_leidas: 0, completo: false, siguiente_pagina: 1 } })) });
+  await x.T.entrar(); await x.T.sincronizar(); assert.ok(x.llamadasFetch.length <= 2); assert.equal(x.T._msg.ok, false);
+});
+await caso('Probar conexión: muestra tienda correcta y permisos con ✅/❌, sin valores', async () => {
+  const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, pasos: [{ paso: 'tienda', ok: true, tienda_coincide: true }], permisos: { token_valido: true, productos_lectura: true, ordenes_lectura: false, webhooks_lectura: true } } }] });
+  await x.T.entrar(); await x.T.sondear();
+  assert.equal(x.llamadasFetch[0].url, '/api/tiendanube/sonda'); assert.match(x.raiz.innerHTML, /✅ Conexión válida/); assert.match(x.raiz.innerHTML, /✅ Es la tienda correcta/); assert.match(x.raiz.innerHTML, /❌ Órdenes \(lectura\)/);
+});
+await caso('Mientras trabaja, los botones de sincronizar y probar quedan deshabilitados (no se duplican los pedidos)', async () => {
+  const x = entorno(); await x.T.entrar(); x.T._ocupado = true; x.T.pintar();
+  assert.equal([...x.raiz.innerHTML.matchAll(/<button[^>]*disabled[^>]*onclick="Tiendanube\.(sincronizar|sondear)\(\)"/g)].length, 2);
+  await x.T.sincronizar(); assert.equal(x.llamadasFetch.length, 0);
+});
+await caso('Solo lectura: la pantalla no escribe en tablas ni llama a Tiendanube directo; solo usa las dos funciones de vínculo y el servidor propio', () => {
+  const s = leer('src/modules/tiendanube.js').replace(/\/\/.*$/gm, '');
+  assert.ok(!/\.(insert|update|upsert|delete)\(/.test(s)); assert.ok(!/api\.tiendanube\.com/.test(s));
+  deq([...new Set([...s.matchAll(/rpc\('([a-z_]+)'/g)].map((m) => m[1]))].sort(), ['tn_publicacion_desvincular', 'tn_publicacion_vincular']);
+  assert.ok(!/localStorage|sessionStorage/.test(s));
+});
+await caso('Integración: la pestaña «Tiendanube» está en Mercado Libre (si el módulo está), entra cargando, y app.js lo importa', () => {
+  const m = leer('src/modules/meli.js');
+  assert.match(m, /data-t="tiendanube" onclick="Meli\.tabMovil\(\\'tiendanube\\'\)">Tiendanube<\/button>/); assert.match(m, /id="meli-tiendanube-root" class="m-meli-pane" data-p="tiendanube"/);
+  assert.match(m, /if \(k === 'tiendanube' && window\.Tiendanube\) Tiendanube\.entrar\(\)/); assert.match(leer('src/modules/app.js'), /import '\.\/tiendanube\.js';/);
+});
+console.log(`${n - fallos} pasan, ${fallos} fallan de ${n}`);
+process.exit(fallos ? 1 : 0);

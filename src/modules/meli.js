@@ -64,11 +64,13 @@ const Meli = {
         <div class="m-meli-seg m-seg" role="tablist" aria-label="Mercado Libre">
           <button type="button" role="tab" data-t="ordenes" onclick="Meli.tabMovil('ordenes')">Órdenes</button>
           ${conPub ? '<button type="button" role="tab" data-t="publicaciones" onclick="Meli.tabMovil(\'publicaciones\')">Publicaciones</button>' : ''}
+          ${window.Tiendanube ? '<button type="button" role="tab" data-t="tiendanube" onclick="Meli.tabMovil(\'tiendanube\')">Tiendanube</button>' : ''}
           <button type="button" role="tab" data-t="facturacion" onclick="Meli.tabMovil('facturacion')">Facturación</button>
           <button type="button" role="tab" data-t="cuenta" onclick="Meli.tabMovil('cuenta')">Cuenta</button>
         </div>
         <div id="meli-ordenes-root" class="m-meli-pane" data-p="ordenes"></div>
         ${conPub ? '<div id="meli-vincular-root" class="m-meli-pane" data-p="publicaciones"></div>' : ''}
+        ${window.Tiendanube ? '<div id="meli-tiendanube-root" class="m-meli-pane" data-p="tiendanube"></div>' : ''}
         <div id="meli-facturacion-root" class="m-meli-pane" data-p="facturacion"></div>
         <div id="meli-root" class="m-meli-pane" data-p="cuenta"></div>`;
       this.tabMovil(this._tabM || 'ordenes', c);
@@ -82,6 +84,7 @@ const Meli = {
   _tabM: 'ordenes',
   tabMovil(k, raiz) {
     this._tabM = k;
+    if (k === 'tiendanube' && window.Tiendanube) Tiendanube.entrar();   // carga la primera vez que se entra
     const r = raiz || document.querySelector('.m-meli');
     if (!r) return;
     r.querySelectorAll('.m-meli-seg button').forEach((b) => { const on = b.dataset.t === k; b.classList.toggle('activo', on); b.setAttribute('aria-selected', on ? 'true' : 'false'); });

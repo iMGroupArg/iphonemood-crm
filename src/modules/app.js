@@ -29,6 +29,7 @@ import './meli-adelantos.js';
 import './meli-facturas.js';
 import './meli-emitidas.js';
 import './meli-comparar.js';
+import './tiendanube.js';
 import './meli-pdf.js';
 import './liberaciones.js';
 import './actividades.js';

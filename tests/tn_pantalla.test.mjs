@@ -127,6 +127,44 @@ await caso('Mientras trabaja, los botones de sincronizar y probar quedan deshabi
   assert.equal([...x.raiz.innerHTML.matchAll(/<button[^>]*disabled[^>]*onclick="Tiendanube\.(sincronizar|sondear)\(\)"/g)].length, 2);
   await x.T.sincronizar(); assert.equal(x.llamadasFetch.length, 0);
 });
+await caso('Sesión vencida (401 con cuerpo de error): lo dice claro, en sincronizar y en probar conexión', async () => {
+  const x = entorno({ fetchRespuestas: [{ status: 401, json: { error: 'No autorizado' } }, { status: 401, json: { error: 'No autorizado' } }] });
+  await x.T.entrar(); await x.T.sincronizar(); assert.match(x.T._msg.texto, /sesión venció/); await x.T.sondear(); assert.match(x.T._msg.texto, /sesión venció/);
+});
+await caso('Sincronización que no llega a la última página NO se informa como «Listo»: queda INCOMPLETA', async () => {
+  const x = entorno({ fetchRespuestas: Array.from({ length: 70 }, (_, i) => ({ status: 200, json: { ok: true, variantes_leidas: 10, completo: false, siguiente_pagina: i + 2 } })) });
+  await x.T.entrar(); await x.T.sincronizar(); assert.equal(x.T._msg.ok, false); assert.match(x.T._msg.texto, /INCOMPLETA/); assert.ok(!/Listo/.test(x.T._msg.texto)); assert.equal(x.llamadasFetch.length, 60);
+});
+await caso('Un corte repetido sin avanzar se frena a las 3 vueltas y se informa incompleta', async () => {
+  const x = entorno({ fetchRespuestas: Array.from({ length: 20 }, () => ({ status: 200, json: { ok: true, variantes_leidas: 0, completo: false, siguiente_pagina: 1, corte: 'limite' } })) });
+  await x.T.entrar(); await x.T.sincronizar(); assert.equal(x.llamadasFetch.length, 3); assert.match(x.T._msg.texto, /INCOMPLETA/);
+});
+await caso('Si la base lanza una excepción al vincular o desvincular, la pantalla NO queda trabada y muestra el error', async () => {
+  const x = entorno(); await x.T.entrar(); x.ctx.supa.rpc = async () => { throw new Error('se cortó'); };
+  x.T.vincular('110'); x.T.elegir('s-asad100'); await x.T.confirmar(); assert.equal(x.T._ocupado, false); assert.equal(x.T._msg.ok, false);
+  await x.T.desvincular('120'); assert.equal(x.T._ocupado, false); assert.equal(x.T._msg.ok, false);
+});
+await caso('Una excepción de red al sincronizar o probar tampoco la traba', async () => {
+  const x = entorno(); await x.T.entrar(); x.ctx.fetch = async () => { throw new Error('red'); };
+  await x.T.sincronizar(); assert.equal(x.T._ocupado, false); assert.equal(x.T._msg.ok, false); await x.T.sondear(); assert.equal(x.T._ocupado, false);
+});
+await caso('Respuesta rara de la sonda (sin «pasos»): no rompe, dice que no se reconoce', async () => {
+  const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, permisos: { token_valido: true } } }] });
+  await x.T.entrar(); await x.T.sondear(); assert.match(x.T._msg.texto, /formato que no se reconoce/); assert.equal(x.T._sondaRes, null);
+});
+await caso('Recarga: si se pide cargar mientras ya está cargando, se hace OTRA al terminar (no quedan datos viejos)', async () => {
+  const x = entorno(); await x.T.entrar(); let lecturas = 0; const orig = x.T._cargarUna.bind(x.T);
+  x.T._cargarUna = async function () { lecturas++; await new Promise((ok) => ok()); return orig(); };
+  const a = x.T.cargar(); const b = x.T.cargar(); await Promise.all([a, b]); assert.equal(lecturas, 2);
+});
+await caso('Error de una recarga posterior se muestra aunque ya haya datos, con aviso de que pueden estar viejos', async () => {
+  const x = entorno(); await x.T.entrar(); x.T._error = 'No se pudo completar. Probá de nuevo.'; x.T.pintar();
+  assert.match(x.raiz.innerHTML, /No se pudo completar/); assert.match(x.raiz.innerHTML, /desactualizados/); assert.match(x.raiz.innerHTML, /Lattafa Asad EDP 100/);
+});
+await caso('Teclado: las opciones de stock son botones nativos (Enter y Espacio funcionan), no divs con onclick', async () => {
+  const x = entorno(); await x.T.entrar(); x.T.vincular('110'); const h = x.el['tn-candidatos'].innerHTML;
+  assert.match(h, /<button type="button" class="btn" aria-pressed="false" data-stock="s-asad100"/); assert.ok(!/role="button"/.test(h));
+});
 await caso('Solo lectura: la pantalla no escribe en tablas ni llama a Tiendanube directo; solo usa las dos funciones de vínculo y el servidor propio', () => {
   const s = leer('src/modules/tiendanube.js').replace(/\/\/.*$/gm, '');
   assert.ok(!/\.(insert|update|upsert|delete)\(/.test(s)); assert.ok(!/api\.tiendanube\.com/.test(s));

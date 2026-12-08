@@ -10,7 +10,7 @@ async function caso(nombre, fn) { n++; try { await fn(); console.log(`ok ${n} - 
 
 const AHORA = new Date('2026-11-04T10:00:00-03:00');
 const PEDIDO = { desde: '2026-10-01', hasta: '2026-10-31', fecha: '2026-10-31', pto_venta: 4 };
-const ENV = { ARCA_MODO: 'produccion', ARCA_CONFIRMA_PRODUCCION: 'SI', ARCA_CUIT: '20301234567', ARCA_PTO_VTA: '3', ARCA_CERT: 'c', ARCA_KEY: 'k' };
+const ENV = { ARCA_ATRASADAS_HABILITADA: 'SI', ARCA_MODO: 'produccion', ARCA_CONFIRMA_PRODUCCION: 'SI', ARCA_CUIT: '20301234567', ARCA_PTO_VTA: '3', ARCA_CERT: 'c', ARCA_KEY: 'k' };
 const codigo = (e, c) => e instanceof ErrorArca && e.codigo === c;
 
 // rpc simulado: devuelve la lista pedida y registra los argumentos.
@@ -156,34 +156,35 @@ await caso('El máximo por corrida se pasa a la base (4 por defecto, configurabl
   assert.equal(t.rpcs[0].args.p_limite, 2);
 });
 
-// ── Desactivada para ventas posteriores al 01/11/2026 (Mercado Libre ya las factura en el punto de venta 2) ──
-const { exigirHabilitada, LIMITE_SIN_INTERRUPTOR, MENSAJE_DESACTIVADA } = require('../api/_facturacion_atrasadas.js');
-await caso('Desactivada: un rango que llega después del 01/11/2026 se RECHAZA antes de tocar la base o ARCA', async () => {
-  for (const hasta of ['2026-11-02', '2026-11-30', '2026-12-07']) {
-    const t = armar(); let err = null;
-    try { await correr({ rpc: t.rpc, emitir: t.emitir }, { desde: '2026-10-01', hasta, fecha: '2026-11-04', pto_venta: 4 }); } catch (e) { err = e; }
-    assert.ok(err && codigo(err, 'ATRASADAS_DESACTIVADA'), hasta); assert.equal(err.message, MENSAJE_DESACTIVADA); assert.equal(t.rpcs.length, 0); assert.equal(t.emisiones.length, 0);
+// ── DESACTIVADA por defecto, para cualquier fecha (Mercado Libre ya factura todas estas ventas en el punto de venta 2) ──
+const { exigirHabilitada, MENSAJE_DESACTIVADA } = require('../api/_facturacion_atrasadas.js');
+const SIN_INTERRUPTOR = (() => { const e = { ...ENV }; delete e.ARCA_ATRASADAS_HABILITADA; return e; })();
+const rechazada = async (p, env, ahora) => { const t = armar(); let err = null; try { await correr({ rpc: t.rpc, emitir: t.emitir, env, ...(ahora ? { ahora } : {}) }, p); } catch (e) { err = e; } return { err, t }; };
+await caso('Desactivada: para CUALQUIER fecha (octubre, noviembre, diciembre) se RECHAZA antes de tocar la base o ARCA', async () => {
+  for (const [desde, hasta] of [['2026-09-26', '2026-09-30'], ['2026-10-01', '2026-10-31'], ['2026-10-01', '2026-11-01'], ['2026-11-02', '2026-11-30'], ['2026-11-16', '2026-12-07']]) {
+    const { err, t } = await rechazada({ desde, hasta, fecha: '2026-10-31', pto_venta: 4 }, SIN_INTERRUPTOR, () => new Date('2026-12-07T10:00:00-03:00'));
+    assert.ok(err && codigo(err, 'ATRASADAS_DESACTIVADA'), `${desde}→${hasta}`); assert.equal(err.message, MENSAJE_DESACTIVADA); assert.equal(t.rpcs.length + t.emisiones.length, 0);
   }
 });
 await caso('Desactivada: el caso real del 16/11 al 07/12 en el pto 4 con fecha 30/11 NO emite ni consulta nada', async () => {
-  const t = armar(); await assert.rejects(() => correr({ rpc: t.rpc, emitir: t.emitir, ahora: () => new Date('2026-12-07T10:00:00-03:00') }, { desde: '2026-11-16', hasta: '2026-12-07', fecha: '2026-11-30', pto_venta: 4 }), (e) => codigo(e, 'ATRASADAS_DESACTIVADA'));   // «hoy» = 07/12, como cuando se intentó
-  assert.equal(t.rpcs.length + t.emisiones.length, 0);
+  const { err, t } = await rechazada({ desde: '2026-11-16', hasta: '2026-12-07', fecha: '2026-11-30', pto_venta: 4 }, SIN_INTERRUPTOR, () => new Date('2026-12-07T10:00:00-03:00'));
+  assert.ok(codigo(err, 'ATRASADAS_DESACTIVADA')); assert.equal(t.rpcs.length + t.emisiones.length, 0);
 });
-await caso('Hasta el 01/11/2026 inclusive sigue funcionando como antes (el límite es la fecha, sin sorpresas)', async () => {
-  assert.equal(LIMITE_SIN_INTERRUPTOR, '2026-11-01');
-  for (const hasta of ['2026-10-31', '2026-11-01']) { const t = armar({ ordenes: ['1'] }); const r = await correr({ rpc: t.rpc, emitir: t.emitir }, { desde: '2026-10-01', hasta, fecha: '2026-10-31', pto_venta: 4 }); assert.equal(r.estado, 'ok'); assert.equal(t.emisiones.length, 1); }
+await caso('Desactivada: tampoco con otro punto de venta o con fecha de comprobante vieja', async () => {
+  for (const [fecha, pto] of [['2026-10-31', 4], ['2026-10-31', 2], ['2026-11-01', 3]]) { const { err, t } = await rechazada({ desde: '2026-10-01', hasta: '2026-10-31', fecha, pto_venta: pto }, SIN_INTERRUPTOR); assert.ok(codigo(err, 'ATRASADAS_DESACTIVADA')); assert.equal(t.emisiones.length, 0); }
 });
-await caso('Interruptor explícito: con ARCA_ATRASADAS_POSTERIORES=SI sí deja (solo ese valor exacto; otros no)', async () => {
-  const p = { desde: '2026-11-16', hasta: '2026-12-07', fecha: '2026-11-04', pto_venta: 4 };
-  const t = armar({ ordenes: ['1'] }); const r = await correr({ rpc: t.rpc, emitir: t.emitir, env: { ...ENV, ARCA_ATRASADAS_POSTERIORES: 'SI' } }, p); assert.equal(r.estado, 'ok'); assert.equal(t.emisiones.length, 1);
-  for (const v of ['si', 'true', '1', 'SÍ', '', ' no ', undefined]) await assert.rejects(() => correr({ rpc: armar().rpc, emitir: armar().emitir, env: { ...ENV, ARCA_ATRASADAS_POSTERIORES: v } }, p), (e) => codigo(e, 'ATRASADAS_DESACTIVADA'), String(v));
-  assert.equal((await correr({ rpc: armar({ ordenes: ['1'] }).rpc, emitir: armar().emitir, env: { ...ENV, ARCA_ATRASADAS_POSTERIORES: ' SI ' } }, p)).estado, 'ok');   // los espacios no cuentan
+await caso('Interruptor explícito: solo ARCA_ATRASADAS_HABILITADA exactamente «SI» (los espacios no cuentan); otros valores NO', async () => {
+  const t = armar({ ordenes: ['1'] }); const r = await correr({ rpc: t.rpc, emitir: t.emitir, env: { ...ENV, ARCA_ATRASADAS_HABILITADA: ' SI ' } }); assert.equal(r.estado, 'ok'); assert.equal(t.emisiones.length, 1);
+  for (const v of ['si', 'true', '1', 'SÍ', '', ' no ', undefined, 'SI SI']) { const { err, t: u } = await rechazada(PEDIDO, { ...ENV, ARCA_ATRASADAS_HABILITADA: v }); assert.ok(codigo(err, 'ATRASADAS_DESACTIVADA'), String(v)); assert.equal(u.rpcs.length, 0); }
 });
-await caso('Desactivada: no se puede esquivar con una fecha de comprobante vieja ni con otro punto de venta', async () => {
-  for (const [fecha, pto] of [['2026-10-31', 4], ['2026-10-31', 2], ['2026-11-01', 3]]) { const t = armar(); await assert.rejects(() => correr({ rpc: t.rpc, emitir: t.emitir }, { desde: '2026-11-02', hasta: '2026-12-07', fecha, pto_venta: pto }), (e) => codigo(e, 'ATRASADAS_DESACTIVADA')); assert.equal(t.emisiones.length, 0); }
+await caso('La variable vieja ARCA_ATRASADAS_POSTERIORES ya no habilita nada', async () => {
+  const { err } = await rechazada(PEDIDO, { ...SIN_INTERRUPTOR, ARCA_ATRASADAS_POSTERIORES: 'SI' }); assert.ok(codigo(err, 'ATRASADAS_DESACTIVADA'));
 });
-await caso('exigirHabilitada: solo mira «hasta»; el mensaje es el pedido', () => {
-  assert.doesNotThrow(() => exigirHabilitada({ hasta: '2026-11-01' }, {})); assert.throws(() => exigirHabilitada({ hasta: '2026-11-02' }, {}), (e) => codigo(e, 'ATRASADAS_DESACTIVADA'));
+await caso('Antes que nada se valida el pedido (fechas inválidas siguen dando su propio mensaje), pero sin interruptor nunca se emite', async () => {
+  const { err } = await rechazada({ ...PEDIDO, fecha: 'ayer' }, SIN_INTERRUPTOR); assert.ok(codigo(err, 'FECHA_INVALIDA'));
+});
+await caso('exigirHabilitada y el mensaje pedido', () => {
+  assert.doesNotThrow(() => exigirHabilitada({ ARCA_ATRASADAS_HABILITADA: 'SI' })); assert.throws(() => exigirHabilitada({}), (e) => codigo(e, 'ATRASADAS_DESACTIVADA')); assert.throws(() => exigirHabilitada(undefined), (e) => codigo(e, 'ATRASADAS_DESACTIVADA'));
   assert.equal(MENSAJE_DESACTIVADA, 'Mercado Libre ya factura estas ventas (punto de venta 2). Esta herramienta queda desactivada para no duplicar.');
 });
 await caso('Worker: el rechazo sale como error con su código y el mensaje, sin emitir (acción arca_atrasadas)', async () => {

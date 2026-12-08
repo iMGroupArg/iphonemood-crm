@@ -189,7 +189,7 @@ const MeliFacturas = {
     return { desde: `${ultimo.getUTCFullYear()}-${pm}-01`, hasta: `${ultimo.getUTCFullYear()}-${pm}-${String(ultimo.getUTCDate()).padStart(2, '0')}` };
   },
   // «Emitir facturas atrasadas» está DESACTIVADA: Mercado Libre ya factura todas estas ventas en el punto de venta 2 y emitirlas desde acá las DUPLICA
-  // (ya pasó con 103 facturas, anuladas con notas de crédito). El servidor también la rechaza para ventas posteriores al 01/11/2026 (api/_facturacion_atrasadas.js).
+  // (ya pasó con 103 facturas, anuladas con notas de crédito). El servidor también la rechaza SIEMPRE, para cualquier fecha, salvo ARCA_ATRASADAS_HABILITADA=SI (api/_facturacion_atrasadas.js).
   ATRASADAS_ACTIVA: false,
   MSG_ATRASADAS_DESACTIVADA: 'Mercado Libre ya factura estas ventas (punto de venta 2). Esta herramienta queda desactivada para no duplicar.',
   tarjetaAtrasadas() {

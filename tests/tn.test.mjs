@@ -12,7 +12,7 @@ const leer = (p) => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8')
 const TOKEN = 'tok_ABCDEFGH1234567890secreto', ENV = { TN_ACCESS_TOKEN: TOKEN, TN_STORE_ID: '7535111' };
 const resp = (json, status = 200, total) => ({ status, ok: status >= 200 && status < 300, json: async () => json, headers: { get: (k) => (k.toLowerCase() === 'x-total-count' && total !== undefined ? String(total) : null) } });
 const falso = (mapa) => { const llamadas = []; const f = async (url, op) => { llamadas.push({ url, op }); const k = Object.keys(mapa).find((x) => url.includes(x)); const r = k ? mapa[k] : resp({}, 404); return typeof r === 'function' ? r(url, op) : r; }; return { f, llamadas }; };
-const cli = (mapa, extra = {}) => { const x = falso(mapa); const esperas = []; const c = T.crearCliente({ env: ENV, fetchImpl: x.f, esperar: async (ms) => { esperas.push(ms); }, ...extra }); return { c, ...x, esperas }; };
+const cli = (mapa, extra = {}) => { const x = falso(mapa); const esperas = []; const c = T.crearCliente({ env: ENV, fetchImpl: x.f, esperar: async (ms) => { esperas.push(ms); }, estado: { ultimo: 0, cola: Promise.resolve() }, ...extra }); return { c, ...x, esperas }; };
 const pres = { restante: () => 24000 };
 const producto = (id, nombre, extra = {}, vars) => ({ id, name: { es: nombre }, published: true, variants: vars || [{ id: id * 10, sku: `S${id}`, price: '59900.00', stock_management: true, stock: 5, values: [] }], ...extra });
 
@@ -146,7 +146,7 @@ await caso('Handler: un error de Tiendanube se responde 502 con un código y SIN
   try { const { req, res } = pedido(); await T.handler(req, res, deps({ fetchImpl: async () => { throw new Error('boom ' + TOKEN); } })); const t = JSON.stringify(res.cuerpo);
     assert.equal(res.codigo, 200, 'la sonda informa cada paso con su error'); assert.ok(!t.includes(TOKEN));
     const y = pedido({ query: { accion: 'sincronizar' } }); await T.handler(y.req, y.res, deps({ fetchImpl: async () => { throw new Error('boom ' + TOKEN); }, rpc: async () => ({}) }));
-    assert.equal(y.res.codigo, 502); assert.equal(y.res.cuerpo.codigo, 'RED'); assert.ok(!JSON.stringify(y.res.cuerpo).includes(TOKEN)); assert.ok(!logs.join('\n').includes(TOKEN));
+    assert.equal(y.res.codigo, 200); assert.equal(y.res.cuerpo.ok, false); assert.equal(y.res.cuerpo.codigo, 'RED'); assert.equal(y.res.cuerpo.siguiente_pagina, 1); assert.ok(!JSON.stringify(y.res.cuerpo).includes(TOKEN)); assert.ok(!logs.join('\n').includes(TOKEN));
   } finally { console.error = orig; }
 });
 await caso('Conexión: conectar.js enruta ?_f=tn, vercel.json tiene la reescritura y siguen siendo 11 funciones', () => {
@@ -164,5 +164,47 @@ await caso('Solo lectura: el módulo no usa POST/PUT/PATCH/DELETE hacia Tiendanu
   const rpcs = [...s.matchAll(/rpc\('([a-z_]+)'/g)].map((m) => m[1]).sort(); assert.deepEqual([...new Set(rpcs)], ['tn_publicaciones_sincronizar', 'tn_tienda_resultado']);
   assert.ok(!/meli_procesar|meli_acreditar|caja_|arca_|ventas|descontar/i.test(s));
 });
+// ── Arreglos de la revisión de Codex (ronda 1) ──
+await caso('forma(): una clave que parece un dato de una persona (mail, nombre, mayúsculas) NO sale; solo se cuenta', () => {
+  const f = T.forma({ id: 1, nota_interna: 'x', 'ana@mail.com': 'a', 'Ana Pérez': 'b', DNI12345678: 'c', custom_fields: { 'Número de DNI': '1', codigo_postal: '2000' } });
+  const t = JSON.stringify(f); assert.ok(!/ana@mail|Ana P|DNI12345678|Número de DNI/.test(t), t); assert.equal(f._otras_claves, 3); assert.match(t, /"nota_interna":"string"/); assert.equal(f.custom_fields._otras_claves, 1);
+});
+await caso('Sonda de órdenes: solo el primer nivel (nada de campos anidados del comprador)', async () => {
+  const { c } = cli({ ...DATOS, '/orders': resp([{ id: 9, customer: { name: 'Ana', billing_phone: '341', identification: '30111222' }, products: [{ name: 'x' }] }], 200, 1) });
+  const t = JSON.stringify((await T.sonda({ cliente: c, pres })).pasos.find((p) => p.paso === 'ordenes'));
+  assert.ok(!/billing_phone|identification|"name"/.test(t), t); assert.match(t, /"customer":"objeto"/);
+});
+await caso('Sonda: tras un 429 NO sigue pidiendo (los pasos siguientes quedan omitidos) y lo marca', async () => {
+  const { c, llamadas } = cli({ ...DATOS, '/products': resp({}, 429) }); const r = await T.sonda({ cliente: c, pres });
+  assert.equal(r.cortada, true); assert.equal(llamadas.length, 2); assert.ok(r.pasos.filter((p) => p.omitido).length === 2);
+});
+await caso('Sonda: tras un timeout o corte de red tampoco insiste', async () => {
+  let n = 0; const c = T.crearCliente({ env: ENV, fetchImpl: async () => { n++; throw new Error('x'); }, esperar: async () => {}, estado: { ultimo: 0, cola: Promise.resolve() } });
+  const r = await T.sonda({ cliente: c, pres }); assert.equal(n, 1); assert.equal(r.cortada, true);
+});
+await caso('Ritmo: dos pedidos SIMULTÁNEOS de la misma instancia se ponen en cola (la pausa se respeta entre ellos)', async () => {
+  let t = 1000; const esperas = []; const estado = { ultimo: 0, cola: Promise.resolve() };
+  const c1 = T.crearCliente({ env: ENV, fetchImpl: async () => resp([]), esperar: async (ms) => { esperas.push(ms); t += ms; }, ahora: () => t, estado });
+  const c2 = T.crearCliente({ env: ENV, fetchImpl: async () => resp([]), esperar: async (ms) => { esperas.push(ms); t += ms; }, ahora: () => t, estado });
+  await Promise.all([c1.get('/a', pres), c2.get('/b', pres), c1.get('/c', pres)]); assert.deepEqual(esperas, [600, 600]);
+});
+await caso('Sincronizar: un corte de red a mitad devuelve ok:false CON la página desde donde seguir y lo ya leído', async () => {
+  let n = 0; const c = T.crearCliente({ env: ENV, esperar: async () => {}, estado: { ultimo: 0, cola: Promise.resolve() }, fetchImpl: async (u) => { n++; if (n === 1) return resp(pagina(1, 50)); throw new Error('corte'); } });
+  const { rpc } = rpcFalso(); const r = await T.sincronizar({ cliente: c, rpc, pres });
+  assert.equal(r.ok, false); assert.equal(r.codigo, 'RED'); assert.equal(r.siguiente_pagina, 2); assert.equal(r.variantes_leidas, 50); assert.equal(r.guardadas, 50);
+});
+await caso('Sincronizar: un error de la base a mitad también devuelve el punto de continuación (no solo «error»)', async () => {
+  const { c } = cli({ 'page=1&': resp(pagina(1, 50)) }); const r = await T.sincronizar({ cliente: c, rpc: async () => { const e = new Error('RPC: algo'); e.codigo = 'RPC'; throw e; }, pres });
+  assert.equal(r.ok, false); assert.equal(r.codigo, 'RPC'); assert.equal(r.siguiente_pagina, 1);
+});
+await caso('Normalizar: precio con 2 decimales exactos; cantidad enorme o raro → null; precio basura → null', () => {
+  const f = T.normalizarProductos([producto(1, 'A', {}, [{ id: 5, stock_management: true, stock: 5000000, price: '89900.5' }]), producto(2, 'B', {}, [{ id: 6, stock_management: true, stock: 2, price: 'abc' }]), producto(3, 'C', {}, [{ id: 7, stock_management: true, stock: 2, price: -3 }]), producto(4, 'D', {}, [{ id: 8, stock_management: true, stock: 3, price: 1234.567 }])]);
+  assert.deepEqual(f.map((x) => [x.cantidad, x.precio]), [[null, '89900.50'], [2, null], [2, null], [3, '1234.57']]);
+});
+await caso('Handler: sin sesión NO se revela qué variables faltan (primero se autentica, después se mira la configuración)', async () => {
+  let { req, res } = pedido(); await T.handler(req, res, deps({ env: {}, emailAutorizado: async () => null })); assert.equal(res.codigo, 401); assert.equal(res.cuerpo.falta, undefined);
+  ({ req, res } = pedido()); await T.handler(req, res, deps({ env: {} })); assert.equal(res.codigo, 500); assert.deepEqual(res.cuerpo.falta, ['TN_ACCESS_TOKEN', 'TN_STORE_ID']);
+});
+
 console.log(`${n - fallos} pasan, ${fallos} fallan de ${n}`);
 process.exit(fallos ? 1 : 0);

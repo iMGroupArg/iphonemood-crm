@@ -41,20 +41,23 @@ function rutaSegura(ruta) {
 }
 
 // Cliente SOLO de lectura (solo GET), con pausa entre pedidos. `esperar`, `ahora` y `fetchImpl` se inyectan para probar sin red ni demoras.
-function crearCliente({ env = process.env, fetchImpl = (typeof fetch === 'function' ? fetch : null), esperar = (ms) => new Promise((r) => setTimeout(r, ms)), ahora = () => Date.now(), pausaMs = PAUSA_MS } = {}) {
+// El ritmo (pausa entre pedidos) es de la INSTANCIA: varios pedidos simultáneos del navegador se ponen en cola y no suman velocidad. (Entre instancias distintas
+// de la función no se puede coordinar sin base; el límite de entrada de 30 por minuto y las tandas cortas lo mantienen lejos del tope de Tiendanube.)
+const ESTADO_COMPARTIDO = { ultimo: 0, cola: Promise.resolve() };
+function crearCliente({ env = process.env, fetchImpl = (typeof fetch === 'function' ? fetch : null), esperar = (ms) => new Promise((r) => setTimeout(r, ms)), ahora = () => Date.now(), pausaMs = PAUSA_MS, estado = ESTADO_COMPARTIDO } = {}) {
   const cfg = configuracion(env);
   if (!cfg.ok) throw new ErrorTn('SIN_CONFIG');
-  let ultimo = 0;
   return {
     storeId: cfg.storeId,
     async get(ruta, pres) {
       rutaSegura(ruta);
-      const espera = ultimo ? pausaMs - (ahora() - ultimo) : 0;
-      if (espera > 0) await esperar(espera);
+      // Cola: cada pedido espera a que termine el anterior de esta instancia y respeta la pausa desde el último.
+      const turno = estado.cola.then(async () => { const espera = estado.ultimo ? pausaMs - (ahora() - estado.ultimo) : 0; if (espera > 0) await esperar(espera); estado.ultimo = ahora(); });
+      estado.cola = turno.catch(() => {});
+      await turno;
       const ms = pres ? Math.min(TIMEOUT_PEDIDO_MS, pres.restante()) : TIMEOUT_PEDIDO_MS;
       if (ms <= 0) throw new ErrorTn('SIN_TIEMPO');
       const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
-      ultimo = ahora();
       try {
         const r = await fetchImpl(`${BASE}/${cfg.storeId}${ruta}`, {
           method: 'GET', redirect: 'error', signal: ctl.signal,
@@ -70,30 +73,38 @@ function crearCliente({ env = process.env, fetchImpl = (typeof fetch === 'functi
 }
 
 // ── La «forma» de una respuesta: nombres de campos y tipos, NUNCA valores ────────────────────────
-function forma(v, profundidad = 0) {
+// Solo se muestran claves con forma de NOMBRE DE CAMPO (minúsculas y guion bajo, cortas): una clave que sea un dato cargado por una persona (un mail, un
+// nombre, un campo personalizado) NO sale, solo se cuenta. `max` limita la profundidad (en órdenes, solo el primer nivel).
+const CLAVE_DE_CAMPO = /^[a-z][a-z0-9_]{0,39}$/;
+function forma(v, profundidad = 0, max = 3) {
   if (v === null || v === undefined) return 'nulo';
-  if (Array.isArray(v)) return { arreglo: v.length, ...(v.length && profundidad < 3 ? { elemento: forma(v[0], profundidad + 1) } : {}) };
+  if (Array.isArray(v)) return { arreglo: v.length, ...(v.length && profundidad < max ? { elemento: forma(v[0], profundidad + 1, max) } : {}) };
   if (typeof v === 'object') {
-    if (profundidad >= 3) return 'objeto';
-    const o = {}; for (const k of Object.keys(v).slice(0, 60)) o[k] = forma(v[k], profundidad + 1); return o;
+    if (profundidad >= max) return 'objeto';
+    const o = {}; let otras = 0;
+    for (const k of Object.keys(v).slice(0, 80)) { if (CLAVE_DE_CAMPO.test(k)) o[k] = forma(v[k], profundidad + 1, max); else otras++; }
+    if (otras) o._otras_claves = otras;
+    return o;
   }
   return typeof v;
 }
 
 async function sonda({ cliente, pres }) {
-  const pasos = [];
-  const pedir = async (nombre, ruta, extra) => {
+  const pasos = []; let cortada = false;
+  const pedir = async (nombre, ruta, extra, max) => {
+    if (cortada) { pasos.push({ paso: nombre, ok: false, omitido: true }); return null; }       // ya hubo un 429 o un corte: no se sigue pidiendo
     try {
       const r = await cliente.get(ruta, pres);
-      const paso = { paso: nombre, status: r.status, ok: r.ok, ...(r.total !== null ? { total: r.total } : {}), ...(r.ok ? { forma: forma(r.json) } : {}) };
+      if (r.status === 429) cortada = true;
+      const paso = { paso: nombre, status: r.status, ok: r.ok, ...(r.total !== null ? { total: r.total } : {}), ...(r.ok ? { forma: forma(r.json, 0, max || 3) } : {}) };
       if (extra && r.ok) Object.assign(paso, extra(r.json));
       pasos.push(paso); return r;
-    } catch (e) { pasos.push({ paso: nombre, ok: false, error: e.codigo || 'ERROR' }); return null; }
+    } catch (e) { pasos.push({ paso: nombre, ok: false, error: e.codigo || 'ERROR' }); if (['TIMEOUT', 'SIN_TIEMPO', 'RED'].includes(e.codigo)) cortada = true; return null; }
   };
   // Solo un booleano: ¿el token es de ESTA tienda? (no se devuelve el nombre ni ningún otro dato de la tienda).
   await pedir('tienda', '/store', (j) => ({ tienda_coincide: String(j && j.id) === String(cliente.storeId) }));
   await pedir('productos', `/products?per_page=1&fields=id,name,published,variants`);
-  await pedir('ordenes', `/orders?per_page=1`);
+  await pedir('ordenes', `/orders?per_page=1`, null, 2);                // órdenes: solo los campos del primer nivel de la orden; lo anidado (comprador, productos…) sale como «objeto»
   await pedir('webhooks', `/webhooks?per_page=1`);
   const por = (n) => pasos.find((p) => p.paso === n) || {};
   return {
@@ -102,6 +113,7 @@ async function sonda({ cliente, pres }) {
       productos_lectura: por('productos').ok === true, ordenes_lectura: por('ordenes').ok === true, webhooks_lectura: por('webhooks').ok === true,
       token_valido: pasos.some((p) => p.ok === true) && !pasos.some((p) => p.status === 401),
     },
+    ...(cortada ? { cortada: true } : {}),
   };
 }
 
@@ -123,10 +135,10 @@ function normalizarProductos(lista) {
       const variante = idNum(v && v.id); if (!variante) continue;
       // Sin control de stock en Tiendanube (stock_management falso o stock nulo) = cantidad desconocida/ilimitada → null.
       const sinControl = v.stock_management === false || v.stock === null || v.stock === undefined;
-      const cantidad = !sinControl && Number.isInteger(Number(v.stock)) && Number(v.stock) >= 0 ? Number(v.stock) : null;
+      const cantidad = !sinControl && Number.isInteger(Number(v.stock)) && Number(v.stock) >= 0 && Number(v.stock) <= 1000000 ? Number(v.stock) : null;
       const valores = Array.isArray(v.values) ? v.values.map(texto).filter(Boolean).join(' / ') : '';
       filas.push({ producto_id: producto, variante_id: variante, sku: typeof v.sku === 'string' ? v.sku : null, titulo, titulo_variante: valores || null,
-        cantidad, precio: v.price === null || v.price === undefined ? null : String(v.price), publicado: typeof p.published === 'boolean' ? p.published : null });
+        cantidad, precio: (v.price !== null && v.price !== undefined && v.price !== '' && Number.isFinite(Number(v.price)) && Number(v.price) >= 0 && Number(v.price) < 1e12) ? Number(v.price).toFixed(2) : null, publicado: typeof p.published === 'boolean' ? p.published : null });
     }
   }
   return filas;
@@ -136,26 +148,30 @@ async function sincronizar({ cliente, rpc, pagina = 1, pres, maxPaginas = MAX_PA
   let pag = Number.isInteger(pagina) && pagina >= 1 && pagina <= MAX_PAGINA ? pagina : 1;
   let leidas = 0, guardadas = 0, paginas = 0, completo = false, corte = null;
   const queda = () => (restanteMs ? restanteMs() : pres.restante()) - RESERVA_MS;
-  while (paginas < maxPaginas) {
-    if (queda() < 3000) { corte = 'tiempo'; break; }
-    const r = await cliente.get(`/products?page=${pag}&per_page=${POR_PAGINA}&fields=id,name,published,variants`, pres);
-    if (r.status === 429) { corte = 'limite'; break; }                          // Tiendanube pidió frenar: no se insiste
-    if (r.status === 404 && pag > 1) { completo = true; break; }               // más allá de la última página
-    if (r.status === 401 || r.status === 403) throw new ErrorTn('SIN_PERMISO', r.status);
-    if (!r.ok || !Array.isArray(r.json)) throw new ErrorTn('RESPUESTA_INESPERADA', r.status);
-    const filas = normalizarProductos(r.json);
-    for (let i = 0; i < filas.length; i += 200) {
-      const lote = filas.slice(i, i + 200);
-      const g = await rpc('tn_publicaciones_sincronizar', { p_store_id: Number(cliente.storeId), p_items: lote }, pres);
-      guardadas += (g && g.guardadas) || 0;
+  try {
+    while (paginas < maxPaginas) {
+      if (queda() < 3000) { corte = 'tiempo'; break; }
+      const r = await cliente.get(`/products?page=${pag}&per_page=${POR_PAGINA}&fields=id,name,published,variants`, pres);
+      if (r.status === 429) { corte = 'limite'; break; }                          // Tiendanube pidió frenar: no se insiste
+      if (r.status === 404 && pag > 1) { completo = true; break; }               // más allá de la última página
+      if (r.status === 401 || r.status === 403) throw new ErrorTn('SIN_PERMISO', r.status);
+      if (!r.ok || !Array.isArray(r.json)) throw new ErrorTn('RESPUESTA_INESPERADA', r.status);
+      const filas = normalizarProductos(r.json);
+      for (let i = 0; i < filas.length; i += 200) {
+        const g = await rpc('tn_publicaciones_sincronizar', { p_store_id: Number(cliente.storeId), p_items: filas.slice(i, i + 200) }, pres);
+        guardadas += (g && g.guardadas) || 0;
+      }
+      leidas += filas.length; paginas++;
+      if (r.json.length < POR_PAGINA) { completo = true; break; }
+      pag++;
     }
-    leidas += filas.length; paginas++;
-    if (r.json.length < POR_PAGINA) { completo = true; break; }
-    pag++;
+  } catch (e) {
+    if (e && (e.codigo === 'SIN_PERMISO' || e.codigo === 'RESPUESTA_INESPERADA')) throw e;
+    // Un corte a mitad (red, tiempo, base): se devuelve DESDE DÓNDE seguir (la página que no se terminó; lo ya guardado se vuelve a guardar sin problema).
+    return { ok: false, codigo: (e && e.codigo) || 'ERROR', paginas, variantes_leidas: leidas, guardadas, completo: false, siguiente_pagina: pag };
   }
   if (completo) { try { await rpc('tn_tienda_resultado', { p_store_id: Number(cliente.storeId), p_ok: true, p_error: null }, pres); } catch { /* informativo */ } }
-  return { ok: true, paginas, variantes_leidas: leidas, guardadas, completo, ...(completo ? {} : { siguiente_pagina: pag }),   // la próxima página a leer (si se cortó por tiempo o límite)
-    ...(corte ? { corte } : {}) };
+  return { ok: true, paginas, variantes_leidas: leidas, guardadas, completo, ...(completo ? {} : { siguiente_pagina: pag }), ...(corte ? { corte } : {}) };
 }
 
 // ── Atención del pedido del navegador ────────────────────────────────────────────────────────────
@@ -168,11 +184,12 @@ async function handler(req, res, deps = {}) {
   if (accion !== 'sonda' && accion !== 'sincronizar') { res.status(404).json({ error: 'No encontrado' }); return; }
 
   const env = deps.env || process.env;
-  if (!configuracion(env).ok) { res.status(500).json({ error: 'Tiendanube no está configurado en el servidor.', falta: configuracion(env).falta }); return; }
   const inicio = Date.now();
   const pres = (deps.presupuesto || M.presupuesto)(PRESUPUESTO_MS);
   const email = await (deps.emailAutorizado || M.emailAutorizado)(req.headers['x-crm-token'], pres);
   if (!email) { res.status(401).json({ error: 'No autorizado' }); return; }
+  // Recién con sesión válida se dice qué variable falta (sin sesión no se revela nada de la configuración).
+  if (!configuracion(env).ok) { res.status(500).json({ error: 'Tiendanube no está configurado en el servidor.', falta: configuracion(env).falta }); return; }
 
   try {
     const cliente = crearCliente({ env, fetchImpl: deps.fetchImpl, esperar: deps.esperar, ahora: deps.ahora, pausaMs: deps.pausaMs });

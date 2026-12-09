@@ -55,7 +55,7 @@ check('queda el historial de cada cambio de vínculo', (await q(db, `SELECT coun
 for (const [malo, cod] of [[[item({ variante_id: 'abc' })], 'ITEM_INVALIDO'], [[item({ producto_id: 0 })], 'ITEM_INVALIDO'], [['x'], 'ITEM_INVALIDO'], [Array.from({ length: 201 }, (_, i) => item({ variante_id: 5000 + i })), 'ITEMS_INVALIDOS']])
   check(`entrada inválida en la sincronización (${cod})`, new RegExp(cod).test(await falla(() => sync(malo)) || ''));
 check('secreto incorrecto o tienda inválida: falla', /no autorizado/.test(await falla(() => sync([item()], 7535111, 'malo')) || '') && /TIENDA_INVALIDA/.test(await falla(() => sync([item()], 0)) || ''));
-check('un valor basura en cantidad/precio queda NULL (no se inventa nada)', await (async () => { await sync([item({ variante_id: 2010, cantidad: 'muchas', precio: '-5' })]); const f = await fila(2010); return f.cantidad_tn === null && f.precio_tn === null; })());
+check('un valor basura en cantidad/precio se RECHAZA (antes quedaba NULL y pisaba el dato bueno)', /ITEM_INVALIDO/.test(await falla(() => sync([item({ variante_id: 2010, cantidad: 'muchas', precio: '-5' })])) || ''));
 check('la sincronización es todo-o-nada: un ítem inválido deshace los anteriores del lote', await (async () => { const antes = (await q(db, `SELECT count(*)::int n FROM public.tn_publicaciones`))[0].n; await falla(() => sync([item({ variante_id: 3001 }), item({ variante_id: 'x' })])); return (await q(db, `SELECT count(*)::int n FROM public.tn_publicaciones`))[0].n === antes; })());
 // resultado de la tienda
 await q(db, `SELECT public.tn_tienda_resultado('secreto',7535111,false,'se cortó')`);
@@ -67,4 +67,21 @@ check('la variante es única por tienda (restricción de la tabla)', /tn_publica
 check('permisos: authenticated lee pero no escribe las tablas; anon no lee', (await q(db, `SELECT has_table_privilege('authenticated','public.tn_publicaciones','SELECT') s, has_table_privilege('authenticated','public.tn_publicaciones','INSERT') i, has_table_privilege('authenticated','public.tn_publicaciones','UPDATE') u, has_table_privilege('anon','public.tn_publicaciones','SELECT') a, has_table_privilege('anon','public.tn_tiendas','SELECT') a2`)).every(x => x.s && !x.i && !x.u && !x.a && !x.a2));
 check('permisos: vincular/desvincular solo authenticated; sincronizar también anon (con secreto); PUBLIC nada', (await q(db, `SELECT has_function_privilege('anon','public.tn_publicacion_vincular(bigint,bigint,uuid,integer)','EXECUTE') v1, has_function_privilege('authenticated','public.tn_publicacion_vincular(bigint,bigint,uuid,integer)','EXECUTE') v2, has_function_privilege('anon','public.tn_publicaciones_sincronizar(text,bigint,jsonb)','EXECUTE') s1, has_function_privilege('public','public.tn_publicaciones_sincronizar(text,bigint,jsonb)','EXECUTE') s2`)).every(x => !x.v1 && x.v2 && x.s1 && !x.s2));
 check('una persona autorizada ve las publicaciones por la política; un intruso no ve nada', await (async () => { const a = await comoFranco(`SELECT count(*)::int n FROM public.tn_publicaciones`); const b = await comoOtro(`SELECT count(*)::int n FROM public.tn_publicaciones`); return a[0].n > 0 && b[0].n === 0; })());
+// ── Arreglos de la revisión de Codex (ronda 1) ──
+check('secreto NULL (el helper devuelve NULL) → no autorizado: nadie escribe con un secreto que da NULL', /no autorizado/.test(await falla(() => q(db, `SELECT public.tn_publicaciones_sincronizar(NULL, 7535111, '[]'::jsonb)`)) || '') && /no autorizado/.test(await falla(() => q(db, `SELECT public.tn_tienda_resultado(NULL, 7535111, true, NULL)`)) || ''));
+check('cantidad/precio PRESENTES pero inválidos se rechazan (no se pisa un dato bueno con NULL); ausentes o null sí valen', await (async () => {
+  const antes = await fila(2001);
+  for (const malo of [{ cantidad: 'muchas' }, { cantidad: 5000000 }, { cantidad: -1 }, { precio: '-5' }, { precio: 'gratis' }]) if (!/ITEM_INVALIDO/.test(await falla(() => sync([item(malo)])) || '')) return false;
+  const despues = await fila(2001); await sync([{ producto_id: 1001, variante_id: 2001, titulo: 'Solo nombre' }]);   // sin cantidad ni precio: son «sin dato»
+  return antes.cantidad_tn === despues.cantidad_tn && (await fila(2001)).cantidad_tn === null;
+})());
+check('si se BORRA el stock vinculado, el vínculo se desvincula con versión + 1 y deja historial (nadie lo pisa con una versión vieja)', await (async () => {
+  await sync([item({ variante_id: 2020, producto_id: 1020 })]); const st = (await q(db, `INSERT INTO public.stock (nombre, categoria) VALUES ('a borrar','perfumeria') RETURNING id`))[0].id;
+  const v1 = (await fila(2020)).version; await vinc(2020, st, v1); const v2 = (await fila(2020)).version;
+  await db.exec(`DELETE FROM public.stock WHERE id='${st}'`); const f = await fila(2020);
+  const h = await q(db, `SELECT usuario, stock_anterior, stock_nuevo FROM public.tn_vinculos_historial WHERE variante_id=2020 ORDER BY id DESC LIMIT 1`);
+  const viejo = await falla(() => vinc(2020, S.perfume, v2));
+  return f.stock_id === null && f.version === v2 + 1 && h[0].usuario === 'sistema (stock eliminado)' && h[0].stock_anterior === st && h[0].stock_nuevo === null && /VINCULO_CAMBIO_CONCURRENTE/.test(viejo || '');
+})());
+check('la verificación del script mira el ACL de PUBLIC (no un rol llamado «public»): 5 ✅ también tras estos cambios', ver.length === 5 && ver.every((r) => r.resultado === '✅'));
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`); await db.close(); process.exit(fail ? 1 : 0);

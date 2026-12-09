@@ -62,6 +62,21 @@ CREATE TABLE IF NOT EXISTS public.tn_vinculos_historial (
   creado_en   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Si se BORRA el stock vinculado, la base pone stock_id en NULL (ON DELETE SET NULL): ese cambio también sube la versión y deja rastro en el historial,
+-- para que una pantalla que vio el vínculo anterior no lo pise creyendo que sigue igual.
+CREATE OR REPLACE FUNCTION public.tn__publicacion_stock_borrado() RETURNS trigger
+LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
+BEGIN
+  IF OLD.stock_id IS NOT NULL AND NEW.stock_id IS NULL AND NEW.version = OLD.version THEN
+    NEW.version := OLD.version + 1; NEW.vinculado_por := 'sistema (stock eliminado)'; NEW.vinculado_en := now();
+    INSERT INTO public.tn_vinculos_historial (store_id, variante_id, stock_anterior, stock_nuevo, usuario) VALUES (OLD.store_id, OLD.variante_id, OLD.stock_id, NULL, 'sistema (stock eliminado)');
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS tn_publicacion_stock_borrado_tg ON public.tn_publicaciones;
+CREATE TRIGGER tn_publicacion_stock_borrado_tg BEFORE UPDATE OF stock_id ON public.tn_publicaciones FOR EACH ROW EXECUTE FUNCTION public.tn__publicacion_stock_borrado();
+REVOKE ALL ON FUNCTION public.tn__publicacion_stock_borrado() FROM PUBLIC, anon, authenticated;
+
 -- Permisos: el CRM (usuarios autorizados) LEE las publicaciones y las tiendas; nadie escribe directo por la API.
 ALTER TABLE public.tn_tiendas            ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tn_publicaciones      ENABLE ROW LEVEL SECURITY;
@@ -85,15 +100,18 @@ RETURNS JSONB
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE e JSONB; n INTEGER := 0; v_prod BIGINT; v_var BIGINT; v_cant INTEGER; v_precio NUMERIC;
 BEGIN
-  IF NOT public.meli_secreto_ok(p_secreto) THEN RAISE EXCEPTION 'no autorizado'; END IF;
+  IF public.meli_secreto_ok(p_secreto) IS NOT TRUE THEN RAISE EXCEPTION 'no autorizado'; END IF;
   IF p_store_id IS NULL OR p_store_id <= 0 THEN RAISE EXCEPTION 'TIENDA_INVALIDA'; END IF;
   IF p_items IS NULL OR jsonb_typeof(p_items) <> 'array' OR jsonb_array_length(p_items) > 200 THEN RAISE EXCEPTION 'ITEMS_INVALIDOS'; END IF;
   INSERT INTO public.tn_tiendas (store_id) VALUES (p_store_id) ON CONFLICT (store_id) DO NOTHING;
   FOR e IN SELECT value FROM jsonb_array_elements(p_items) LOOP
     IF jsonb_typeof(e) <> 'object' OR (e ->> 'producto_id') !~ '^[1-9][0-9]{0,17}$' OR (e ->> 'variante_id') !~ '^[1-9][0-9]{0,17}$' THEN RAISE EXCEPTION 'ITEM_INVALIDO'; END IF;
     v_prod := (e ->> 'producto_id')::BIGINT; v_var := (e ->> 'variante_id')::BIGINT;
-    v_cant   := CASE WHEN (e ->> 'cantidad') ~ '^[0-9]{1,7}$' THEN (e ->> 'cantidad')::INTEGER END;           -- ausente/ilimitado → NULL
-    v_precio := CASE WHEN (e ->> 'precio') ~ '^[0-9]{1,12}(\.[0-9]{1,2})?$' THEN (e ->> 'precio')::NUMERIC END;
+    -- Ausente o nulo = «sin dato» (cantidad NULL = sin control de stock en Tiendanube). PRESENTE pero inválido = error: no se pisa un dato bueno con NULL.
+    IF e ? 'cantidad' AND jsonb_typeof(e -> 'cantidad') <> 'null' AND ((e ->> 'cantidad') !~ '^[0-9]{1,7}$' OR (e ->> 'cantidad')::BIGINT > 1000000) THEN RAISE EXCEPTION 'ITEM_INVALIDO'; END IF;
+    IF e ? 'precio' AND jsonb_typeof(e -> 'precio') <> 'null' AND (e ->> 'precio') !~ '^[0-9]{1,12}(\.[0-9]{1,2})?$' THEN RAISE EXCEPTION 'ITEM_INVALIDO'; END IF;
+    v_cant   := CASE WHEN e ? 'cantidad' AND jsonb_typeof(e -> 'cantidad') <> 'null' THEN (e ->> 'cantidad')::INTEGER END;
+    v_precio := CASE WHEN e ? 'precio' AND jsonb_typeof(e -> 'precio') <> 'null' THEN (e ->> 'precio')::NUMERIC END;
     INSERT INTO public.tn_publicaciones (store_id, producto_id, variante_id, sku, titulo, titulo_variante, cantidad_tn, precio_tn, publicado, leido_en)
     VALUES (p_store_id, v_prod, v_var, left(NULLIF(btrim(e ->> 'sku'), ''), 100), left(NULLIF(btrim(e ->> 'titulo'), ''), 300),
             left(NULLIF(btrim(e ->> 'titulo_variante'), ''), 200), v_cant, v_precio,
@@ -112,7 +130,7 @@ CREATE FUNCTION public.tn_tienda_resultado(p_secreto TEXT, p_store_id BIGINT, p_
 RETURNS JSONB
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
-  IF NOT public.meli_secreto_ok(p_secreto) THEN RAISE EXCEPTION 'no autorizado'; END IF;
+  IF public.meli_secreto_ok(p_secreto) IS NOT TRUE THEN RAISE EXCEPTION 'no autorizado'; END IF;
   IF p_store_id IS NULL OR p_store_id <= 0 THEN RAISE EXCEPTION 'TIENDA_INVALIDA'; END IF;
   INSERT INTO public.tn_tiendas (store_id) VALUES (p_store_id) ON CONFLICT (store_id) DO NOTHING;
   UPDATE public.tn_tiendas SET ultimo_ok = CASE WHEN p_ok THEN now() ELSE ultimo_ok END,
@@ -191,6 +209,9 @@ SELECT 'tablas: el CRM solo lee; nadie escribe por la API',
              AND NOT has_table_privilege('anon', 'public.tn_publicaciones', 'SELECT') AND NOT has_table_privilege('anon', 'public.tn_tiendas', 'SELECT') THEN '✅' ELSE '❌' END
 UNION ALL
 SELECT 'funciones: cerradas a PUBLIC y vincular solo para el CRM',
-       CASE WHEN NOT has_function_privilege('public', 'public.tn_publicaciones_sincronizar(text,bigint,jsonb)', 'EXECUTE')
+       CASE WHEN NOT EXISTS (SELECT 1 FROM pg_proc p, LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+                              WHERE p.oid IN ('public.tn_publicaciones_sincronizar(text,bigint,jsonb)'::regprocedure, 'public.tn_tienda_resultado(text,bigint,boolean,text)'::regprocedure,
+                                              'public.tn_publicacion_vincular(bigint,bigint,uuid,integer)'::regprocedure, 'public.tn_publicacion_desvincular(bigint,bigint,integer)'::regprocedure)
+                                AND a.grantee = 0 AND a.privilege_type = 'EXECUTE')                         -- grantee 0 = PUBLIC
              AND NOT has_function_privilege('anon', 'public.tn_publicacion_vincular(bigint,bigint,uuid,integer)', 'EXECUTE')
              AND has_function_privilege('authenticated', 'public.tn_publicacion_vincular(bigint,bigint,uuid,integer)', 'EXECUTE') THEN '✅' ELSE '❌' END;

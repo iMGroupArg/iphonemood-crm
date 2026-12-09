@@ -50,7 +50,7 @@ await caso('Cliente: un corte de red o un timeout se informa con un código, sin
 });
 
 await caso('forma(): nombres y tipos, NUNCA valores', () => {
-  const f = JSON.stringify(T.forma({ id: 7535111, name: { es: 'Mi tienda secreta' }, email: 'dueno@x.com', items: [{ a: 'valor-privado', b: 3 }], nada: null }));
+  const f = JSON.stringify(T.forma({ id: 7535111, name: { es: 'Mi tienda secreta' }, email: 'dueno@x.com', products: [{ id: 'valor-privado', quantity: 3 }], nada: null }));
   assert.ok(!/secreta|dueno@|valor-privado|7535111/.test(f), f); assert.match(f, /"id":"number"/); assert.match(f, /"arreglo":1/);
 });
 const DATOS = { '/store': resp({ id: 7535111, name: { es: 'Tienda Privada' }, email: 'dueno@x.com' }), '/products': resp([producto(1, 'Perfume Asad')], 200, 42), '/orders': resp([{ id: 9, contact_email: 'comprador@x.com', contact_name: 'Ana Pérez', total: '100.00' }], 200, 7), '/webhooks': resp([]) };
@@ -166,8 +166,8 @@ await caso('Solo lectura: el módulo no usa POST/PUT/PATCH/DELETE hacia Tiendanu
 });
 // ── Arreglos de la revisión de Codex (ronda 1) ──
 await caso('forma(): una clave que parece un dato de una persona (mail, nombre, mayúsculas) NO sale; solo se cuenta', () => {
-  const f = T.forma({ id: 1, nota_interna: 'x', 'ana@mail.com': 'a', 'Ana Pérez': 'b', DNI12345678: 'c', custom_fields: { 'Número de DNI': '1', codigo_postal: '2000' } });
-  const t = JSON.stringify(f); assert.ok(!/ana@mail|Ana P|DNI12345678|Número de DNI/.test(t), t); assert.equal(f._otras_claves, 3); assert.match(t, /"nota_interna":"string"/); assert.equal(f.custom_fields._otras_claves, 1);
+  const f = T.forma({ id: 1, note: 'x', 'ana@mail.com': 'a', 'Ana Pérez': 'b', DNI12345678: 'c', custom_fields: { 'Número de DNI': '1' } });
+  const t = JSON.stringify(f); assert.ok(!/ana@mail|Ana P|DNI12345678|Número de DNI/.test(t), t); assert.equal(f._otras_claves, 4); assert.match(t, /"note":"string"/);
 });
 await caso('Sonda de órdenes: solo el primer nivel (nada de campos anidados del comprador)', async () => {
   const { c } = cli({ ...DATOS, '/orders': resp([{ id: 9, customer: { name: 'Ana', billing_phone: '341', identification: '30111222' }, products: [{ name: 'x' }] }], 200, 1) });
@@ -204,6 +204,25 @@ await caso('Normalizar: precio con 2 decimales exactos; cantidad enorme o raro �
 await caso('Handler: sin sesión NO se revela qué variables faltan (primero se autentica, después se mira la configuración)', async () => {
   let { req, res } = pedido(); await T.handler(req, res, deps({ env: {}, emailAutorizado: async () => null })); assert.equal(res.codigo, 401); assert.equal(res.cuerpo.falta, undefined);
   ({ req, res } = pedido()); await T.handler(req, res, deps({ env: {} })); assert.equal(res.codigo, 500); assert.deepEqual(res.cuerpo.falta, ['TN_ACCESS_TOKEN', 'TN_STORE_ID']);
+});
+
+// ── Ronda 2 de Codex ──
+await caso('forma(): una clave con forma de campo pero que NO es un campo conocido (juan_perez) tampoco sale', () => {
+  const f = T.forma({ id: 1, name: { es: 'x' }, juan_perez: 'dato', stock: 3, sku: 'a' }); const t = JSON.stringify(f);
+  assert.ok(!/juan_perez/.test(t), t); assert.equal(f._otras_claves, 1); assert.match(t, /"id":"number"/); assert.match(t, /"sku":"string"/);
+});
+await caso('Cola: si el turno no llega dentro del presupuesto de tiempo, corta con SIN_TIEMPO (no se pasa del tiempo de la función)', async () => {
+  const estado = { ultimo: 0, cola: Promise.resolve() };
+  const lento = T.crearCliente({ env: ENV, fetchImpl: async () => resp([]), esperar: () => new Promise((ok) => setTimeout(ok, 400)), ahora: () => Date.now(), estado });
+  await lento.get('/a', { restante: () => 5000 });                                          // primero: fija «último»
+  const p = lento.get('/b', { restante: () => 30 });                                       // la pausa de 600 ms no entra en 30 ms de presupuesto
+  await assert.rejects(() => p, (e) => e.codigo === 'SIN_TIEMPO');
+});
+await caso('Cola: un pedido que corta por tiempo NO traba a los siguientes', async () => {
+  const estado = { ultimo: 0, cola: Promise.resolve() }; let t = 1000;
+  const c = T.crearCliente({ env: ENV, fetchImpl: async () => resp([]), esperar: async (ms) => { t += ms; }, ahora: () => t, estado });
+  await assert.rejects(() => T.crearCliente({ env: ENV, fetchImpl: async () => resp([]), esperar: () => new Promise((ok) => setTimeout(ok, 300)), ahora: () => Date.now(), estado }).get('/x', { restante: () => 0 }), (e) => e.codigo === 'SIN_TIEMPO');
+  await c.get('/a', { restante: () => 5000 }); await c.get('/b', { restante: () => 5000 }); assert.ok(t >= 1000);
 });
 
 console.log(`${n - fallos} pasan, ${fallos} fallan de ${n}`);

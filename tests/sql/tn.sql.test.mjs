@@ -84,4 +84,12 @@ check('si se BORRA el stock vinculado, el vínculo se desvincula con versión + 
   return f.stock_id === null && f.version === v2 + 1 && h[0].usuario === 'sistema (stock eliminado)' && h[0].stock_anterior === st && h[0].stock_nuevo === null && /VINCULO_CAMBIO_CONCURRENTE/.test(viejo || '');
 })());
 check('la verificación del script mira el ACL de PUBLIC (no un rol llamado «public»): 5 ✅ también tras estos cambios', ver.length === 5 && ver.every((r) => r.resultado === '✅'));
+check('cantidad «abc» da ITEM_INVALIDO (no un error de conversión), y 7 dígitos fuera de rango también', /ITEM_INVALIDO/.test(await falla(() => sync([item({ cantidad: 'abc' })])) || '') && /ITEM_INVALIDO/.test(await falla(() => sync([item({ cantidad: 9999999 })])) || '') && /ITEM_INVALIDO/.test(await falla(() => sync([item({ cantidad: '12x' })])) || ''));
+check('borrar el stock vinculado funciona aunque quien lo borra NO tenga permisos sobre el historial (el trigger escribe con los suyos)', await (async () => {
+  await db.exec(`CREATE ROLE borrador NOLOGIN; GRANT ALL ON public.stock TO borrador; GRANT USAGE ON SCHEMA public TO borrador`);
+  await sync([item({ variante_id: 2030, producto_id: 1030 })]); const st = (await q(db, `INSERT INTO public.stock (nombre, categoria) VALUES ('para borrar con rol','perfumeria') RETURNING id`))[0].id;
+  await vinc(2030, st, (await fila(2030)).version);
+  await db.exec(`SET ROLE borrador`); const err = await falla(() => db.exec(`DELETE FROM public.stock WHERE id='${st}'`)); await db.exec(`RESET ROLE`);
+  return err === null && (await fila(2030)).stock_id === null && (await q(db, `SELECT count(*)::int n FROM public.tn_vinculos_historial WHERE variante_id=2030 AND usuario='sistema (stock eliminado)'`))[0].n === 1;
+})());
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`); await db.close(); process.exit(fail ? 1 : 0);

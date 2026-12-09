@@ -54,7 +54,11 @@ function crearCliente({ env = process.env, fetchImpl = (typeof fetch === 'functi
       // Cola: cada pedido espera a que termine el anterior de esta instancia y respeta la pausa desde el último.
       const turno = estado.cola.then(async () => { const espera = estado.ultimo ? pausaMs - (ahora() - estado.ultimo) : 0; if (espera > 0) await esperar(espera); estado.ultimo = ahora(); });
       estado.cola = turno.catch(() => {});
-      await turno;
+      // La espera en la cola NO puede pasarse del presupuesto de tiempo de este pedido: si no llega el turno a tiempo, se corta con SIN_TIEMPO (y el que llama devuelve dónde seguir).
+      if (pres) {
+        let reloj; const limite = new Promise((_, rechazar) => { reloj = setTimeout(() => rechazar(new ErrorTn('SIN_TIEMPO')), Math.max(0, pres.restante())); });
+        try { await Promise.race([turno, limite]); } finally { clearTimeout(reloj); }
+      } else await turno;
       const ms = pres ? Math.min(TIMEOUT_PEDIDO_MS, pres.restante()) : TIMEOUT_PEDIDO_MS;
       if (ms <= 0) throw new ErrorTn('SIN_TIEMPO');
       const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
@@ -76,13 +80,23 @@ function crearCliente({ env = process.env, fetchImpl = (typeof fetch === 'functi
 // Solo se muestran claves con forma de NOMBRE DE CAMPO (minúsculas y guion bajo, cortas): una clave que sea un dato cargado por una persona (un mail, un
 // nombre, un campo personalizado) NO sale, solo se cuenta. `max` limita la profundidad (en órdenes, solo el primer nivel).
 const CLAVE_DE_CAMPO = /^[a-z][a-z0-9_]{0,39}$/;
+// Solo se muestran los nombres de campo CONOCIDOS de la API de Tiendanube (una clave con forma de campo pero que es un dato de una persona, como
+// «juan_perez», no sale: se cuenta en _otras_claves). Un campo nuevo de Tiendanube aparece como «otras claves» hasta que se agregue acá.
+const CAMPOS_CONOCIDOS = new Set(['id', 'name', 'description', 'handle', 'published', 'free_shipping', 'variants', 'images', 'categories', 'brand', 'created_at', 'updated_at', 'sku', 'price',
+  'promotional_price', 'stock', 'stock_management', 'values', 'product_id', 'weight', 'width', 'height', 'depth', 'barcode', 'canonical_url', 'seo_title', 'seo_description', 'tags', 'attributes',
+  'video_url', 'requires_shipping', 'cost', 'compare_at_price', 'position', 'src', 'alt', 'parent', 'subcategories', 'es', 'pt', 'en', 'code', 'event', 'url', 'store_id', 'number', 'token', 'status',
+  'payment_status', 'shipping_status', 'currency', 'total', 'subtotal', 'discount', 'shipping_cost_customer', 'shipping_cost_owner', 'gateway', 'gateway_name', 'paid_at', 'closed_at', 'cancelled_at',
+  'cancel_reason', 'owner_note', 'storefront', 'products', 'quantity', 'product_id', 'variant_id', 'customer', 'contact_email', 'contact_name', 'contact_phone', 'contact_identification', 'note',
+  'shipping_address', 'billing_address', 'shipping_option', 'shipping_status', 'next_action', 'app_id', 'language', 'main_language', 'country', 'business_id', 'business_name', 'email', 'original_domain',
+  'plan_name', 'logo', 'domains', 'languages', 'currencies', 'main_currency', 'customer_id', 'order_id', 'total_count', 'page', 'per_page', 'message', 'description_text']);
+const campoConocido = (k) => CLAVE_DE_CAMPO.test(k) && CAMPOS_CONOCIDOS.has(k);
 function forma(v, profundidad = 0, max = 3) {
   if (v === null || v === undefined) return 'nulo';
   if (Array.isArray(v)) return { arreglo: v.length, ...(v.length && profundidad < max ? { elemento: forma(v[0], profundidad + 1, max) } : {}) };
   if (typeof v === 'object') {
     if (profundidad >= max) return 'objeto';
     const o = {}; let otras = 0;
-    for (const k of Object.keys(v).slice(0, 80)) { if (CLAVE_DE_CAMPO.test(k)) o[k] = forma(v[k], profundidad + 1, max); else otras++; }
+    for (const k of Object.keys(v).slice(0, 80)) { if (campoConocido(k)) o[k] = forma(v[k], profundidad + 1, max); else otras++; }
     if (otras) o._otras_claves = otras;
     return o;
   }

@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS public.tn_vinculos_historial (
 -- Si se BORRA el stock vinculado, la base pone stock_id en NULL (ON DELETE SET NULL): ese cambio también sube la versión y deja rastro en el historial,
 -- para que una pantalla que vio el vínculo anterior no lo pise creyendo que sigue igual.
 CREATE OR REPLACE FUNCTION public.tn__publicacion_stock_borrado() RETURNS trigger
-LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$     -- SECURITY DEFINER: el historial se escribe aunque quien borra el stock no tenga permiso sobre esa tabla
 BEGIN
   IF OLD.stock_id IS NOT NULL AND NEW.stock_id IS NULL AND NEW.version = OLD.version THEN
     NEW.version := OLD.version + 1; NEW.vinculado_por := 'sistema (stock eliminado)'; NEW.vinculado_en := now();
@@ -108,7 +108,10 @@ BEGIN
     IF jsonb_typeof(e) <> 'object' OR (e ->> 'producto_id') !~ '^[1-9][0-9]{0,17}$' OR (e ->> 'variante_id') !~ '^[1-9][0-9]{0,17}$' THEN RAISE EXCEPTION 'ITEM_INVALIDO'; END IF;
     v_prod := (e ->> 'producto_id')::BIGINT; v_var := (e ->> 'variante_id')::BIGINT;
     -- Ausente o nulo = «sin dato» (cantidad NULL = sin control de stock en Tiendanube). PRESENTE pero inválido = error: no se pisa un dato bueno con NULL.
-    IF e ? 'cantidad' AND jsonb_typeof(e -> 'cantidad') <> 'null' AND ((e ->> 'cantidad') !~ '^[0-9]{1,7}$' OR (e ->> 'cantidad')::BIGINT > 1000000) THEN RAISE EXCEPTION 'ITEM_INVALIDO'; END IF;
+    IF e ? 'cantidad' AND jsonb_typeof(e -> 'cantidad') <> 'null' THEN
+      IF (e ->> 'cantidad') !~ '^[0-9]{1,7}$' THEN RAISE EXCEPTION 'ITEM_INVALIDO'; END IF;         -- primero el formato…
+      IF (e ->> 'cantidad')::BIGINT > 1000000 THEN RAISE EXCEPTION 'ITEM_INVALIDO'; END IF;         -- …y recién después el valor (sin depender del orden de un OR)
+    END IF;
     IF e ? 'precio' AND jsonb_typeof(e -> 'precio') <> 'null' AND (e ->> 'precio') !~ '^[0-9]{1,12}(\.[0-9]{1,2})?$' THEN RAISE EXCEPTION 'ITEM_INVALIDO'; END IF;
     v_cant   := CASE WHEN e ? 'cantidad' AND jsonb_typeof(e -> 'cantidad') <> 'null' THEN (e ->> 'cantidad')::INTEGER END;
     v_precio := CASE WHEN e ? 'precio' AND jsonb_typeof(e -> 'precio') <> 'null' THEN (e ->> 'precio')::NUMERIC END;

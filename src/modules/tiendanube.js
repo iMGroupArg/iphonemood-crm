@@ -137,17 +137,19 @@ const Tiendanube = {
         if (!r.ok || !r.json || r.json.ok !== true) { fallo = this._msgError(r.status === 401 ? { codigo: 'NO_AUTORIZADO' } : (r.json || { codigo: 'RED' })); break; }
         total += r.json.variantes_leidas || 0; completo = r.json.completo === true;
         this._progreso = `Leídos ${total} productos…`; this.pintar();
-        // Solo se guarda una página que AVANZA respecto de la de esta vuelta: una respuesta con una página menor o igual nunca hace retroceder la reanudación.
-        if (!completo && Number.isInteger(r.json.siguiente_pagina) && r.json.siguiente_pagina > pagina && r.json.siguiente_pagina > (this._reanudar || 0)) this._reanudar = r.json.siguiente_pagina;
+        // La página siguiente se VALIDA una sola vez: tiene que ser un número entero que AVANCE respecto de la de esta vuelta. Todo lo demás (menor, igual,
+        // texto, decimal, ausente) cuenta como «sin avance» y NUNCA se usa ni para pedir la próxima página ni para guardar dónde reanudar.
+        const sig = Number.isInteger(r.json.siguiente_pagina) && r.json.siguiente_pagina > pagina ? r.json.siguiente_pagina : null;
         if (completo) { this._reanudar = null; break; }
-        const sig = r.json.siguiente_pagina;
-        if (!(sig > pagina) && !r.json.corte) { fallo = this.ERRORES.RESPUESTA_INESPERADA; break; }
-        sinAvance = sig > pagina ? 0 : sinAvance + 1;
+        if (sig !== null && sig > (this._reanudar || 0)) this._reanudar = sig;
+        if (sig === null && !r.json.corte) { fallo = this.ERRORES.RESPUESTA_INESPERADA; break; }
+        sinAvance = sig !== null ? 0 : sinAvance + 1;
         if (sinAvance >= 3) break;                                                            // el servidor repite el corte sin avanzar: se frena
         if (r.json.corte === 'limite') await new Promise((ok) => setTimeout(ok, 4000));   // Tiendanube pidió frenar: se espera y se sigue
-        pagina = sig || pagina;
+        if (sig !== null) pagina = sig;
       }
     } catch { fallo = this.ERRORES.RED; } finally { this._progreso = null; }
+    if (fallo) this._reanudar = null;     // ante un ERROR (sesión vencida, red, respuesta rara) se reinicia desde la página 1: solo una lectura INCOMPLETA sin error conserva dónde seguir
     // Solo se dice «Listo» si la lectura llegó hasta la última página; si no, se avisa que quedó incompleta y se puede seguir.
     this._msg = fallo ? { ok: false, texto: fallo + (total ? ` (se alcanzaron a leer ${total}).` : '') }
       : (completo ? { ok: true, texto: `Listo: se leyeron ${total} productos de Tiendanube.` }

@@ -217,7 +217,23 @@ await caso('La reanudación NUNCA retrocede: una página menor, igual, rara o no
 });
 await caso('Reanudar: tras un error de respuesta inesperada no queda una página obsoleta guardada', async () => {
   const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, variantes_leidas: 10, completo: false, siguiente_pagina: 4 } }, { status: 200, json: { ok: true, variantes_leidas: 10, completo: false, siguiente_pagina: 2 } }] });
-  await x.T.entrar(); await x.T.sincronizar(); assert.equal(x.T._reanudar, 4); assert.equal(x.T._msg.ok, false);
+  await x.T.entrar(); await x.T.sincronizar(); assert.equal(x.T._reanudar, null, 'tras un error se reinicia: no queda una página obsoleta'); assert.equal(x.T._msg.ok, false);
+});
+await caso('La página siguiente se valida ANTES de usarla: «2», 2.5, menor o ausente no se piden (se frena, nunca retrocede ni manda basura)', async () => {
+  for (const raro of ['2', 2.5, 1, null, undefined, [], {}]) {
+    const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, variantes_leidas: 10, completo: false, siguiente_pagina: 4 } }, ...Array.from({ length: 6 }, () => ({ status: 200, json: { ok: true, variantes_leidas: 0, completo: false, siguiente_pagina: raro, corte: 'limite' } }))] });
+    await x.T.entrar(); await x.T.sincronizar();
+    for (const l of x.llamadasFetch) assert.ok(Number.isInteger(l.body.pagina) && l.body.pagina >= 1, JSON.stringify(l.body)); assert.deepEqual(x.llamadasFetch.map((l) => l.body.pagina).filter((p, i, a) => i && p < a[i - 1]), [], 'sin retrocesos');
+    assert.ok(x.T._reanudar === 4, `raro=${JSON.stringify(raro)} → _reanudar=${x.T._reanudar}`);
+  }
+});
+await caso('Ante un ERROR (sesión vencida, red, respuesta inesperada) la próxima sincronización arranca de la página 1; solo lo incompleto sin error conserva dónde seguir', async () => {
+  for (const falla of [{ status: 401, json: { error: 'No autorizado' } }, { status: 502, json: { codigo: 'RED' } }, { status: 200, json: { ok: true, variantes_leidas: 1, completo: false, siguiente_pagina: 1 } }]) {
+    const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, variantes_leidas: 10, completo: false, siguiente_pagina: 5 } }, falla, falla, falla, falla] }); await x.T.entrar(); x.T._reanudar = 5;
+    await x.T.sincronizar(); assert.equal(x.T._reanudar, null, JSON.stringify(falla));
+    const n = x.llamadasFetch.length; x.ctx.fetch = async (u, op) => { x.llamadasFetch.push({ url: u, body: JSON.parse(op.body) }); return { ok: true, status: 200, json: async () => ({ ok: true, variantes_leidas: 1, completo: true }) }; };
+    await x.T.sincronizar(); assert.equal(x.llamadasFetch[n].body.pagina, 1);
+  }
 });
 
 console.log(`${n - fallos} pasan, ${fallos} fallan de ${n}`);

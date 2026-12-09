@@ -176,5 +176,39 @@ await caso('Integración: la pestaña «Tiendanube» está en Mercado Libre (si 
   assert.match(m, /data-t="tiendanube" onclick="Meli\.tabMovil\(\\'tiendanube\\'\)">Tiendanube<\/button>/); assert.match(m, /id="meli-tiendanube-root" class="m-meli-pane" data-p="tiendanube"/);
   assert.match(m, /if \(k === 'tiendanube' && window\.Tiendanube\) Tiendanube\.entrar\(\)/); assert.match(leer('src/modules/app.js'), /import '\.\/tiendanube\.js';/);
 });
+// ── Ronda 3 de Codex ──
+await caso('Sonda con pasos mal formados ([null], sin nombre) no rompe la pantalla: «formato que no se reconoce»', async () => {
+  for (const pasos of [[null], [{ ok: true }], ['x'], [{ paso: 5 }]]) {
+    const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, pasos, permisos: { token_valido: true } } }] }); await x.T.entrar(); await x.T.sondear();
+    assert.match(x.T._msg.texto, /formato que no se reconoce/, JSON.stringify(pasos)); assert.equal(x.T._sondaRes, null); assert.ok(x.raiz.innerHTML.length > 100);
+  }
+});
+await caso('Una sincronización incompleta SIGUE desde donde quedó la próxima vez (no vuelve a la página 1) y al completar se limpia', async () => {
+  const lote = (i) => ({ status: 200, json: { ok: true, variantes_leidas: 10, completo: false, siguiente_pagina: i } });
+  const x = entorno({ fetchRespuestas: [...Array.from({ length: 60 }, (_, i) => lote(i + 2)), { status: 200, json: { ok: true, variantes_leidas: 5, completo: true } }] });
+  await x.T.entrar(); await x.T.sincronizar(); assert.match(x.T._msg.texto, /INCOMPLETA/); assert.match(x.T._msg.texto, /desde la página 61/); assert.equal(x.T._reanudar, 61);
+  const n0 = x.llamadasFetch.length; await x.T.sincronizar(); assert.equal(x.llamadasFetch[n0].body.pagina, 61); assert.equal(x.T._reanudar, null); assert.equal(x.T._msg.ok, true);
+});
+await caso('Mientras RECARGA después de vincular, la pantalla sigue «ocupada»: no se puede iniciar otra acción con datos viejos', async () => {
+  const x = entorno(); await x.T.entrar(); x.T.vincular('110'); x.T.elegir('s-asad100');
+  let ocupadoDuranteLaRecarga = null; const orig = x.T._cargarUna.bind(x.T); x.T._cargarUna = async function () { ocupadoDuranteLaRecarga = x.T._ocupado; return orig(); };
+  await x.T.confirmar(); assert.equal(ocupadoDuranteLaRecarga, true); assert.equal(x.T._ocupado, false);
+});
+await caso('Lo mismo al desvincular y al sincronizar (ocupada durante la recarga, libre al terminar)', async () => {
+  const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, variantes_leidas: 1, completo: true } }] }); await x.T.entrar(); const vistas = []; const orig = x.T._cargarUna.bind(x.T);
+  x.T._cargarUna = async function () { vistas.push(x.T._ocupado); return orig(); };
+  await x.T.desvincular('120'); await x.T.sincronizar(); assert.deepEqual(vistas, [true, true]); assert.equal(x.T._ocupado, false);
+});
+await caso('Carga ATÓMICA: si falla la lectura del stock, NO se mezclan publicaciones nuevas con stock viejo: se queda lo anterior', async () => {
+  const x = entorno(); await x.T.entrar(); const antes = x.T._pubs; const orig = x.ctx.supa.from;
+  x.ctx.supa.from = (t) => { const b = orig(t); if (t === 'stock') b.then = (ok, ko) => Promise.resolve({ data: null, error: { message: 'se cortó' } }).then(ok, ko); if (t === 'tn_publicaciones') { const o = b.then; b.then = (ok, ko) => o.call(b, (r) => ok({ ...r, data: [{ ...r.data[0], titulo: 'NUEVO' }] }), ko); } return b; };
+  await x.T.cargar(); assert.strictEqual(x.T._pubs, antes); assert.ok(!x.T._pubs.some((p) => p.titulo === 'NUEVO')); assert.equal(x.T._desactualizado, true);
+});
+await caso('Con datos posiblemente viejos NO se deja vincular ni desvincular: avisa y pide reintentar; al recargar bien vuelve a andar', async () => {
+  const x = entorno(); await x.T.entrar(); x.T._desactualizado = true; x.T._error = 'No se pudo completar. Probá de nuevo.';
+  x.T.vincular('110'); assert.equal(x.T._sel, null); assert.match(x.T._msg.texto, /puede estar viejo/); await x.T.desvincular('120'); assert.equal(x.llamadasRpc.length, 0);
+  await x.T.cargar(); assert.equal(x.T._desactualizado, false); x.T.vincular('110'); assert.equal(x.T._sel, '110');
+});
+
 console.log(`${n - fallos} pasan, ${fallos} fallan de ${n}`);
 process.exit(fallos ? 1 : 0);

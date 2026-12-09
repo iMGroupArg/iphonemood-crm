@@ -11,6 +11,8 @@
 const Tiendanube = {
   _pubs: [], _stock: [], _tienda: null, _sondaRes: null,
   _cargado: false, _cargando: false, _ocupado: false, _error: null, _msg: null, _progreso: null,
+  _reanudar: null,       // página desde la que sigue una sincronización que quedó incompleta
+  _desactualizado: false, // la última recarga falló: lo que se ve puede estar viejo (no se deja vincular hasta recargar bien)
   _sel: null,            // variante_id en edición (se identifica por id, NUNCA por posición)
   _elegido: null,        // id del stock elegido en el panel
   _busca: '', _buscaLista: '', _rubro: 'perfumeria', _soloSin: false, _limite: 60,
@@ -106,13 +108,13 @@ const Tiendanube = {
   async _cargarUna() {
     this._cargando = true; this._error = null; this.pintar();
     try {
+      // Se lee TODO a variables sueltas y recién si todo salió bien se reemplaza junto: nunca queda una mezcla de datos nuevos y viejos.
       const t = await supa.from('tn_tiendas').select('store_id,nombre,activa,ultimo_ok,ultimo_error').order('store_id').limit(5);
       if (t.error) throw t.error;
-      this._tienda = (t.data || [])[0] || null;
-      this._pubs = (await this._leerTodo(() => supa.from('tn_publicaciones').select('id,store_id,producto_id,variante_id,sku,titulo,titulo_variante,cantidad_tn,precio_tn,publicado,stock_id,version,leido_en').order('titulo').order('id'))).filas;
-      this._stock = (await this._leerTodo(() => supa.from('stock').select('id,nombre,categoria,cantidad,estado_inventario,a_pedido,imeis').neq('estado_inventario', 'eliminado').order('id'))).filas;
-      this._cargado = true;
-    } catch (e) { this._error = this._msgError(e); } finally { this._cargando = false; this.pintar(); }
+      const pubs = (await this._leerTodo(() => supa.from('tn_publicaciones').select('id,store_id,producto_id,variante_id,sku,titulo,titulo_variante,cantidad_tn,precio_tn,publicado,stock_id,version,leido_en').order('titulo').order('id'))).filas;
+      const stock = (await this._leerTodo(() => supa.from('stock').select('id,nombre,categoria,cantidad,estado_inventario,a_pedido,imeis').neq('estado_inventario', 'eliminado').order('id'))).filas;
+      this._tienda = (t.data || [])[0] || null; this._pubs = pubs; this._stock = stock; this._cargado = true; this._desactualizado = false;
+    } catch (e) { this._error = this._msgError(e); if (this._cargado) this._desactualizado = true; } finally { this._cargando = false; this.pintar(); }
   },
 
   // ── Acciones ────────────────────────────────────────────────────────────────
@@ -121,21 +123,22 @@ const Tiendanube = {
     this._ocupado = true; this._msg = null; this._sondaRes = null; this.pintar();
     try {
       const r = await this._api('sonda');
-      const valida = r.ok && r.json && r.json.permisos && typeof r.json.permisos === 'object' && Array.isArray(r.json.pasos);
+      const valida = r.ok && r.json && r.json.permisos && typeof r.json.permisos === 'object' && Array.isArray(r.json.pasos) && r.json.pasos.every((x) => x && typeof x === 'object' && typeof x.paso === 'string');
       if (valida) this._sondaRes = r.json; else this._msg = { ok: false, texto: this._msgError(r.status === 401 ? { codigo: 'NO_AUTORIZADO' } : (r.ok ? { codigo: 'RESPUESTA_INESPERADA' } : (r.json || { codigo: 'RED' }))) };
     } catch { this._msg = { ok: false, texto: this.ERRORES.RED }; } finally { this._ocupado = false; this.pintar(); }
   },
   async sincronizar() {
     if (this._ocupado) return;
     this._ocupado = true; this._msg = null; this._progreso = 'Leyendo productos de Tiendanube…'; this.pintar();
-    let pagina = 1, total = 0, completo = false, fallo = null, sinAvance = 0;
+    let pagina = this._reanudar || 1, total = 0, completo = false, fallo = null, sinAvance = 0;   // si la vez anterior quedó incompleta, sigue desde esa página
     try {
       for (let vuelta = 0; vuelta < 60 && !completo; vuelta++) {
         const r = await this._api('sincronizar', { pagina });
         if (!r.ok || !r.json || r.json.ok !== true) { fallo = this._msgError(r.status === 401 ? { codigo: 'NO_AUTORIZADO' } : (r.json || { codigo: 'RED' })); break; }
         total += r.json.variantes_leidas || 0; completo = r.json.completo === true;
         this._progreso = `Leídos ${total} productos…`; this.pintar();
-        if (completo) break;
+        if (!completo && r.json.siguiente_pagina > 0) this._reanudar = r.json.siguiente_pagina;
+        if (completo) { this._reanudar = null; break; }
         const sig = r.json.siguiente_pagina;
         if (!(sig > pagina) && !r.json.corte) { fallo = this.ERRORES.RESPUESTA_INESPERADA; break; }
         sinAvance = sig > pagina ? 0 : sinAvance + 1;
@@ -143,15 +146,16 @@ const Tiendanube = {
         if (r.json.corte === 'limite') await new Promise((ok) => setTimeout(ok, 4000));   // Tiendanube pidió frenar: se espera y se sigue
         pagina = sig || pagina;
       }
-    } catch { fallo = this.ERRORES.RED; } finally { this._ocupado = false; this._progreso = null; }
+    } catch { fallo = this.ERRORES.RED; } finally { this._progreso = null; }
     // Solo se dice «Listo» si la lectura llegó hasta la última página; si no, se avisa que quedó incompleta y se puede seguir.
     this._msg = fallo ? { ok: false, texto: fallo + (total ? ` (se alcanzaron a leer ${total}).` : '') }
       : (completo ? { ok: true, texto: `Listo: se leyeron ${total} productos de Tiendanube.` }
-        : { ok: false, texto: `La lectura quedó INCOMPLETA (se leyeron ${total} productos). Tocá «Sincronizar productos» otra vez para seguir.` });
-    await this.cargar();
+        : { ok: false, texto: `La lectura quedó INCOMPLETA (se leyeron ${total} productos). Tocá «Sincronizar productos» otra vez: sigue desde la página ${this._reanudar || pagina}.` });
+    try { await this.cargar(); } finally { this._ocupado = false; this.pintar(); }       // recién con los datos nuevos cargados se vuelve a permitir actuar
   },
+  _bloqueaViejo() { if (!this._desactualizado) return false; this._msg = { ok: false, texto: 'No se pudieron actualizar los datos: lo que ves puede estar viejo. Tocá «Reintentar» antes de vincular.' }; this.pintar(); return true; },
   vincular(variante) {
-    if (this._ocupado) return;
+    if (this._ocupado || this._bloqueaViejo()) return;
     const p = this._pubPorVariante(variante); if (!p) return;
     this._sel = String(variante); this._elegido = null; this._busca = ''; this._rubro = this._rubroInicial(`${p.titulo || ''} ${p.titulo_variante || ''}`); this.pintar();
   },
@@ -163,26 +167,26 @@ const Tiendanube = {
   soloSin(v) { this._soloSin = !!v; this._limite = 60; this.pintar(); },
   verMas() { this._limite += 60; this.pintar(); },
   async confirmar() {
-    if (this._ocupado || !this._sel || !this._elegido) return;
+    if (this._ocupado || !this._sel || !this._elegido || this._bloqueaViejo()) return;
     const p = this._pubPorVariante(this._sel); if (!p) return;
     this._ocupado = true; this.pintar();
     try {
       const { error } = await supa.rpc('tn_publicacion_vincular', { p_store_id: Number(p.store_id), p_variante_id: Number(p.variante_id), p_stock_id: this._elegido, p_version_esperada: p.version });
       if (error) this._msg = { ok: false, texto: this._msgError(error) };
       else { const s = this._stockPorId(this._elegido); this._msg = { ok: true, texto: `Vinculado: «${p.titulo || 'producto'}» → ${s ? s.nombre : 'producto del stock'}.` }; this._sel = null; this._elegido = null; }
-    } catch (e) { this._msg = { ok: false, texto: this._msgError(e) }; } finally { this._ocupado = false; }
-    await this.cargar();
+    } catch (e) { this._msg = { ok: false, texto: this._msgError(e) }; }
+    try { await this.cargar(); } finally { this._ocupado = false; this.pintar(); }
   },
   async desvincular(variante) {
-    if (this._ocupado) return;
+    if (this._ocupado || this._bloqueaViejo()) return;
     const p = this._pubPorVariante(variante); if (!p || !p.stock_id) return;
     if (!confirm(`¿Desvincular «${p.titulo || 'producto'}» del stock? Las ventas de ese producto en Tiendanube no van a descontar stock hasta que lo vincules de nuevo.`)) return;
     this._ocupado = true; this.pintar();
     try {
       const { error } = await supa.rpc('tn_publicacion_desvincular', { p_store_id: Number(p.store_id), p_variante_id: Number(p.variante_id), p_version_esperada: p.version });
       this._msg = error ? { ok: false, texto: this._msgError(error) } : { ok: true, texto: 'Producto desvinculado.' };
-    } catch (e) { this._msg = { ok: false, texto: this._msgError(e) }; } finally { this._ocupado = false; }
-    await this.cargar();
+    } catch (e) { this._msg = { ok: false, texto: this._msgError(e) }; }
+    try { await this.cargar(); } finally { this._ocupado = false; this.pintar(); }
   },
 
   // ── Pantalla ────────────────────────────────────────────────────────────────

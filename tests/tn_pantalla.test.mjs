@@ -209,6 +209,16 @@ await caso('Con datos posiblemente viejos NO se deja vincular ni desvincular: av
   x.T.vincular('110'); assert.equal(x.T._sel, null); assert.match(x.T._msg.texto, /puede estar viejo/); await x.T.desvincular('120'); assert.equal(x.llamadasRpc.length, 0);
   await x.T.cargar(); assert.equal(x.T._desactualizado, false); x.T.vincular('110'); assert.equal(x.T._sel, '110');
 });
+await caso('La reanudación NUNCA retrocede: una página menor, igual, rara o no numérica del servidor no se guarda', async () => {
+  for (const siguiente of [1, 3, 0, -4, 'x', null, 2.5]) {
+    const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, variantes_leidas: 10, completo: false, siguiente_pagina: 5 } }, { status: 200, json: { ok: true, variantes_leidas: 10, completo: false, siguiente_pagina: siguiente, corte: 'limite' } }, { status: 200, json: { ok: true, variantes_leidas: 0, completo: false, siguiente_pagina: siguiente, corte: 'limite' } }, { status: 200, json: { ok: true, variantes_leidas: 0, completo: false, siguiente_pagina: siguiente, corte: 'limite' } }] });
+    await x.T.entrar(); await x.T.sincronizar(); assert.ok(x.T._reanudar === 5 || x.T._reanudar === null, `siguiente=${siguiente} dejó _reanudar=${x.T._reanudar}`);
+  }
+});
+await caso('Reanudar: tras un error de respuesta inesperada no queda una página obsoleta guardada', async () => {
+  const x = entorno({ fetchRespuestas: [{ status: 200, json: { ok: true, variantes_leidas: 10, completo: false, siguiente_pagina: 4 } }, { status: 200, json: { ok: true, variantes_leidas: 10, completo: false, siguiente_pagina: 2 } }] });
+  await x.T.entrar(); await x.T.sincronizar(); assert.equal(x.T._reanudar, 4); assert.equal(x.T._msg.ok, false);
+});
 
 console.log(`${n - fallos} pasan, ${fallos} fallan de ${n}`);
 process.exit(fallos ? 1 : 0);

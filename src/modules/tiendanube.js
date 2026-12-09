@@ -137,7 +137,8 @@ const Tiendanube = {
         if (!r.ok || !r.json || r.json.ok !== true) { fallo = this._msgError(r.status === 401 ? { codigo: 'NO_AUTORIZADO' } : (r.json || { codigo: 'RED' })); break; }
         total += r.json.variantes_leidas || 0; completo = r.json.completo === true;
         this._progreso = `Leídos ${total} productos…`; this.pintar();
-        if (!completo && r.json.siguiente_pagina > 0) this._reanudar = r.json.siguiente_pagina;
+        // Solo se guarda una página que AVANZA respecto de la de esta vuelta: una respuesta con una página menor o igual nunca hace retroceder la reanudación.
+        if (!completo && Number.isInteger(r.json.siguiente_pagina) && r.json.siguiente_pagina > pagina && r.json.siguiente_pagina > (this._reanudar || 0)) this._reanudar = r.json.siguiente_pagina;
         if (completo) { this._reanudar = null; break; }
         const sig = r.json.siguiente_pagina;
         if (!(sig > pagina) && !r.json.corte) { fallo = this.ERRORES.RESPUESTA_INESPERADA; break; }

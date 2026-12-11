@@ -50,6 +50,7 @@ for (const [lista, cod] of [[[], 'COMPONENTES_INVALIDOS'], [Array.from({ length:
   check(`entrada inválida (${cod})`, new RegExp(cod).test(await falla(() => guardar(10, lista, 3)) || ''));
 check('un guardado inválido NO deshace ni toca el combo anterior (todo o nada)', (await comp(10)).length === 2 && (await pub(10)).version === 3);
 check('variante inexistente se rechaza', /VARIANTE_INEXISTENTE/.test(await falla(() => guardar(999, [{ stock_id: S.dec1, cantidad: 1 }], 1)) || ''));
+check('el historial guarda la composición anterior y la nueva del combo', await (async () => { const h = await q(db, `SELECT detalle FROM public.tn_vinculos_historial WHERE variante_id=10 AND usuario LIKE '%(combo)' ORDER BY id DESC LIMIT 1`); return h[0].detalle.antes.length === 3 && h[0].detalle.despues.length === 2; })());
 check('un usuario NO autorizado no puede armar ni quitar un combo ni leer los componentes', /no autorizado/.test(await falla(() => como('intruso@x.test', `SELECT public.tn_combo_guardar(7535111,10,$1::jsonb,3)`, [JSON.stringify([{ stock_id: S.dec1, cantidad: 1 }])])) || '') && /no autorizado/.test(await falla(() => como('intruso@x.test', `SELECT public.tn_combo_quitar(7535111,10,3)`)) || '') && (await como('intruso@x.test', `SELECT count(*)::int n FROM public.tn_combo_componentes`))[0].n === 0);
 check('un componente del stock NO se puede borrar mientras esté en un combo (RESTRICT)', /violates foreign key|tn_combo_componentes/.test(await falla(() => db.exec(`DELETE FROM public.stock WHERE id='${S.dec1}'`)) || ''));
 v = await quitar(10, 3);

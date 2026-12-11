@@ -37,32 +37,40 @@ REVOKE ALL ON TABLE public.tn_combo_componentes FROM PUBLIC, anon, authenticated
 GRANT SELECT ON TABLE public.tn_combo_componentes TO authenticated;
 REVOKE ALL ON SEQUENCE public.tn_combo_componentes_id_seq FROM PUBLIC, anon, authenticated;
 
+-- Historial: guarda también la composición anterior/nueva del combo (auditoría).
+ALTER TABLE public.tn_vinculos_historial ADD COLUMN IF NOT EXISTS detalle JSONB;
+
 -- ── 2 · Guardar el combo completo (reemplaza la lista entera, en una transacción) ──────────────────
 --  p_componentes: [{stock_id, cantidad}, …] (1 a 20, sin repetir producto). Versión esperada como en vincular. El pack pasa a ser COMBO: se desvincula de un stock simple.
 DROP FUNCTION IF EXISTS public.tn_combo_guardar(BIGINT, BIGINT, JSONB, INTEGER);
 CREATE FUNCTION public.tn_combo_guardar(p_store_id BIGINT, p_variante_id BIGINT, p_componentes JSONB, p_version_esperada INTEGER)
 RETURNS INTEGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
-DECLARE v_pub public.tn_publicaciones%ROWTYPE; e JSONB; v_ids UUID[] := '{}'; v_id UUID; v_cant INTEGER; s RECORD; v_version INTEGER;
+DECLARE v_pub public.tn_publicaciones%ROWTYPE; e JSONB; v_ids UUID[] := '{}'; v_id UUID; v_cant INTEGER; s RECORD; v_version INTEGER; v_antes JSONB;
         v_usuario TEXT := left(NULLIF(btrim(COALESCE(auth.jwt() ->> 'email', '')), ''), 200);
 BEGIN
   IF public.is_authorized_user() IS NOT TRUE THEN RAISE EXCEPTION 'no autorizado' USING ERRCODE = '42501'; END IF;
   IF p_componentes IS NULL OR jsonb_typeof(p_componentes) <> 'array' OR jsonb_array_length(p_componentes) NOT BETWEEN 1 AND 20 THEN RAISE EXCEPTION 'COMPONENTES_INVALIDOS'; END IF;
-  SELECT * INTO v_pub FROM public.tn_publicaciones WHERE store_id = p_store_id AND variante_id = p_variante_id FOR UPDATE;
-  IF NOT FOUND THEN RAISE EXCEPTION 'VARIANTE_INEXISTENTE'; END IF;
-  IF p_version_esperada IS DISTINCT FROM v_pub.version THEN RAISE EXCEPTION 'VINCULO_CAMBIO_CONCURRENTE'; END IF;
-
-  -- Validar TODO antes de escribir.
+  -- 1) Forma de cada elemento y lista de productos (sin tocar nada todavía).
   FOR e IN SELECT value FROM jsonb_array_elements(p_componentes) LOOP
     IF jsonb_typeof(e) <> 'object' OR (e ->> 'stock_id') !~ '^[0-9a-fA-F-]{36}$' OR (e ->> 'cantidad') !~ '^[0-9]{1,3}$' THEN RAISE EXCEPTION 'COMPONENTE_INVALIDO'; END IF;
     v_id := (e ->> 'stock_id')::UUID; v_cant := (e ->> 'cantidad')::INTEGER;
     IF v_cant NOT BETWEEN 1 AND 100 THEN RAISE EXCEPTION 'COMPONENTE_INVALIDO'; END IF;
     IF v_id = ANY (v_ids) THEN RAISE EXCEPTION 'COMPONENTE_REPETIDO'; END IF;
     v_ids := v_ids || v_id;
-    SELECT st.categoria, st.imeis, st.estado_inventario INTO s FROM public.stock st WHERE st.id = v_id FOR SHARE;
+  END LOOP;
+  -- 2) Bloqueos en el MISMO orden que un borrado de stock (primero el stock, ordenado por id; después la publicación): evita interbloqueos.
+  PERFORM 1 FROM public.stock WHERE id = ANY (v_ids) ORDER BY id FOR SHARE;
+  SELECT * INTO v_pub FROM public.tn_publicaciones WHERE store_id = p_store_id AND variante_id = p_variante_id FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'VARIANTE_INEXISTENTE'; END IF;
+  IF p_version_esperada IS DISTINCT FROM v_pub.version THEN RAISE EXCEPTION 'VINCULO_CAMBIO_CONCURRENTE'; END IF;
+  -- 3) Validar TODO antes de escribir.
+  FOREACH v_id IN ARRAY v_ids LOOP
+    SELECT st.categoria, st.imeis, st.estado_inventario INTO s FROM public.stock st WHERE st.id = v_id;
     IF NOT FOUND OR s.estado_inventario = 'eliminado' THEN RAISE EXCEPTION 'STOCK_INEXISTENTE'; END IF;
     IF lower(COALESCE(s.categoria, '')) IN ('iphone', 'android', 'mac', 'ipad') OR COALESCE(array_length(s.imeis, 1), 0) > 0 THEN RAISE EXCEPTION 'STOCK_CON_IMEI'; END IF;
   END LOOP;
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('stock_id', c.stock_id, 'cantidad', c.cantidad) ORDER BY c.id), '[]'::jsonb) INTO v_antes FROM public.tn_combo_componentes c WHERE c.store_id = p_store_id AND c.variante_id = p_variante_id;
 
   DELETE FROM public.tn_combo_componentes WHERE store_id = p_store_id AND variante_id = p_variante_id;
   INSERT INTO public.tn_combo_componentes (store_id, variante_id, stock_id, cantidad)
@@ -70,7 +78,7 @@ BEGIN
 
   -- El pack deja de estar vinculado a un stock simple (es combo); versión + 1 e historial.
   UPDATE public.tn_publicaciones SET stock_id = NULL, version = version + 1, vinculado_por = v_usuario, vinculado_en = now() WHERE id = v_pub.id RETURNING version INTO v_version;
-  INSERT INTO public.tn_vinculos_historial (store_id, variante_id, stock_anterior, stock_nuevo, usuario) VALUES (p_store_id, p_variante_id, v_pub.stock_id, NULL, COALESCE(v_usuario, '') || ' (combo)');
+  INSERT INTO public.tn_vinculos_historial (store_id, variante_id, stock_anterior, stock_nuevo, usuario, detalle) VALUES (p_store_id, p_variante_id, v_pub.stock_id, NULL, COALESCE(v_usuario, '') || ' (combo)', jsonb_build_object('antes', v_antes, 'despues', p_componentes));
   RETURN v_version;
 END $$;
 
@@ -79,18 +87,19 @@ DROP FUNCTION IF EXISTS public.tn_combo_quitar(BIGINT, BIGINT, INTEGER);
 CREATE FUNCTION public.tn_combo_quitar(p_store_id BIGINT, p_variante_id BIGINT, p_version_esperada INTEGER)
 RETURNS INTEGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
-DECLARE v_pub public.tn_publicaciones%ROWTYPE; v_version INTEGER; v_n INTEGER;
+DECLARE v_pub public.tn_publicaciones%ROWTYPE; v_version INTEGER; v_n INTEGER; v_antes JSONB;
         v_usuario TEXT := left(NULLIF(btrim(COALESCE(auth.jwt() ->> 'email', '')), ''), 200);
 BEGIN
   IF public.is_authorized_user() IS NOT TRUE THEN RAISE EXCEPTION 'no autorizado' USING ERRCODE = '42501'; END IF;
   SELECT * INTO v_pub FROM public.tn_publicaciones WHERE store_id = p_store_id AND variante_id = p_variante_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'VARIANTE_INEXISTENTE'; END IF;
   IF p_version_esperada IS DISTINCT FROM v_pub.version THEN RAISE EXCEPTION 'VINCULO_CAMBIO_CONCURRENTE'; END IF;
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('stock_id', c.stock_id, 'cantidad', c.cantidad) ORDER BY c.id), '[]'::jsonb) INTO v_antes FROM public.tn_combo_componentes c WHERE c.store_id = p_store_id AND c.variante_id = p_variante_id;
   DELETE FROM public.tn_combo_componentes WHERE store_id = p_store_id AND variante_id = p_variante_id;
   GET DIAGNOSTICS v_n = ROW_COUNT;
   IF v_n = 0 THEN RETURN v_pub.version; END IF;                                  -- no era combo: sin cambios
   UPDATE public.tn_publicaciones SET version = version + 1, vinculado_por = v_usuario, vinculado_en = now() WHERE id = v_pub.id RETURNING version INTO v_version;
-  INSERT INTO public.tn_vinculos_historial (store_id, variante_id, stock_anterior, stock_nuevo, usuario) VALUES (p_store_id, p_variante_id, NULL, NULL, COALESCE(v_usuario, '') || ' (combo quitado)');
+  INSERT INTO public.tn_vinculos_historial (store_id, variante_id, stock_anterior, stock_nuevo, usuario, detalle) VALUES (p_store_id, p_variante_id, NULL, NULL, COALESCE(v_usuario, '') || ' (combo quitado)', jsonb_build_object('antes', v_antes));
   RETURN v_version;
 END $$;
 

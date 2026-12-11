@@ -21,11 +21,11 @@ const PUBS = () => [
   { id: 2, store_id: 7535111, producto_id: 12, variante_id: 120, sku: null, titulo: 'Armaf Club de Nuit Intense 105 ml', titulo_variante: null, cantidad_tn: null, precio_tn: '99000.00', publicado: false, stock_id: 's-pedido', version: 3, leido_en: '2026-12-08T10:00:00Z' },
   { id: 3, store_id: 7535111, producto_id: 13, variante_id: 130, sku: 'X<b>', titulo: '<img src=x onerror=alert(1)> Producto raro', titulo_variante: null, cantidad_tn: 1, precio_tn: null, publicado: true, stock_id: null, version: 1, leido_en: '2026-12-08T10:00:00Z' },
 ];
-function entorno({ pubs = PUBS(), tienda = { store_id: 7535111, nombre: null, activa: true, ultimo_ok: '2026-12-08T10:00:00Z', ultimo_error: null }, errorTabla = null, fetchRespuestas = [], rpcRes = {}, confirma = true } = {}) {
-  const raiz = { innerHTML: '' }, el = { 'tn-buscar': { value: '', focus() {}, setSelectionRange() {} }, 'tn-candidatos': { innerHTML: '' }, 'tn-filtros': { innerHTML: '' }, 'tn-accion': { innerHTML: '' } };
+function entorno({ pubs = PUBS(), tienda = { store_id: 7535111, nombre: null, activa: true, ultimo_ok: '2026-12-08T10:00:00Z', ultimo_error: null }, errorTabla = null, combos = [], errorCombos = null, fetchRespuestas = [], rpcRes = {}, confirma = true } = {}) {
+  const raiz = { innerHTML: '' }, el = { 'tn-buscar': { value: '', focus() {}, setSelectionRange() {} }, 'tn-candidatos': { innerHTML: '' }, 'tn-borrador': { innerHTML: '' }, 'tn-filtros': { innerHTML: '' }, 'tn-accion': { innerHTML: '' } };
   const llamadasRpc = [], llamadasFetch = [];
-  const datos = { tn_tiendas: tienda ? [tienda] : [], tn_publicaciones: pubs, stock: STOCK };
-  const from = (t) => { const b = { select() { return b; }, order() { return b; }, limit() { return b; }, neq() { return b; }, range() { return b; }, then(ok, ko) { return Promise.resolve(errorTabla && t.startsWith('tn_') ? { data: null, error: errorTabla } : { data: datos[t], error: null }).then(ok, ko); } }; return b; };
+  const datos = { tn_tiendas: tienda ? [tienda] : [], tn_publicaciones: pubs, stock: STOCK, tn_combo_componentes: combos };
+  const from = (t) => { const b = { select() { return b; }, order() { return b; }, limit() { return b; }, neq() { return b; }, range() { return b; }, then(ok, ko) { return Promise.resolve(errorCombos && t === 'tn_combo_componentes' ? { data: null, error: errorCombos } : errorTabla && t.startsWith('tn_') ? { data: null, error: errorTabla } : { data: datos[t], error: null }).then(ok, ko); } }; return b; };
   const ctx = { console, setTimeout: (f) => { f(); return 0; }, clearTimeout() {}, State: { esc }, confirm: () => confirma, AbortController,
     supa: { auth: { getSession: async () => ({ data: { session: { access_token: 'tok' } } }) }, from, rpc: async (nombre, args) => { llamadasRpc.push({ nombre, args }); return rpcRes[nombre] || { data: 2, error: null }; } },
     fetch: async (url, op) => { llamadasFetch.push({ url, body: JSON.parse(op.body), headers: op.headers }); const r = fetchRespuestas.shift() || { status: 200, json: { ok: true, completo: true, variantes_leidas: 0 } }; return { ok: r.status < 400, status: r.status, json: async () => r.json }; },
@@ -168,8 +168,82 @@ await caso('Teclado: las opciones de stock son botones nativos (Enter y Espacio 
 await caso('Solo lectura: la pantalla no escribe en tablas ni llama a Tiendanube directo; solo usa las dos funciones de vínculo y el servidor propio', () => {
   const s = leer('src/modules/tiendanube.js').replace(/\/\/.*$/gm, '');
   assert.ok(!/\.(insert|update|upsert|delete)\(/.test(s)); assert.ok(!/api\.tiendanube\.com/.test(s));
-  deq([...new Set([...s.matchAll(/rpc\('([a-z_]+)'/g)].map((m) => m[1]))].sort(), ['tn_publicacion_desvincular', 'tn_publicacion_vincular']);
+  deq([...new Set([...s.matchAll(/rpc\('([a-z_]+)'/g)].map((m) => m[1]))].sort(), ['tn_combo_guardar', 'tn_combo_quitar', 'tn_publicacion_desvincular', 'tn_publicacion_vincular']);
   assert.ok(!/localStorage|sessionStorage/.test(s));
+});
+// ── Combos (script 43) ───────────────────────────────────────────────────────────────────
+const COMBO = [{ id: 1, store_id: 7535111, variante_id: 130, stock_id: 's-decant5', cantidad: 2 }, { id: 2, store_id: 7535111, variante_id: 130, stock_id: 's-asad30', cantidad: 1 }];
+await caso('Combos: una tarjeta de combo muestra sus componentes, cuántos alcanzan con el stock de hoy y los botones de editar/quitar', async () => {
+  const { T, raiz } = entorno({ combos: COMBO }); await T.entrar();
+  assert.match(raiz.innerHTML, /<span class="badge b-green">Combo<\/span>/); assert.match(raiz.innerHTML, /2 × Lattafa Asad decant 5 ml · 1 × Lattafa Asad EDP 30 ml/);
+  assert.match(raiz.innerHTML, /Alcanza para 2 combos/);   // min(9/2=4, 2/1=2)
+  assert.match(raiz.innerHTML, /data-v="130"[^>]*>Editar combo/); assert.match(raiz.innerHTML, /data-v="130"[^>]*>Quitar combo/);
+  assert.match(raiz.innerHTML, /Solo sin vincular \(1\)/);   // el combo ya no cuenta como «sin vincular»
+});
+await caso('Combos: lo que alcanza es el componente más escaso, «a pedido» no limita, y todo «a pedido» = sin límite', async () => {
+  const { T } = entorno(); await T.entrar();
+  assert.equal(T._alcanza([{ stock_id: 's-decant5', cantidad: 2 }, { stock_id: 's-asad30', cantidad: 1 }]), 2);
+  assert.equal(T._alcanza([{ stock_id: 's-decant5', cantidad: 4 }, { stock_id: 's-pedido', cantidad: 50 }]), 2);
+  assert.equal(T._alcanza([{ stock_id: 's-pedido', cantidad: 1 }]), null);
+  assert.equal(T._alcanza([{ stock_id: 's-decant5', cantidad: 10 }]), 0);          // 9 ÷ 10
+  assert.equal(T._alcanza([{ stock_id: 'no-existe', cantidad: 1 }]), 0);           // un componente que ya no está = ningún combo
+});
+await caso('Combos: armar — tocar un producto lo agrega UNA vez, se puede cambiar la cantidad (1 a 100) y quitar, y se guarda con la versión esperada', async () => {
+  const { T, llamadasRpc, raiz } = entorno(); await T.entrar();
+  T.armarCombo('130'); assert.equal(T._modo, 'combo'); assert.match(raiz.innerHTML, /Armá el combo/);
+  T.elegir('s-decant5'); T.elegir('s-decant5'); T.elegir('s-asad30'); assert.equal(T._borrador.length, 2);
+  T.cantidadBorrador('s-decant5', '3'); T.cantidadBorrador('s-asad30', '0'); T.cantidadBorrador('s-decant5', '999');
+  assert.equal(T._borrador[0].cantidad, 100); assert.equal(T._borrador[1].cantidad, 1);
+  T.cantidadBorrador('s-decant5', 'abc'); assert.equal(T._borrador[0].cantidad, 1);
+  T.cantidadBorrador('s-decant5', '3'); T.quitarDelBorrador('s-asad30'); T.elegir('s-asad30');
+  await T.guardarCombo();
+  assert.equal(llamadasRpc.length, 1); assert.equal(llamadasRpc[0].nombre, 'tn_combo_guardar');
+  deq(llamadasRpc[0].args, { p_store_id: 7535111, p_variante_id: 130, p_componentes: [{ stock_id: 's-decant5', cantidad: 3 }, { stock_id: 's-asad30', cantidad: 1 }], p_version_esperada: 1 });
+  assert.equal(T._sel, null); assert.equal(T._modo, 'simple'); assert.match(T._msg.texto, /Combo guardado: .* con 2 productos/);
+});
+await caso('Combos: sin productos no se guarda, y editar un combo parte de sus componentes actuales', async () => {
+  const { T, llamadasRpc } = entorno({ combos: COMBO }); await T.entrar();
+  T.armarCombo('130'); deq(T._borrador, [{ stock_id: 's-decant5', cantidad: 2 }, { stock_id: 's-asad30', cantidad: 1 }]);
+  T.quitarDelBorrador('s-decant5'); T.quitarDelBorrador('s-asad30'); await T.guardarCombo(); assert.equal(llamadasRpc.length, 0);
+});
+await caso('Combos: en el modo simple tocar un producto sigue ELIGIENDO uno solo (no arma combos), y cancelar limpia el borrador', async () => {
+  const { T } = entorno(); await T.entrar();
+  T.vincular('110'); assert.equal(T._modo, 'simple'); T.elegir('s-asad100'); T.elegir('s-asad30'); assert.equal(T._elegido, 's-asad30'); assert.equal(T._borrador.length, 0);
+  T.armarCombo('130'); T.elegir('s-asad30'); T.cancelar(); assert.equal(T._borrador.length, 0); assert.equal(T._modo, 'simple'); assert.equal(T._sel, null);
+});
+await caso('Combos: quitar pide confirmación; si se cancela no llama a la base; si se confirma llama con la versión', async () => {
+  const no = entorno({ combos: COMBO, confirma: false }); await no.T.entrar(); await no.T.quitarCombo('130'); assert.equal(no.llamadasRpc.length, 0);
+  const si = entorno({ combos: COMBO }); await si.T.entrar(); await si.T.quitarCombo('130');
+  assert.equal(si.llamadasRpc.length, 1); deq(si.llamadasRpc[0], { nombre: 'tn_combo_quitar', args: { p_store_id: 7535111, p_variante_id: 130, p_version_esperada: 1 } }); assert.match(si.T._msg.texto, /Combo quitado/);
+});
+await caso('Combos: errores de la base se traducen (combo ya existente, repetido, cantidades, cambio concurrente)', async () => {
+  const { T } = entorno(); await T.entrar();
+  for (const [c, re] of [['ES_COMBO', /es un combo/], ['COMPONENTE_REPETIDO', /dos veces/], ['COMPONENTE_INVALIDO', /cantidades/], ['COMPONENTES_INVALIDOS', /entre 1 y 20/], ['VINCULO_CAMBIO_CONCURRENTE', /Alguien cambió/]]) assert.match(T._msgError({ message: c }), re);
+  assert.match(T._msgError({ code: '42P01', message: 'relation "tn_combo_componentes" does not exist' }), /script 43/);
+});
+await caso('Combos: si todavía no se corrió el script 43, la pantalla funciona igual (sin combos) y no ofrece «Armar combo»', async () => {
+  const { T, raiz } = entorno({ errorCombos: { code: '42P01', message: 'relation "tn_combo_componentes" does not exist' } }); await T.entrar();
+  assert.equal(T._sinCombos, true); assert.equal(T._cargado, true); assert.equal(T._error, null);
+  assert.match(raiz.innerHTML, /Lattafa Asad EDP 100 ml/); assert.ok(!/Armar combo/.test(raiz.innerHTML));
+  T.armarCombo('130'); assert.equal(T._sel, null);
+});
+await caso('Combos: un error real al leer los componentes (no «tabla inexistente») NO se disimula: la carga falla y se avisa', async () => {
+  const { T } = entorno({ errorCombos: { code: '500', message: 'boom' } }); await T.entrar();
+  assert.equal(T._cargado, false); assert.ok(T._error);
+});
+await caso('Combos: móvil primero (botones de 44 px, campo de cantidad de 16 px) y todo texto se escapa', async () => {
+  const { T, raiz } = entorno({ combos: COMBO }); await T.entrar(); T.armarCombo('130');
+  const bor = T.ctxBor || null; void bor;
+  assert.ok(![...raiz.innerHTML.matchAll(/<button[^>]*class="btn[^"]*"[^>]*>/g)].some((m) => !/min-height:44px/.test(m[0])), 'todos los botones de 44 px');
+  assert.match(raiz.innerHTML, /id="tn-borrador"/);
+});
+await caso('Combos: el borrador se pinta con campo de 16 px, nombre escapado y aviso cuando no alcanza', async () => {
+  const stockRaro = { id: 's-raro', nombre: '<b>raro</b>', categoria: 'decant', cantidad: 0, estado_inventario: 'disponible', a_pedido: false, imeis: [] };
+  const { T, el } = entorno(); await T.entrar(); T._stock.push(stockRaro);
+  T.armarCombo('130'); T.elegir('s-raro'); T.elegir('s-decant5');
+  assert.ok(el['tn-borrador'].innerHTML.length > 0); assert.ok(!/<b>raro/.test(el['tn-borrador'].innerHTML)); assert.match(el['tn-borrador'].innerHTML, /&lt;b&gt;raro/);
+  assert.match(el['tn-borrador'].innerHTML, /inputmode="numeric"[^>]*font-size:16px/); assert.match(el['tn-borrador'].innerHTML, /no alcanza para ningún combo/);
+  assert.match(el['tn-accion'].innerHTML, /Guardar combo \(2\)/);
 });
 await caso('Integración: la pestaña «Tiendanube» está en Mercado Libre (si el módulo está), entra cargando, y app.js lo importa', () => {
   const m = leer('src/modules/meli.js');

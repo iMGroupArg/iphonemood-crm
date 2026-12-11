@@ -1,0 +1,62 @@
+// Banco de pruebas de db/pendientes/tiendanube_combos.sql (script 43): combos = lista de componentes, contra Postgres REAL (pglite). Corre el 42 y después el 43.
+import { PGlite } from '@electric-sql/pglite';
+import fs from 'node:fs'; import path from 'node:path'; import { fileURLToPath } from 'node:url';
+const AQUI = path.dirname(fileURLToPath(import.meta.url));
+const SQL = (f) => fs.readFileSync(path.join(AQUI, '../../db/pendientes/', f), 'utf8');
+const S42 = SQL('tiendanube_publicaciones.sql'), S43 = SQL('tiendanube_combos.sql');
+let ok = 0, fail = 0;
+const check = (n, c, d = '') => { c ? ok++ : fail++; console.log(`${c ? '  ok  ' : ' FALLA'} │ ${n}${c ? '' : '  → ' + d}`); };
+const falla = async (fn) => { try { await fn(); return null; } catch (e) { return String(e.message || e).slice(0, 220); } };
+const q = (db, s, a = []) => db.query(s, a).then((x) => x.rows);
+const db = new PGlite();
+await db.exec(`
+  CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN; CREATE SCHEMA auth;
+  CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb $$;
+  CREATE FUNCTION public.meli_secreto_ok(p TEXT) RETURNS BOOLEAN LANGUAGE sql AS $$ SELECT p = 'secreto' $$;
+  CREATE TABLE public.usuarios_autorizados (email TEXT PRIMARY KEY);
+  CREATE FUNCTION public.is_authorized_user() RETURNS BOOLEAN LANGUAGE sql SECURITY DEFINER AS $$ SELECT EXISTS (SELECT 1 FROM public.usuarios_autorizados WHERE email = (auth.jwt() ->> 'email')) $$;
+  CREATE TABLE public.stock (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), nombre TEXT, categoria TEXT, imeis TEXT[] DEFAULT '{}', estado_inventario TEXT DEFAULT 'disponible', a_pedido BOOLEAN DEFAULT FALSE);
+  INSERT INTO public.usuarios_autorizados VALUES ('franco@x.test');
+`);
+const S = {};
+for (const [k, cat, imeis, est, ped] of [['dec1', 'decant', '{}', 'disponible', false], ['dec2', 'decant', '{}', 'disponible', false], ['dec3', 'decant', '{}', 'disponible', false], ['pedido', 'decant', '{}', 'disponible', true], ['iphone', 'iPhone', '{}', 'disponible', false], ['conimei', 'accesorio', '{999}', 'disponible', false], ['borrado', 'decant', '{}', 'eliminado', false]])
+  S[k] = (await q(db, `INSERT INTO public.stock (nombre, categoria, imeis, estado_inventario, a_pedido) VALUES ($1,$2,$3::text[],$4,$5) RETURNING id`, [k, cat, imeis, est, ped]))[0].id;
+await db.exec(S42); await db.exec(S43);
+const ver = await q(db, `SELECT control, resultado FROM (${S43.slice(S43.lastIndexOf("SELECT 'tabla de componentes'"))}) t`.replace(/;\s*\)\s*t$/, ') t'));
+check('las dos copias del script 43 son idénticas', S43 === fs.readFileSync(path.join(AQUI, '../../db/para-correr/43_tiendanube_combos.sql'), 'utf8'));
+check('verificación final: 4 filas y todas ✅', ver.length === 4 && ver.every((r) => r.resultado === '✅'), JSON.stringify(ver));
+check('idempotente: se puede correr de nuevo', (await falla(() => db.exec(S43))) === null);
+const sync = (items) => q(db, `SELECT public.tn_publicaciones_sincronizar('secreto', 7535111, $1::jsonb)`, [JSON.stringify(items)]);
+await sync([{ producto_id: 1, variante_id: 10, titulo: 'Pack 3 decants', cantidad: 3, precio: '9900.00', publicado: false }, { producto_id: 2, variante_id: 20, titulo: 'Perfume simple', cantidad: 2, precio: '50000.00', publicado: true }]);
+const como = async (email, sql, args) => { await db.exec(`SET ROLE authenticated; SELECT set_config('request.jwt.claims', '${JSON.stringify({ email })}', false)`); try { return await q(db, sql, args); } finally { await db.exec(`RESET ROLE`); } };
+const franco = (sql, a) => como('franco@x.test', sql, a);
+const pub = async (v) => (await q(db, `SELECT * FROM public.tn_publicaciones WHERE variante_id=$1`, [v]))[0];
+const comp = async (v) => q(db, `SELECT stock_id, cantidad FROM public.tn_combo_componentes WHERE variante_id=$1 ORDER BY id`, [v]);
+const guardar = (v, lista, ver) => franco(`SELECT public.tn_combo_guardar(7535111,$1,$2::jsonb,$3) AS v`, [v, JSON.stringify(lista), ver]).then((r) => r[0].v);
+const quitar = (v, ver) => franco(`SELECT public.tn_combo_quitar(7535111,$1,$2) AS v`, [v, ver]).then((r) => r[0].v);
+const vinc = (v, st, ver) => franco(`SELECT public.tn_publicacion_vincular(7535111,$1,$2::uuid,$3) AS v`, [v, st, ver]).then((r) => r[0].v);
+
+let v = await guardar(10, [{ stock_id: S.dec1, cantidad: 1 }, { stock_id: S.dec2, cantidad: 1 }, { stock_id: S.dec3, cantidad: 2 }], 1);
+check('arma un combo de 3 componentes (con cantidades) y sube la versión', v === 2 && (await comp(10)).length === 3 && (await comp(10)).find((c) => c.stock_id === S.dec3).cantidad === 2);
+check('el pack queda como COMBO: sin stock simple vinculado', (await pub(10)).stock_id === null);
+check('queda historial del combo', (await q(db, `SELECT count(*)::int n FROM public.tn_vinculos_historial WHERE variante_id=10 AND usuario LIKE '%(combo)'`))[0].n === 1);
+check('la versión esperada tiene que coincidir (nadie pisa el cambio de otro)', /VINCULO_CAMBIO_CONCURRENTE/.test(await falla(() => guardar(10, [{ stock_id: S.dec1, cantidad: 1 }], 1)) || ''));
+v = await guardar(10, [{ stock_id: S.dec1, cantidad: 3 }, { stock_id: S.pedido, cantidad: 1 }], 2);
+check('volver a guardar REEMPLAZA la lista entera (no suma) y un componente «a pedido» se acepta', v === 3 && JSON.stringify((await comp(10)).map((c) => c.cantidad)) === JSON.stringify([3, 1]));
+check('un pack que ya es combo NO se puede vincular a un stock simple (ES_COMBO)', /ES_COMBO/.test(await falla(() => vinc(10, S.dec1, 3)) || ''));
+check('un producto simple sigue vinculándose como antes', (await vinc(20, S.dec1, 1)) === 2 && (await pub(20)).stock_id === S.dec1);
+check('un producto simple vinculado puede pasar a combo (pierde el vínculo simple)', (await guardar(20, [{ stock_id: S.dec2, cantidad: 2 }], 2)) === 3 && (await pub(20)).stock_id === null);
+for (const [lista, cod] of [[[], 'COMPONENTES_INVALIDOS'], [Array.from({ length: 21 }, () => ({ stock_id: S.dec1, cantidad: 1 })), 'COMPONENTES_INVALIDOS'], [[{ stock_id: S.dec1, cantidad: 1 }, { stock_id: S.dec1, cantidad: 2 }], 'COMPONENTE_REPETIDO'], [[{ stock_id: S.dec1, cantidad: 0 }], 'COMPONENTE_INVALIDO'], [[{ stock_id: S.dec1, cantidad: 101 }], 'COMPONENTE_INVALIDO'], [[{ stock_id: S.dec1, cantidad: 'x' }], 'COMPONENTE_INVALIDO'], [[{ stock_id: 'no-es-uuid', cantidad: 1 }], 'COMPONENTE_INVALIDO'], [[{ stock_id: S.iphone, cantidad: 1 }], 'STOCK_CON_IMEI'], [[{ stock_id: S.conimei, cantidad: 1 }], 'STOCK_CON_IMEI'], [[{ stock_id: S.borrado, cantidad: 1 }], 'STOCK_INEXISTENTE'], [[{ stock_id: '00000000-0000-0000-0000-000000000000', cantidad: 1 }], 'STOCK_INEXISTENTE'], [[7], 'COMPONENTE_INVALIDO']])
+  check(`entrada inválida (${cod})`, new RegExp(cod).test(await falla(() => guardar(10, lista, 3)) || ''));
+check('un guardado inválido NO deshace ni toca el combo anterior (todo o nada)', (await comp(10)).length === 2 && (await pub(10)).version === 3);
+check('variante inexistente se rechaza', /VARIANTE_INEXISTENTE/.test(await falla(() => guardar(999, [{ stock_id: S.dec1, cantidad: 1 }], 1)) || ''));
+check('un usuario NO autorizado no puede armar ni quitar un combo ni leer los componentes', /no autorizado/.test(await falla(() => como('intruso@x.test', `SELECT public.tn_combo_guardar(7535111,10,$1::jsonb,3)`, [JSON.stringify([{ stock_id: S.dec1, cantidad: 1 }])])) || '') && /no autorizado/.test(await falla(() => como('intruso@x.test', `SELECT public.tn_combo_quitar(7535111,10,3)`)) || '') && (await como('intruso@x.test', `SELECT count(*)::int n FROM public.tn_combo_componentes`))[0].n === 0);
+check('un componente del stock NO se puede borrar mientras esté en un combo (RESTRICT)', /violates foreign key|tn_combo_componentes/.test(await falla(() => db.exec(`DELETE FROM public.stock WHERE id='${S.dec1}'`)) || ''));
+v = await quitar(10, 3);
+check('quitar el combo borra sus componentes, sube la versión y deja historial', v === 4 && (await comp(10)).length === 0 && (await q(db, `SELECT count(*)::int n FROM public.tn_vinculos_historial WHERE variante_id=10 AND usuario LIKE '%(combo quitado)'`))[0].n === 1);
+check('quitar un combo que ya no lo es: sin cambios (idempotente)', (await quitar(10, 4)) === 4 && (await pub(10)).version === 4);
+check('quitado el combo, el pack se puede vincular a un stock simple de nuevo', (await vinc(10, S.dec3, 4)) === 5);
+check('al sincronizar de nuevo desde Tiendanube NO se pisan los componentes del combo', await (async () => { await guardar(20, [{ stock_id: S.dec2, cantidad: 2 }], (await pub(20)).version); await sync([{ producto_id: 2, variante_id: 20, titulo: 'Perfume (renombrado)', cantidad: 9 }]); return (await comp(20)).length === 1 && (await pub(20)).titulo.includes('renombrado'); })());
+check('si el producto desaparece de la tabla de publicaciones, sus componentes se van con él (CASCADE), sin dejar basura', await (async () => { await sync([{ producto_id: 3, variante_id: 30, titulo: 'Efímero' }]); await guardar(30, [{ stock_id: S.dec1, cantidad: 1 }], 1); await db.exec(`DELETE FROM public.tn_publicaciones WHERE variante_id=30`); return (await comp(30)).length === 0; })());
+check('permisos: authenticated lee la tabla pero no escribe; anon no lee; las funciones son solo de authenticated', (await q(db, `SELECT has_table_privilege('authenticated','public.tn_combo_componentes','SELECT') s, has_table_privilege('authenticated','public.tn_combo_componentes','INSERT') i, has_table_privilege('authenticated','public.tn_combo_componentes','DELETE') d, has_table_privilege('anon','public.tn_combo_componentes','SELECT') a, has_function_privilege('anon','public.tn_combo_guardar(bigint,bigint,jsonb,integer)','EXECUTE') f1, has_function_privilege('authenticated','public.tn_combo_guardar(bigint,bigint,jsonb,integer)','EXECUTE') f2, has_function_privilege('anon','public.tn_publicacion_vincular(bigint,bigint,uuid,integer)','EXECUTE') f3`)).every((x) => x.s && !x.i && !x.d && !x.a && !x.f1 && x.f2 && !x.f3));
+console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`); await db.close(); process.exit(fail ? 1 : 0);

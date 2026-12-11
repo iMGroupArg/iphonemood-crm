@@ -99,7 +99,7 @@ BEGIN
   GET DIAGNOSTICS v_n = ROW_COUNT;
   IF v_n = 0 THEN RETURN v_pub.version; END IF;                                  -- no era combo: sin cambios
   UPDATE public.tn_publicaciones SET version = version + 1, vinculado_por = v_usuario, vinculado_en = now() WHERE id = v_pub.id RETURNING version INTO v_version;
-  INSERT INTO public.tn_vinculos_historial (store_id, variante_id, stock_anterior, stock_nuevo, usuario, detalle) VALUES (p_store_id, p_variante_id, NULL, NULL, COALESCE(v_usuario, '') || ' (combo quitado)', jsonb_build_object('antes', v_antes));
+  INSERT INTO public.tn_vinculos_historial (store_id, variante_id, stock_anterior, stock_nuevo, usuario, detalle) VALUES (p_store_id, p_variante_id, NULL, NULL, COALESCE(v_usuario, '') || ' (combo quitado)', jsonb_build_object('antes', v_antes, 'despues', '[]'::jsonb));
   RETURN v_version;
 END $$;
 
@@ -113,6 +113,7 @@ DECLARE v_pub public.tn_publicaciones%ROWTYPE; s RECORD; v_ant UUID; v_version I
 BEGIN
   IF public.is_authorized_user() IS NOT TRUE THEN RAISE EXCEPTION 'no autorizado' USING ERRCODE = '42501'; END IF;
   IF p_stock_id IS NULL THEN RAISE EXCEPTION 'STOCK_INEXISTENTE'; END IF;
+  PERFORM 1 FROM public.stock WHERE id = p_stock_id FOR SHARE;                   -- primero el stock y después la publicación (mismo orden que un borrado de stock: sin interbloqueos)
   SELECT * INTO v_pub FROM public.tn_publicaciones WHERE store_id = p_store_id AND variante_id = p_variante_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'VARIANTE_INEXISTENTE'; END IF;
   IF p_version_esperada IS DISTINCT FROM v_pub.version THEN RAISE EXCEPTION 'VINCULO_CAMBIO_CONCURRENTE'; END IF;

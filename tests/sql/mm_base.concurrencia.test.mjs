@@ -86,6 +86,12 @@ try {
   await admin.query(`INSERT INTO public.mm_config (clave, valor) VALUES ('rpc_secret_sha256', $1)`, [hashMm(SECRETO_MM)]);
   await cargarActores((s, p) => admin.query(s, p));
   await admin.query(ESCRITURA_DE_PRUEBA);
+  // La escritura comercial REAL (script 45) para las secciones 8 a 10.
+  await admin.query(SQL('catalogo_modelos_publico.sql'));
+  await admin.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', '1500')`);
+  await admin.query(SQL('mm_canje.sql'));
+  await admin.query(`INSERT INTO public.usuarios_autorizados (email, activo) VALUES ('franco@prueba.invalid', true)`);
+  const { rows: [mod] } = await admin.query(`SELECT modelo, capacidades[1] AS cap FROM public.catalogo_modelos_publico WHERE array_length(capacidades,1) > 0 ORDER BY orden, modelo LIMIT 1`);
   let [a, b] = [await nueva(), await nueva()];
   const efectos = async (op) => (await admin.query(`SELECT count(*)::int n FROM public.prueba_efectos WHERE operacion = $1`, [op])).rows[0].n;
 
@@ -203,6 +209,57 @@ try {
     }
     check(`7 Esfuerzo (40 rondas, 4 escrituras y 2 consultas del mismo id): nunca dos efectos ni respuestas contradictorias (ganó la escritura ${ganoEscritura}, el descarte ${ganoDescarte})`,
       mal === 0 && errs === 0 && ganoEscritura + ganoDescarte === 40, JSON.stringify({ mal, errs }));
+  }
+
+  // ── 8 · La escritura REAL (alta de canje): mismo id desde 4 conexiones + 2 consultas, 20 rondas ──
+  const refChat = (n) => 'c1_' + crypto.createHash('sha256').update('chat-' + n).digest('hex');
+  const cuerpoCanje = (n, valor = 300) => JSON.stringify({ conversacion: { ref: refChat(n), canal: 'whatsapp' },
+    equipo: { modelo: mod.modelo, capacidad: mod.cap, estadoEstetico: 'Excelente', estadoFuncional: 'Funciona todo', bateria: 90 }, valor, moneda: 'USD' });
+  const registrar = (c, op, cuerpo, quien = 'lautaro') => comoAnon(c, `SELECT public.mm_canje_registrar($1, $2::jsonb, $3::uuid, 'im', $4::jsonb) AS r`, [SECRETO_MM, actor(quien), op, cuerpo]);
+  const canjesDe = async (n) => (await admin.query(`SELECT count(*)::int n FROM public.canjes WHERE conversacion_ref = $1`, [refChat(n)])).rows[0].n;
+  {
+    const cons = [];
+    for (let i = 0; i < 6; i++) { const c = new pg.Client({ host: 'localhost', port: arr.port, user: 'postgres', password: 'x', database: 'postgres' }); c.on('error', () => {}); await c.connect(); conexiones.push(c); cons.push(c); }
+    let mal = 0, errs = 0, ganoEscritura = 0, ganoDescarte = 0;
+    for (let i = 0; i < 20; i++) {
+      const op = uuid(), cuerpo = cuerpoCanje('r' + i);
+      const rs = await Promise.all(cons.map(async (c, j) => { await dormir(Math.floor(Math.random() * 8)); return j < 4 ? sinError(registrar(c, op, cuerpo)) : sinError(reconciliar(c, op)); }));
+      if (rs.some((x) => !x.ok)) { errs++; continue; }
+      const n = await canjesDe('r' + i), w = rs.slice(0, 4).map((x) => x.r), q = rs.slice(4).map((x) => x.r.cuerpo.estado);
+      if (n === 1) { ganoEscritura++; if (!w.every((r) => r.status === 200 && r.cuerpo.canje.id === w[0].cuerpo.canje.id) || q.some((e) => e !== 'hecha')) mal++; }
+      else if (n === 0) { ganoDescarte++; if (w.some((r) => r.cuerpo.codigo !== 'OPERACION_DESCARTADA') || q.some((e) => e !== 'no_existe')) mal++; }
+      else mal++;
+    }
+    check(`8 Alta de canje REAL, mismo id desde 4 conexiones + 2 consultas (20 rondas): nunca dos canjes; todas ven el mismo (escritura ${ganoEscritura}, descarte ${ganoDescarte})`,
+      mal === 0 && errs === 0 && ganoEscritura + ganoDescarte === 20, JSON.stringify({ mal, errs }));
+  }
+
+  // ── 9 · Cambio de configuración (sin confirmar) contra un alta: el alta ESPERA y usa la versión nueva ──
+  {
+    await admin.query(`UPDATE public.comercial_usuarios SET auth_email = 'franco@prueba.invalid', actualizado_por = 'p' WHERE mm_usuario_id = 'U-f000000000000002'`);
+    await b.query('BEGIN');
+    await b.query(`SELECT set_config('request.jwt.claims', '{"email":"franco@prueba.invalid"}', true)`);
+    await b.query('SET LOCAL ROLE authenticated');
+    await b.query(`SELECT public.canje_configuracion_cambiar('im', 80, 30, 1)`);
+    const w = sinError(registrar(a, uuid(), cuerpoCanje('cfg')));
+    const espera = await esperaBloqueo(admin, a.pid);
+    await b.query('COMMIT');
+    const rw = await w;
+    check('9 Un alta durante un cambio de configuración sin confirmar ESPERA, y se evalúa con la configuración nueva (80 %, versión 2)',
+      espera && rw.ok && rw.r.status === 200 && rw.r.cuerpo.canje.umbral === 80 && rw.r.cuerpo.canje.configVersion === 2, JSON.stringify(rw));
+  }
+
+  // ── 10 · Dos cambios del mismo canje sobre la misma versión, a la vez: uno gana, el otro CANJE_CAMBIADO ──
+  {
+    const alta = await registrar(a, uuid(), cuerpoCanje('rev'));
+    const id = alta.cuerpo.canje.id;
+    const cambio = (v) => JSON.stringify({ versionBase: 1, equipo: JSON.parse(cuerpoCanje('rev')).equipo, valor: v, moneda: 'USD', motivo: 'cambio ' + v });
+    let mal = 0;
+    const rs = await Promise.all([310, 320].map((v, i) => sinError(comoAnon([a, b][i], `SELECT public.mm_canje_revalorar($1, $2::jsonb, $3::uuid, 'im', $4::uuid, $5::jsonb) AS r`, [SECRETO_MM, actor('lautaro'), uuid(), id, cambio(v)]))));
+    const oks = rs.filter((x) => x.ok && x.r.status === 200), cambiados = rs.filter((x) => x.ok && x.r.cuerpo.codigo === 'CANJE_CAMBIADO');
+    const vs = (await admin.query(`SELECT count(*)::int n FROM public.canje_versiones WHERE canje_id = $1`, [id])).rows[0].n;
+    if (oks.length !== 1 || cambiados.length !== 1 || vs !== 2) mal++;
+    check('10 Dos cambios simultáneos sobre la versión 1: uno crea la versión 2 y el otro recibe CANJE_CAMBIADO (nunca dos versiones 2)', mal === 0, JSON.stringify(rs.map((x) => x.ok ? x.r.cuerpo.codigo || x.r.status : x.e)));
   }
 
   console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`);

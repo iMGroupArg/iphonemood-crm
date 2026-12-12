@@ -20,6 +20,10 @@ await db.exec('CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA extensions');
 await db.exec(SQL('mm_base.sql'));
 await db.query(`INSERT INTO public.mm_config (clave, valor) VALUES ('rpc_secret_sha256', $1)`, [hashMm(SECRETO_MM)]);
 await cargarActores((s, p) => db.query(s, p));
+await db.exec(SQL('catalogo_modelos_publico.sql'));
+await db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', '1500')`);
+await db.exec(SQL('mm_canje.sql'));
+const { rows: [MOD] } = await db.query(`SELECT modelo, capacidades[1] AS cap FROM public.catalogo_modelos_publico WHERE array_length(capacidades,1) > 0 ORDER BY orden, modelo LIMIT 1`);
 const pgrst = await levantarPostgrest(db);
 
 process.env.MM_ENTORNO = 'pruebas';
@@ -31,9 +35,9 @@ const require = createRequire(import.meta.url);
 const mm = require(path.join(AQUI, '../../api/_mm.js'));
 
 let ip = 0;
-async function pedir(metodo, ruta, { actor = ACTORES.lautaro.mm, cuerpo = {}, clave = process.env.MM_KEY_PRUEBAS } = {}) {
+async function pedir(metodo, ruta, { actor = ACTORES.lautaro.mm, cuerpo = {}, clave = process.env.MM_KEY_PRUEBAS, query = {} } = {}) {
   const res = { code: 0, headers: {}, body: null, status(c) { this.code = c; return this; }, setHeader(k, v) { this.headers[k.toLowerCase()] = v; }, json(b) { this.body = b; } };
-  await mm({ method: metodo, headers: { 'x-mm-key': clave, 'x-mm-actor': actor, 'x-forwarded-for': `10.9.0.${++ip % 250}` }, query: { ruta }, body: cuerpo }, res);
+  await mm({ method: metodo, headers: { 'x-mm-key': clave, 'x-mm-actor': actor, 'x-forwarded-for': `10.9.0.${++ip % 250}` }, query: { ...query, ruta }, body: cuerpo }, res);
   return res;
 }
 const log = console.log; console.log = (...a) => { if (!String(a[0]).startsWith('mm:')) log(...a); };
@@ -56,6 +60,35 @@ try {
   const cfg = await pedir('GET', 'identidad', { actor: ACTORES.angel.mm });
   check('Si el secreto del CRM no coincide con el hash de la base: 500 CONFIGURACION_INVALIDA', cfg.code === 500 && cfg.body.codigo === 'CONFIGURACION_INVALIDA');
   process.env.MM_RPC_SECRET = SECRETO_MM;
+  await db.query(`UPDATE public.comercial_usuarios SET activo = true, actualizado_por = 'prueba' WHERE mm_usuario_id = $1`, [ACTORES.lautaro.mm]);
+
+  // ── La primera escritura comercial (script 45) de punta a punta ──
+  const cfgCanje = await pedir('GET', 'configuracion-canje', { cuerpo: undefined, query: { negocio: 'im' } });
+  check('Configuración del canje por la entrada real: 75 %, 30 días, versión 1', cfgCanje.code === 200 && cfgCanje.body.configuracion.umbralPorcentaje === 75 && cfgCanje.body.configuracion.version === 1, JSON.stringify(cfgCanje.body));
+  const chat = 'c1_' + crypto.createHash('sha256').update('chat-integracion').digest('hex');
+  const eq = { modelo: MOD.modelo, capacidad: MOD.cap, estadoEstetico: 'Excelente', estadoFuncional: 'Funciona todo', bateria: 90 };
+  const opA = crypto.randomUUID();
+  const alta = { negocio: 'im', operacionId: opA, conversacion: { ref: chat, canal: 'whatsapp' }, equipo: eq, valor: 350, moneda: 'USD' };
+  const a1 = await pedir('POST', 'canjes', { cuerpo: alta });
+  check('Alta de canje por la entrada real: 200, aceptada, nunca vendido, con su operacionId', a1.code === 200 && a1.body.canje.estado === 'aceptada' && a1.body.canje.sinReferencia.motivo === 'nunca_vendido' && a1.body.operacionId === opA, JSON.stringify(a1.body));
+  const a2 = await pedir('POST', 'canjes', { cuerpo: alta });
+  check('La misma alta repetida (respuesta perdida): el mismo canje, sin otra fila', a2.code === 200 && a2.body.canje.id === a1.body.canje.id && (await db.query('SELECT count(*)::int n FROM public.canjes')).rows[0].n === 1);
+  const malo = await pedir('POST', 'canjes', { cuerpo: { ...alta, operacionId: crypto.randomUUID(), referencia: { valor: 1, fecha: '2026-01-01' } } });
+  check('Un alta que trae la referencia: 400 CAMPO_NO_PERMITIDO (lo decide la base)', malo.code === 400 && malo.body.codigo === 'CAMPO_NO_PERMITIDO', JSON.stringify(malo.body));
+  const sinOp = await pedir('POST', 'canjes', { cuerpo: { ...alta, operacionId: 'x' } });
+  check('Sin operacionId válido: 400 SIN_OPERACION sin llegar a la base', sinOp.code === 400 && sinOp.body.codigo === 'SIN_OPERACION');
+  const rev = await pedir('PUT', `canjes/${a1.body.canje.id}`, { cuerpo: { negocio: 'im', operacionId: crypto.randomUUID(), versionBase: 1, equipo: eq, valor: 360, moneda: 'USD', motivo: 'ajuste' } });
+  check('Cambio por la entrada real: versión 2', rev.code === 200 && rev.body.canje.version === 2, JSON.stringify(rev.body));
+  const lista = await pedir('GET', 'canjes', { cuerpo: undefined, query: { negocio: 'im', ref: chat } });
+  check('Lista del chat por la entrada real: el canje en su versión vigente', lista.code === 200 && lista.body.canjes.length === 1 && lista.body.canjes[0].version === 2 && lista.body.canjes[0].valor === 360, JSON.stringify(lista.body));
+  const rec = await pedir('POST', `operaciones/${opA}/reconciliar`);
+  check('Reconciliar el alta: hecha', rec.code === 200 && rec.body.estado === 'hecha');
+  await db.query(`DELETE FROM public.configuracion WHERE clave = 'ref_blue'`);
+  const opSin = crypto.randomUUID();
+  const sinDolar = await pedir('POST', 'canjes', { cuerpo: { ...alta, operacionId: opSin } });
+  check('Sin cotización en el CRM: 503 NO_DISPONIBLE con el operacionId, y no se hizo nada', sinDolar.code === 503 && sinDolar.body.codigo === 'NO_DISPONIBLE' && sinDolar.body.operacionId === opSin
+    && (await db.query('SELECT count(*)::int n FROM public.canjes')).rows[0].n === 1, JSON.stringify(sinDolar.body));
+  check('… y reconciliarla dice no_existe (la transacción se deshizo entera)', (await pedir('POST', `operaciones/${opSin}/reconciliar`)).body.estado === 'no_existe');
   check('Todos los pedidos a la base fueron POST a /rest/v1/rpc/mm_* (ninguno GET, ninguno a otra cosa)', pgrst.pedidos.length > 0 && pgrst.pedidos.every((p) => p.metodo === 'POST' && /^\/rest\/v1\/rpc\/mm_/.test(p.url)), JSON.stringify(pgrst.pedidos));
 } finally {
   await pgrst.cerrar();

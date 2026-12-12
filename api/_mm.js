@@ -39,17 +39,43 @@ const RUTAS = [
     args: (m) => { if (!UUID.test(m[1])) throw new ErrorPedido('SIN_OPERACION'); return { p_operacion_id: m[1].toLowerCase() }; },
     operacion: (m) => (UUID.test(m[1]) ? m[1].toLowerCase() : null),
   },
+  // Plan Canje (script 45): configuración vigente, alta, cambio (versión nueva) y lista por conversación.
+  { metodo: 'GET', patron: /^configuracion-canje$/, fn: 'mm_configuracion_canje', escritura: false, nombre: 'configuracion-canje', args: (m, b, q) => ({ p_negocio: texto(q.negocio) }) },
+  {
+    metodo: 'POST', patron: /^canjes$/, fn: 'mm_canje_registrar', escritura: true, nombre: 'canjes',
+    args: (m, b) => escritura(b), operacion: (m, b) => operacionDe(b),
+  },
+  {
+    metodo: 'PUT', patron: /^canjes\/([^/]+)$/, fn: 'mm_canje_revalorar', escritura: true, nombre: 'canjes/:id',
+    args: (m, b) => { if (!UUID.test(m[1])) throw new ErrorPedido('NO_EXISTE'); return { ...escritura(b), p_canje_id: m[1].toLowerCase() }; },
+    operacion: (m, b) => operacionDe(b),
+  },
+  { metodo: 'GET', patron: /^canjes$/, fn: 'mm_canjes_listar', escritura: false, nombre: 'canjes (lista)', args: (m, b, q) => ({ p_negocio: texto(q.negocio), p_conversacion_ref: texto(q.ref) }) },
 ];
+
+function texto(v) { return typeof v === 'string' && v.length <= 200 ? v : null; }
+function operacionDe(b) { return b && typeof b.operacionId === 'string' && UUID.test(b.operacionId) ? b.operacionId.toLowerCase() : null; }
+// Una escritura: { negocio, operacionId, …resto }. El resto va entero a la base, que valida cada campo (nada se calcula acá).
+function escritura(b) {
+  const op = operacionDe(b);
+  if (!op) throw new ErrorPedido('SIN_OPERACION');
+  const { operacionId: _o, negocio, ...resto } = b;
+  return { p_operacion_id: op, p_negocio: texto(negocio), p_cuerpo: resto };
+}
 
 // Códigos que la base tira ANTES de registrar una operación (no hay nada que guardar) → estado HTTP. Todo lo demás lo devuelve la
 // base con su propio estado ({ status, cuerpo }).
+// NO_DISPONIBLE (por ejemplo, falta la cotización ref_blue) se tira como error: la transacción se deshizo entera y la
+// operación no quedó registrada (reconciliar dirá no_existe).
 const EXCEPCIONES = {
   ACTOR_DESCONOCIDO: 403, NO_AUTORIZADO: 403, CAMPO_NO_PERMITIDO: 400, DATOS_INVALIDOS: 400, SIN_OPERACION: 400, METODO_NO_PERMITIDO: 405,
+  NO_DISPONIBLE: 503, NO_EXISTE: 404,
 };
 const TEXTOS = {
   ACTOR_DESCONOCIDO: 'Ese usuario no está dado de alta en el CRM.', NO_AUTORIZADO: 'No tenés permiso para esto.',
   CAMPO_NO_PERMITIDO: 'El pedido trae un campo que no se puede mandar.', DATOS_INVALIDOS: 'Faltan datos o están mal.',
   SIN_OPERACION: 'Falta el identificador de la operación.', METODO_NO_PERMITIDO: 'Método no permitido.',
+  NO_DISPONIBLE: 'El CRM no puede hacer esto ahora (falta un dato de configuración). No se hizo nada.', NO_EXISTE: 'Eso no existe.',
 };
 
 class ErrorPedido extends Error { constructor(codigo) { super(codigo); this.codigo = codigo; } }
@@ -170,7 +196,7 @@ module.exports = async function handler(req, res) {
     operacionId = def.operacion ? def.operacion(m, cuerpo) : null;
     parametros = { p_actor: { mm_usuario_id: actorTxt }, ...def.args(m, cuerpo, req.query || {}) };
   } catch (e) {
-    if (e instanceof ErrorPedido) { error(res, 400, e.codigo, TEXTOS[e.codigo] || TEXTOS.DATOS_INVALIDOS, operacionId); return; }
+    if (e instanceof ErrorPedido) { error(res, EXCEPCIONES[e.codigo] || 400, e.codigo, TEXTOS[e.codigo] || TEXTOS.DATOS_INVALIDOS, operacionId); return; }
     throw e;
   }
 

@@ -11,6 +11,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto';
 import crypto from 'node:crypto';
 import { SQL, ESQUEMA_MINIMO, SECRETO_MM, hashMm, ACTORES, actor, cargarActores, subDe } from './lib/base_mm.mjs';
+import fs from 'node:fs';
 import { comoWeb as comoRol } from './lib/base_mm.mjs';
 
 let ok = 0, fail = 0;
@@ -293,8 +294,8 @@ console.log('\n══ Mood Manager: Plan Canje manual (Postgres en WebAssembly) 
   const ctx = await base({ dolar: null });
   const op = uuid();
   const r = await registrar(ctx, 'lautaro', op, cuerpoAlta(ctx));
-  check('11 Sin ref_blue en el CRM: 503 NO_DISPONIBLE con el operacionId, sin canje', r.status === 503 && r.cuerpo.codigo === 'NO_DISPONIBLE' && r.cuerpo.operacionId === op
-    && (await ctx.db.query(`SELECT count(*)::int n FROM public.canjes`)).rows[0].n === 0, JSON.stringify(r));
+  check('11 Sin ref_blue en el CRM: 503 NO_DISPONIBLE con el operacionId, sin canje y SIN registrar la conversación', r.status === 503 && r.cuerpo.codigo === 'NO_DISPONIBLE' && r.cuerpo.operacionId === op
+    && (await ctx.db.query(`SELECT count(*)::int n FROM public.canjes`)).rows[0].n === 0 && (await ctx.db.query(`SELECT count(*)::int n FROM public.mm_conversaciones`)).rows[0].n === 0, JSON.stringify(r));
   check('11 … la operación quedó registrada como hecha (con su rechazo): reconciliar dice hecha', (await reconciliar(ctx, 'lautaro', op)).cuerpo.estado === 'hecha');
   await ctx.db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', '1500')`);
   const rep = await registrar(ctx, 'lautaro', op, cuerpoAlta(ctx));
@@ -353,6 +354,65 @@ console.log('\n══ Mood Manager: Plan Canje manual (Postgres en WebAssembly) 
   check('14 Un pedido "Nuevo / Sellado" nunca tiene referencia (aunque se hayan vendido sellados): nunca_vendido, libre', sell.referencia === null && sell.sinReferencia?.motivo === 'nunca_vendido' && sell.estado === 'aceptada', JSON.stringify(sell));
 }
 
+// ── 16 · Dominio monetario completo (ronda 17) ─────────────────────────────────
+{
+  // El caso que distingue redondear ANTES de comparar: referencia USD 100 a 999,99996 = $ 99.999,996 → $ 100.000,00.
+  // Oferta $ 75.000: con el redondeo es exactamente el 75 % (aceptada); sin redondear, superaba el umbral.
+  const ctx = await base({ dolar: '999.99996' });
+  await vender(ctx, { precio: 100 });
+  const justo = await alta(ctx, { valor: 75000, moneda: 'ARS' });
+  check('16 Referencia USD 100 a 999,99996 y oferta $ 75.000: aceptada (la referencia se redondea a $ 100.000 antes de comparar)', justo.estado === 'aceptada' && Number(justo.porcentaje) === 75, JSON.stringify(justo));
+  const ctx2 = await base({ dolar: '999999999' });
+  await vender(ctx2, { precio: 600 });
+  const r = await registrar(ctx2, 'lautaro', uuid(), cuerpoAlta(ctx2, { valor: 999999999999 }));
+  check('16 El valor y la cotización más grandes admitidos (USD 999.999.999.999 a 999.999.999) no desbordan: pendiente, sin error', r.status === 200 && r.cuerpo.canje.estado === 'pendiente', JSON.stringify(r).slice(0, 300));
+  const g = (await ctx2.db.query(`SELECT valor_pesos_centavos::text v FROM public.canje_versiones`)).rows[0];
+  check('16 … y el equivalente en pesos se guarda exacto (centavos enteros)', g.v === (99999999999900n * 999999999n).toString(), JSON.stringify(g));
+  for (const dolar of ['0.5', '0.001', '0']) {
+    const c3 = await base({ dolar });
+    await vender(c3, { precio: 0.01 });
+    const r3 = await registrar(c3, 'lautaro', uuid(), cuerpoAlta(c3));
+    check(`16 Una cotización menor a 1 (${dolar}) no es válida: 503 NO_DISPONIBLE (nunca una división por cero)`, r3.status === 503 && r3.cuerpo.codigo === 'NO_DISPONIBLE', JSON.stringify(r3));
+  }
+}
+
+// ── 17 · Actualización de una base donde ya corrieron los scripts 44 y 45 de la ronda 16 ──
+{
+  const db = new PGlite({ extensions: { pgcrypto } });
+  await db.exec(ESQUEMA_MINIMO);
+  await db.exec('CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA extensions');
+  await db.exec(SQL('catalogo_modelos_publico.sql'));
+  const viejo = (n) => fs.readFileSync(new URL(`./datos/${n}`, import.meta.url), 'utf8');
+  await db.exec(viejo('mm_base_ronda16.sql'));
+  await db.query(`INSERT INTO public.mm_config (clave, valor) VALUES ('rpc_secret_sha256', $1)`, [hashMm(SECRETO_MM)]);
+  // La carga vieja: vínculo por correo (sin auth_user_id).
+  for (const a of Object.values(ACTORES)) {
+    await db.query(`INSERT INTO public.comercial_usuarios (mm_usuario_id, nombre, auth_email, rol, marcas, creado_por, actualizado_por) VALUES ($1,$2,$3,$4,$5,'carga','carga')`, [a.mm, a.nombre, a.email, a.rol, a.marcas]);
+  }
+  await db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', '1500')`);
+  await db.exec(viejo('mm_canje_ronda16.sql'));
+  const { rows: [m] } = await db.query(`SELECT modelo, capacidades[1] AS cap FROM public.catalogo_modelos_publico WHERE array_length(capacidades,1) > 0 ORDER BY orden, modelo LIMIT 1`);
+  const ctx = { db, modelo: m.modelo, cap: m.cap };
+  const antes = await registrar(ctx, 'lautaro', uuid(), cuerpoAlta(ctx));
+  const e44 = await falla(() => db.exec(SQL('mm_base.sql'))), e45 = await falla(() => db.exec(SQL('mm_canje.sql')));
+  check('17 Los scripts nuevos corren sobre una base con los de la ronda 16 sin romper', !e44 && !e45 && antes.status === 200, `${e44} | ${e45}`);
+  const v44 = (await db.exec(SQL('mm_base.sql'))).at(-1).rows, v45 = (await db.exec(SQL('mm_canje.sql'))).at(-1).rows;
+  check('17 … y las dos verificaciones dan todo ✅', v44.every((x) => x.resultado === '✅') && v45.every((x) => x.resultado === '✅'), JSON.stringify([v44, v45]));
+  const f = (await db.query(`SELECT auth_user_id::text u FROM public.comercial_usuarios WHERE mm_usuario_id = $1`, [ACTORES.franco.mm])).rows[0];
+  check('17 El vínculo por correo se completó con el id de la cuenta', f.u === subDe('franco@prueba.invalid'), JSON.stringify(f));
+  const tipos = (await db.query(`SELECT column_name, data_type, numeric_precision FROM information_schema.columns WHERE table_name = 'canje_versiones' AND column_name IN ('porcentaje', 'valor_pesos_centavos') ORDER BY 1`)).rows;
+  check('17 porcentaje y valor_pesos_centavos quedaron NUMERIC sin límite', tipos.every((t) => t.data_type === 'numeric' && t.numeric_precision === null), JSON.stringify(tipos));
+  const despues = await registrar(ctx, 'lautaro', uuid(), cuerpoAlta(ctx, { valor: 300 }));
+  const listaV = await listar(ctx, 'lautaro', ref(1));
+  check('17 Después de actualizar: el alta funciona y la lista trae el canje anterior y el nuevo', despues.status === 200 && listaV.cuerpo.canjes.length === 2, JSON.stringify(listaV).slice(0, 200));
+  await db.query(`UPDATE auth.users SET email = 'otra@prueba.invalid' WHERE email = 'franco@prueba.invalid'`);
+  const db2 = new PGlite({ extensions: { pgcrypto } });
+  await db2.exec(ESQUEMA_MINIMO); await db2.exec('CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA extensions');
+  await db2.exec(viejo('mm_base_ronda16.sql'));
+  await db2.query(`INSERT INTO public.comercial_usuarios (mm_usuario_id, nombre, auth_email, rol, marcas, creado_por, actualizado_por) VALUES ('U-9000000000000009', 'Sin cuenta', 'nadie@prueba.invalid', 'admin', ARRAY['im'], 'c', 'c')`);
+  check('17 Si un correo viejo no tiene cuenta del CRM web, el script frena con un mensaje claro (no inventa el vínculo)', /no tiene cuenta del CRM web/.test(await falla(() => db2.exec(SQL('mm_base.sql'))) || ''));
+}
+
 // ── 15 · El resultado guardado se devuelve solo con el alcance VIGENTE sobre el canje (ronda 16) ──
 {
   const ctx = await base();
@@ -371,6 +431,18 @@ console.log('\n══ Mood Manager: Plan Canje manual (Postgres en WebAssembly) 
   await ctx.db.query(`UPDATE public.comercial_usuarios SET rol = 'vendedor', actualizado_por = 'p' WHERE mm_usuario_id = $1`, [ACTORES.franco.mm]);
   check('15 … pero sus PROPIOS canjes los sigue recuperando (es el vendedor del canje)', JSON.stringify(await registrar(ctx, 'franco', propio, cuerpo)) === JSON.stringify(a1)
     && (await reconciliar(ctx, 'franco', propio)).cuerpo.estado === 'hecha');
+  // Un RECHAZO sobre el canje ajeno (versión vieja) también queda atado al canje: degradado, no lo recupera; ni depurado.
+  await ctx.db.query(`UPDATE public.comercial_usuarios SET rol = 'admin', actualizado_por = 'p' WHERE mm_usuario_id = $1`, [ACTORES.franco.mm]);
+  const opR = uuid(), viejo = { ...cambio, versionBase: 1, motivo: 'versión vieja' };
+  const rr = await revalorar(ctx, 'franco', opR, delVendedor.id, viejo);
+  await ctx.db.query(`UPDATE public.comercial_usuarios SET rol = 'vendedor', actualizado_por = 'p' WHERE mm_usuario_id = $1`, [ACTORES.franco.mm]);
+  const rr2 = await revalorar(ctx, 'franco', opR, delVendedor.id, viejo), rrc = await reconciliar(ctx, 'franco', opR);
+  check('15 Un rechazo (CANJE_CAMBIADO) del admin sobre el canje ajeno: pasado a vendedor, repetirlo o reconciliarlo da OPERACION_AJENA',
+    rr.cuerpo.codigo === 'CANJE_CAMBIADO' && rr2.cuerpo.codigo === 'OPERACION_AJENA' && rrc.cuerpo.codigo === 'OPERACION_AJENA', JSON.stringify([rr, rr2, rrc]));
+  await ctx.db.query(`UPDATE public.mm_operaciones SET actualizada_en = now() - interval '91 days' WHERE operacion_id = ANY($1::uuid[])`, [[op, opR]]);
+  await ctx.db.query(`SELECT public.mm_operaciones_depurar()`);
+  const lp = await revalorar(ctx, 'franco', op, delVendedor.id, cambio), lpc = await reconciliar(ctx, 'franco', opR);
+  check('15 … y tampoco después de depurar (la lápida conserva el canje): OPERACION_AJENA, nunca OPERACION_VENCIDA', lp.cuerpo.codigo === 'OPERACION_AJENA' && lpc.cuerpo.codigo === 'OPERACION_AJENA', JSON.stringify([lp, lpc]));
   const rubro = await registrar(ctx, 'angel', uuid(), cuerpoAlta(ctx, { ref: ref(88) }), 'parfum');
   const conv = (await ctx.db.query(`SELECT count(*)::int n FROM public.mm_conversaciones WHERE ref = $1`, [ref(88)])).rows[0].n;
   check('15 Un alta en iM Parfum (sin Plan Canje) no registra la conversación', rubro.cuerpo.codigo === 'RUBRO_NO_HABILITADO' && conv === 0, JSON.stringify(rubro));

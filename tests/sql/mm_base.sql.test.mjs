@@ -273,6 +273,10 @@ console.log('\n══ Mood Manager, bloque A: identidad, entrada y operaciones (
   const d = (await db.query(`SELECT estado, marca FROM public.mm_operaciones WHERE operacion_id = $1`, [opD])).rows[0];
   check('6b El descarte queda con su marca, y consultarlo desde la otra marca no dice nada', d.estado === 'descartada' && d.marca === 'parfum'
     && (await reconciliar(db, actor('angel'), opD)).cuerpo.codigo === 'OPERACION_AJENA');
+  const opX = uuid();
+  await reconciliar(db, actor('angel'), opX);                    // descartada en iPhone Mood
+  const tardiaOtra = await escribir(db, actor('angel'), opX, { negocio: 'parfum' });
+  check('6b Una escritura tardía desde OTRA marca sobre un id descartado: OPERACION_AJENA (no revela que fue descartado)', tardiaOtra.status === 404 && tardiaOtra.cuerpo.codigo === 'OPERACION_AJENA', JSON.stringify(tardiaOtra));
   check('6b La función vieja (sin marca) ya no existe', (await db.query(`SELECT to_regprocedure('public.mm_operacion_reconciliar(text, jsonb, uuid)') AS f`)).rows[0].f === null);
 }
 
@@ -289,6 +293,8 @@ console.log('\n══ Mood Manager, bloque A: identidad, entrada y operaciones (
   const vinc = await guardar('franco@prueba.invalid', undefined, 'U-3000000000000006', 'Empleado@Prueba.invalid');
   const fila = (await db.query(`SELECT auth_user_id, auth_email FROM public.comercial_usuarios WHERE id = $1`, [vinc])).rows[0];
   check('6c Vincular una cuenta del CRM web guarda su id (y el correo solo para mostrar)', fila.auth_user_id === subDe('empleado@prueba.invalid') && fila.auth_email === 'empleado@prueba.invalid', JSON.stringify(fila));
+  await db.query(`INSERT INTO auth.users (id, email) VALUES ('00000000-0000-4000-8000-0000000000aa', 'EMPLEADO@prueba.invalid')`);
+  check('6c Un correo que corresponde a DOS cuentas (distinta mayúscula): CUENTA_WEB_AMBIGUA, sin vincular ninguna', codigo(await falla(() => guardar('franco@prueba.invalid', undefined, 'U-3000000000000008', 'empleado@prueba.invalid'))) === 'CUENTA_WEB_AMBIGUA');
   check('6c Vincular un correo que no tiene cuenta: CUENTA_WEB_INEXISTENTE', codigo(await falla(() => guardar('franco@prueba.invalid', undefined, 'U-3000000000000007', 'nadie@prueba.invalid'))) === 'CUENTA_WEB_INEXISTENTE');
   // Rotación: terminar con la vigente ausente la crea; sin rotación en curso, frena.
   await db.query(`DELETE FROM public.mm_config WHERE clave = 'rpc_secret_sha256'`);
@@ -296,6 +302,8 @@ console.log('\n══ Mood Manager, bloque A: identidad, entrada y operaciones (
   await db.query(`SELECT public.mm_rotacion_terminar()`);
   const cfg = (await db.query(`SELECT clave, valor FROM public.mm_config ORDER BY clave`)).rows;
   check('6c Terminar una rotación sin secreto vigente lo crea con el siguiente (no queda la base sin secreto)', cfg.length === 1 && cfg[0].clave === 'rpc_secret_sha256' && cfg[0].valor === hashMm(s2), JSON.stringify(cfg));
+  await db.query(`UPDATE public.usuarios_autorizados SET activo = false WHERE email = 'franco@prueba.invalid'`);
+  check('6c Dado de baja en el CRM web (usuarios_autorizados), el admin comercial ya no administra: NO_AUTORIZADO', codigo(await falla(() => guardar('franco@prueba.invalid'))) === 'NO_AUTORIZADO');
   check('6c Terminar sin rotación en curso: frena', /rotación/.test(await falla(() => db.query(`SELECT public.mm_rotacion_terminar()`)) || ''));
 }
 

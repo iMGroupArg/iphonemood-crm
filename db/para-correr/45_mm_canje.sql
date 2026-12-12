@@ -155,7 +155,7 @@ CREATE TABLE IF NOT EXISTS public.canje_versiones (
   dias_referencia       INTEGER NOT NULL,
   config_version        INTEGER NOT NULL,
   cotizacion            NUMERIC NOT NULL CHECK (cotizacion > 0),         -- la ref_blue con que se pasó a pesos
-  valor_pesos_centavos  BIGINT NOT NULL CHECK (valor_pesos_centavos > 0),
+  valor_pesos_centavos  NUMERIC NOT NULL CHECK (valor_pesos_centavos > 0 AND valor_pesos_centavos = trunc(valor_pesos_centavos)),
   presupuesto_id        UUID NULL,                                        -- C8: el ÚNICO presupuesto que la usa
   por                   BIGINT NOT NULL REFERENCES public.comercial_usuarios(id),
   en                    TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -164,6 +164,13 @@ CREATE TABLE IF NOT EXISTS public.canje_versiones (
                                            AND ((referencia_usd_cent IS NULL) <> (sin_referencia_motivo IS NULL))
                                            AND (referencia_usd_cent IS NOT NULL OR porcentaje IS NULL))
 );
+-- Actualización de una base donde ya corrió una versión anterior (porcentaje NUMERIC(8,1), pesos sin control de enteros).
+ALTER TABLE public.canje_versiones ALTER COLUMN porcentaje TYPE NUMERIC, ALTER COLUMN valor_pesos_centavos TYPE NUMERIC;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'canje_versiones_pesos_ck') THEN
+    ALTER TABLE public.canje_versiones ADD CONSTRAINT canje_versiones_pesos_ck CHECK (valor_pesos_centavos = trunc(valor_pesos_centavos));
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS public.autorizaciones (
   id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -231,7 +238,7 @@ BEGIN
   SELECT valor INTO v_txt FROM public.configuracion WHERE clave = 'ref_blue';
   IF v_txt IS NULL OR btrim(v_txt) !~ '^[0-9]{1,9}(\.[0-9]{1,8})?$' THEN RETURN NULL; END IF;
   v := btrim(v_txt)::NUMERIC;
-  IF v <= 0 THEN RETURN NULL; END IF;
+  IF v < 1 THEN RETURN NULL; END IF;     -- menos de $ 1 por dólar no es una cotización (y volvería cero una referencia chica)
   RETURN v;
 END $$;
 
@@ -303,13 +310,14 @@ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
   e JSONB := p_cuerpo -> 'equipo';
   v_valor_cent BIGINT := round((p_cuerpo ->> 'valor')::NUMERIC * 100);
-  v_pesos_cent BIGINT;
+  -- Centavos de peso ENTEROS pero en NUMERIC: con 12 dígitos de valor y 9 de cotización, un BIGINT se desbordaría (ronda 17).
+  v_pesos_cent NUMERIC;
   v_ref_cent BIGINT; v_ref_fecha DATE; v_ultima DATE;
-  v_ref_pesos_cent BIGINT;
+  v_ref_pesos_cent NUMERIC;
   v_motivo TEXT; v_estado TEXT; v_pct NUMERIC;
 BEGIN
   -- Centavos de peso ENTEROS: USD × cotización redondeado al centavo (round de NUMERIC: mitad hacia arriba).
-  v_pesos_cent := CASE WHEN p_cuerpo ->> 'moneda' = 'USD' THEN round(v_valor_cent * p_dolar)::BIGINT ELSE v_valor_cent END;
+  v_pesos_cent := CASE WHEN p_cuerpo ->> 'moneda' = 'USD' THEN round(v_valor_cent * p_dolar) ELSE v_valor_cent END;
   -- La última venta válida de un usado IGUAL (cualquier fecha), para distinguir "vencida" de "nunca vendido".
   -- Un pedido 'Nuevo / Sellado' nunca tiene referencia (la referencia es de usados).
   IF e ->> 'estadoEstetico' <> 'Nuevo / Sellado' THEN
@@ -336,10 +344,10 @@ BEGIN
     v_motivo := 'referencia_vencida'; v_ultima := v_ref_fecha; v_ref_cent := NULL; v_ref_fecha := NULL;
     v_estado := 'aceptada';
   ELSE
-    v_ref_pesos_cent := round(v_ref_cent * p_dolar)::BIGINT;
+    v_ref_pesos_cent := round(v_ref_cent * p_dolar);           -- ≥ 1: referencia > 0 y cotización ≥ 1
     -- Control en ENTEROS: justo en el umbral es aceptada.
     v_estado := CASE WHEN v_pesos_cent * 100 > cfg.umbral_porcentaje * v_ref_pesos_cent THEN 'pendiente' ELSE 'aceptada' END;
-    v_pct := round(v_pesos_cent::NUMERIC * 100 / v_ref_pesos_cent, 1);     -- solo para mostrar (división NO entera)
+    v_pct := round(v_pesos_cent * 100 / NULLIF(v_ref_pesos_cent, 0), 1);     -- solo para mostrar (división NO entera)
   END IF;
 
   RETURN jsonb_build_object('estado', v_estado, 'valor_centavos', v_valor_cent, 'valor_pesos_centavos', v_pesos_cent,
@@ -363,7 +371,7 @@ BEGIN
       (p_ev ->> 'valor_centavos')::BIGINT, p_cuerpo ->> 'moneda', COALESCE(p_cuerpo ->> 'observaciones', ''), COALESCE(p_motivo, ''), p_ev ->> 'estado',
       (p_ev ->> 'referencia_usd_cent')::BIGINT, (p_ev ->> 'referencia_fecha')::DATE, p_ev ->> 'sin_referencia_motivo', (p_ev ->> 'ultima_venta')::DATE,
       (p_ev ->> 'porcentaje')::NUMERIC, (p_ev ->> 'umbral')::INTEGER, (p_ev ->> 'dias_referencia')::INTEGER, (p_ev ->> 'config_version')::INTEGER,
-      (p_ev ->> 'cotizacion')::NUMERIC, (p_ev ->> 'valor_pesos_centavos')::BIGINT, u.id)
+      (p_ev ->> 'cotizacion')::NUMERIC, (p_ev ->> 'valor_pesos_centavos')::NUMERIC, u.id)
   RETURNING * INTO v;
   IF v.estado = 'pendiente' THEN
     -- Las condiciones que se autorizan, completas: una huella sobre TODAS (equipo, valor, moneda, referencia, umbral, configuración).
@@ -394,6 +402,13 @@ BEGIN
     'usadoEn', NULL,
     'autorizacion', CASE WHEN a.id IS NULL THEN NULL ELSE jsonb_build_object('id', a.id, 'estado', a.estado) END);
 END $$;
+
+-- Termina una operación sobre un canje YA autorizado para el actor (también un rechazo: CANJE_CAMBIADO, datos inválidos…),
+-- atándola al canje: repetirla o reconciliarla exige el alcance vigente sobre ESE canje (ronda 17).
+CREATE OR REPLACE FUNCTION public.mm__canje_terminar(u public.comercial_usuarios, p_operacion_id UUID, c public.canjes, p_respuesta JSONB) RETURNS JSONB
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+  SELECT public.mm__operacion_terminar(u, p_operacion_id, p_respuesta, 'canje', c.id::text, c.conversacion_ref)
+$$;
 
 -- Alcance VIGENTE sobre un canje (gancho del script 44, §7.3): de una marca del actor y, para un vendedor, suyo.
 -- Lo usan la repetición de una operación y la reconciliación, también sobre una lápida.
@@ -500,14 +515,15 @@ BEGIN
      OR EXISTS (SELECT 1 FROM jsonb_object_keys(p_cuerpo -> 'conversacion') k WHERE k NOT IN ('ref', 'canal')) THEN
     RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(400, 'DATOS_INVALIDOS', 'Ese chat no existe.'));
   END IF;
+  -- La cotización ANTES de registrar la conversación: un 503 no deja ninguna conversación nueva (ronda 17).
+  v_dolar := public.mm__ref_blue();
+  IF v_dolar IS NULL THEN
+    RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(503, 'NO_DISPONIBLE', 'Falta la cotización del dólar en el CRM: no se guardó nada. Volvé a confirmar cuando esté cargada.'));
+  END IF;
   v_err := public.mm__conversacion(v_ref, p_cuerpo #>> '{conversacion,canal}', v_marca);
   IF v_err IS NOT NULL THEN
     RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(CASE WHEN v_err = 'MARCA_INCORRECTA' THEN 403 ELSE 400 END, v_err,
       CASE WHEN v_err = 'MARCA_INCORRECTA' THEN 'Ese chat es de otra marca.' ELSE 'Ese chat no existe.' END));
-  END IF;
-  v_dolar := public.mm__ref_blue();
-  IF v_dolar IS NULL THEN
-    RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(503, 'NO_DISPONIBLE', 'Falta la cotización del dólar en el CRM: no se guardó nada. Volvé a confirmar cuando esté cargada.'));
   END IF;
 
   INSERT INTO public.canjes (marca, conversacion_ref, vendedor_id, version_actual) VALUES (v_marca, v_ref, u.id, 1) RETURNING * INTO c;
@@ -541,23 +557,23 @@ BEGIN
   IF NOT FOUND OR NOT c.marca = ANY (u.marcas) OR c.marca <> v_marca OR (u.rol <> 'admin' AND c.vendedor_id <> u.id) THEN
     RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(404, 'NO_EXISTE', 'Ese canje no existe.'));
   END IF;
-  IF jsonb_typeof(p_cuerpo) IS DISTINCT FROM 'object' THEN RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(400, 'DATOS_INVALIDOS', 'Faltan datos.')); END IF;
+  IF jsonb_typeof(p_cuerpo) IS DISTINCT FROM 'object' THEN RETURN public.mm__canje_terminar(u, p_operacion_id, c, public.mm__error(400, 'DATOS_INVALIDOS', 'Faltan datos.')); END IF;
   IF jsonb_typeof(p_cuerpo -> 'versionBase') IS DISTINCT FROM 'number' OR (p_cuerpo ->> 'versionBase') !~ '^[0-9]{1,9}$' THEN
-    RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(400, 'DATOS_INVALIDOS', 'Falta la versión que viste.'));
+    RETURN public.mm__canje_terminar(u, p_operacion_id, c, public.mm__error(400, 'DATOS_INVALIDOS', 'Falta la versión que viste.'));
   END IF;
   IF (p_cuerpo ->> 'versionBase')::INTEGER <> c.version_actual THEN
-    RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(409, 'CANJE_CAMBIADO', 'El canje cambió mientras tanto: volvé a abrirlo.'));
+    RETURN public.mm__canje_terminar(u, p_operacion_id, c, public.mm__error(409, 'CANJE_CAMBIADO', 'El canje cambió mientras tanto: volvé a abrirlo.'));
   END IF;
   r := public.mm__canje_validar(p_cuerpo, ARRAY['versionBase', 'equipo', 'valor', 'moneda', 'observaciones', 'motivo']);
-  IF r IS NOT NULL THEN RETURN public.mm__operacion_terminar(u, p_operacion_id, r); END IF;
+  IF r IS NOT NULL THEN RETURN public.mm__canje_terminar(u, p_operacion_id, c, r); END IF;
   IF jsonb_typeof(p_cuerpo -> 'motivo') IS DISTINCT FROM 'string' OR v_motivo = '' OR length(v_motivo) > 200 THEN
-    RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(400, 'DATOS_INVALIDOS', 'Escribí el motivo del cambio (hasta 200 caracteres).'));
+    RETURN public.mm__canje_terminar(u, p_operacion_id, c, public.mm__error(400, 'DATOS_INVALIDOS', 'Escribí el motivo del cambio (hasta 200 caracteres).'));
   END IF;
   SELECT * INTO cfg FROM public.canje_configuracion WHERE marca = v_marca FOR SHARE;
-  IF NOT FOUND THEN RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(400, 'RUBRO_NO_HABILITADO', 'Por ahora, el Plan Canje es solo de iPhone Mood.')); END IF;
+  IF NOT FOUND THEN RETURN public.mm__canje_terminar(u, p_operacion_id, c, public.mm__error(400, 'RUBRO_NO_HABILITADO', 'Por ahora, el Plan Canje es solo de iPhone Mood.')); END IF;
   v_dolar := public.mm__ref_blue();
   IF v_dolar IS NULL THEN
-    RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(503, 'NO_DISPONIBLE', 'Falta la cotización del dólar en el CRM: no se guardó nada. Volvé a confirmar cuando esté cargada.'));
+    RETURN public.mm__canje_terminar(u, p_operacion_id, c, public.mm__error(503, 'NO_DISPONIBLE', 'Falta la cotización del dólar en el CRM: no se guardó nada. Volvé a confirmar cuando esté cargada.'));
   END IF;
 
   -- La versión anterior pierde su autorización (pedida o aprobada) y los presupuestos que la usaban quedan desactualizados.
@@ -596,6 +612,7 @@ REVOKE ALL ON FUNCTION public.mm_canje__no_borrar()                             
 REVOKE ALL ON FUNCTION public.mm_canje__version_fija()                               FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__ref_blue()                                         FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__ventas_usadas(TEXT, TEXT)                          FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.mm__canje_terminar(public.comercial_usuarios, UUID, public.canjes, JSONB) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__objeto_visible(public.comercial_usuarios, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__canje_validar(JSONB, TEXT[])                       FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__canje_evaluar(JSONB, public.canje_configuracion, NUMERIC) FROM PUBLIC, anon, authenticated;

@@ -143,6 +143,25 @@ CREATE TABLE IF NOT EXISTS public.comercial_usuarios (
   CONSTRAINT comercial_usuarios_email_ck  CHECK (auth_email IS NULL OR auth_email = lower(btrim(auth_email))),
   CONSTRAINT comercial_usuarios_auth_ck   CHECK ((auth_user_id IS NULL) = (auth_email IS NULL))
 );
+-- Actualización de una base donde ya corrió una versión anterior de este script (vínculo por correo, sin auth_user_id):
+-- se agrega la columna, se completa por el correo (una sola cuenta por correo) y recién después se exige el par.
+ALTER TABLE public.comercial_usuarios ADD COLUMN IF NOT EXISTS auth_user_id UUID NULL;
+ALTER TABLE public.comercial_usuarios DROP CONSTRAINT IF EXISTS comercial_usuarios_auth_email_key;
+CREATE UNIQUE INDEX IF NOT EXISTS comercial_usuarios_auth_user_id_key ON public.comercial_usuarios (auth_user_id);
+DO $$
+DECLARE v_amb INTEGER; v_sin INTEGER;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'comercial_usuarios_auth_ck') THEN
+    SELECT count(*) INTO v_amb FROM public.comercial_usuarios c
+     WHERE c.auth_user_id IS NULL AND c.auth_email IS NOT NULL AND (SELECT count(*) FROM auth.users a WHERE lower(a.email) = c.auth_email) > 1;
+    IF v_amb > 0 THEN RAISE EXCEPTION 'Hay % usuario(s) comerciales cuyo correo corresponde a MÁS de una cuenta del CRM web: vincularlos a mano antes de seguir.', v_amb; END IF;
+    UPDATE public.comercial_usuarios c SET auth_user_id = a.id, actualizado_por = 'script 44 (vínculo por id)', actualizado_en = now()
+      FROM auth.users a WHERE c.auth_user_id IS NULL AND c.auth_email IS NOT NULL AND lower(a.email) = c.auth_email;
+    SELECT count(*) INTO v_sin FROM public.comercial_usuarios WHERE (auth_user_id IS NULL) <> (auth_email IS NULL);
+    IF v_sin > 0 THEN RAISE EXCEPTION 'Hay % usuario(s) comerciales con un correo que no tiene cuenta del CRM web: corregirlos antes de seguir.', v_sin; END IF;
+    ALTER TABLE public.comercial_usuarios ADD CONSTRAINT comercial_usuarios_auth_ck CHECK ((auth_user_id IS NULL) = (auth_email IS NULL));
+  END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS public.comercial_usuarios_historial (
   id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   usuario_id  BIGINT NOT NULL REFERENCES public.comercial_usuarios(id),
@@ -194,7 +213,11 @@ DECLARE
   v_sub TEXT := COALESCE(auth.jwt() ->> 'sub', '');
   u public.comercial_usuarios;
 BEGIN
-  IF public.is_authorized_user() IS NOT TRUE OR v_sub !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN RAISE EXCEPTION 'NO_AUTORIZADO'; END IF;
+  IF v_sub !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN RAISE EXCEPTION 'NO_AUTORIZADO'; END IF;
+  -- El mismo control que is_authorized_user() (usuarios_autorizados por el correo del JWT), pero con la fila BLOQUEADA:
+  -- una baja general del CRM web en curso espera, y una confirmada antes frena (revisión de Codex, ronda 17).
+  PERFORM 1 FROM public.usuarios_autorizados WHERE email = (auth.jwt() ->> 'email') AND activo = true FOR SHARE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'NO_AUTORIZADO'; END IF;
   SELECT * INTO u FROM public.comercial_usuarios
    WHERE auth_user_id = v_sub::uuid AND activo AND rol = 'admin' AND (p_marca IS NULL OR p_marca = ANY (marcas))
    FOR SHARE;
@@ -210,15 +233,25 @@ CREATE OR REPLACE FUNCTION public.comercial_usuario_guardar(
 ) RETURNS BIGINT
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
-  yo public.comercial_usuarios := public.mm__admin_web(NULL);
-  v_por TEXT := COALESCE(yo.auth_email, yo.mm_usuario_id);
+  yo public.comercial_usuarios;
+  v_por TEXT;
   v_email TEXT := NULLIF(lower(btrim(COALESCE(p_auth_email, ''))), '');
+  v_sub TEXT := COALESCE(auth.jwt() ->> 'sub', '');
   v_auth UUID;
+  v_n INTEGER;
   v_id BIGINT;
 BEGIN
+  -- Orden FIJO de bloqueos (revisión de Codex, ronda 17): primero las dos filas en juego (quien edita y a quien edita),
+  -- por id; después el control de admin. Dos admins que se editan entre sí se esperan en vez de trabarse.
+  IF v_sub ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+    PERFORM 1 FROM public.comercial_usuarios WHERE auth_user_id = v_sub::uuid OR mm_usuario_id = p_mm_usuario_id ORDER BY id FOR UPDATE;
+  END IF;
+  yo := public.mm__admin_web(NULL);
+  v_por := COALESCE(yo.auth_email, yo.mm_usuario_id);
   IF v_email IS NOT NULL THEN
-    SELECT id INTO v_auth FROM auth.users WHERE lower(email) = v_email;
-    IF NOT FOUND THEN RAISE EXCEPTION 'CUENTA_WEB_INEXISTENTE'; END IF;
+    SELECT count(*), min(id::text)::uuid INTO v_n, v_auth FROM auth.users WHERE lower(email) = v_email;
+    IF v_n = 0 THEN RAISE EXCEPTION 'CUENTA_WEB_INEXISTENTE'; END IF;
+    IF v_n > 1 THEN RAISE EXCEPTION 'CUENTA_WEB_AMBIGUA'; END IF;
   END IF;
   INSERT INTO public.comercial_usuarios (mm_usuario_id, nombre, auth_user_id, auth_email, rol, marcas, activo, creado_por, actualizado_por)
   VALUES (p_mm_usuario_id, btrim(p_nombre), v_auth, v_email, p_rol, p_marcas, COALESCE(p_activo, true), v_por, v_por)
@@ -387,11 +420,13 @@ BEGIN
   IF v_ins = 1 THEN RETURN NULL; END IF;
 
   SELECT * INTO o FROM public.mm_operaciones WHERE actor_id = u.id AND operacion_id = p_operacion_id;
-  IF o.estado = 'descartada' THEN
-    RETURN public.mm__error(409, 'OPERACION_DESCARTADA', 'Esa operación se dio por no hecha: hacé un pedido nuevo.', p_operacion_id);
-  END IF;
+  -- Primero el alcance VIGENTE (marca declarada, marcas y rol del actor, objeto): fuera de él no se dice nada, ni siquiera
+  -- que fue descartada (revisión de Codex, ronda 17).
   IF NOT public.mm__operacion_visible(u, o) OR o.marca IS DISTINCT FROM p_marca THEN
     RETURN public.mm__error(404, 'OPERACION_AJENA', 'Esa operación no es de este negocio.', p_operacion_id);
+  END IF;
+  IF o.estado = 'descartada' THEN
+    RETURN public.mm__error(409, 'OPERACION_DESCARTADA', 'Esa operación se dio por no hecha: hacé un pedido nuevo.', p_operacion_id);
   END IF;
   IF o.huella IS DISTINCT FROM p_huella THEN
     RETURN public.mm__error(409, 'OPERACION_CAMBIADA', 'Esa operación ya se hizo con otros datos.', p_operacion_id);

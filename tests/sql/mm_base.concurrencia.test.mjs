@@ -302,6 +302,41 @@ try {
       espera && rc.ok && rc.r.cuerpo.estado === 'no_existe' && rep.ok && rep.r.cuerpo.codigo === 'OPERACION_DESCARTADA' && await canjesDe('barrera-alta') === 1, JSON.stringify([rc, rep]));
   }
 
+  // ── 11b · Orden INVERSO determinista con las escrituras reales: la consulta (descarte) sin confirmar primero ──
+  {
+    const base = (await registrar(a, uuid(), cuerpoCanje('inverso'))).cuerpo.canje;
+    const armados = [
+      ['alta', (op) => [sqlAlta, [SECRETO_MM, actor('lautaro'), op, cuerpoCanje('inverso-alta')]]],
+      ['cambio (revalorar)', (op) => [sqlCambio, [SECRETO_MM, actor('lautaro'), op, base.id, JSON.stringify({ versionBase: 1, equipo: JSON.parse(cuerpoCanje('x')).equipo, valor: 250, moneda: 'USD', motivo: 'inverso' })]]],
+    ];
+    for (const [nombre, armar] of armados) for (const final of ['COMMIT', 'ROLLBACK']) {
+      const op = uuid(), [sql, p] = armar(op);
+      const rB = await abierta(b, `SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid, 'im') AS r`, [SECRETO_MM, actor('lautaro'), op]);
+      const w = sinError(comoAnon(a, sql, p));
+      const espera = await esperaBloqueo(admin, a.pid);
+      await b.query(final);
+      const rw = await w;
+      const okFinal = final === 'COMMIT' ? rw.ok && rw.r.status === 409 && rw.r.cuerpo.codigo === 'OPERACION_DESCARTADA' : rw.ok && rw.r.status === 200 && rw.r.cuerpo.operacionId === op;
+      check(`11b ${nombre}: la consulta primero (sin confirmar) bloquea la escritura real; con ${final} la escritura ${final === 'COMMIT' ? 'recibe OPERACION_DESCARTADA' : 'sigue y se hace'}`,
+        espera && rB.cuerpo.estado === 'no_existe' && okFinal, JSON.stringify([espera, rB, rw]));
+    }
+    const vs = (await admin.query(`SELECT version_actual FROM public.canjes WHERE id = $1`, [base.id])).rows[0].version_actual;
+    check('11b … el canje quedó con UNA sola versión nueva (la del ROLLBACK de la consulta)', vs === 2, String(vs));
+  }
+
+  // ── 11c · La cotización se restaura en carrera: el alta que la ve faltar recibe un 503 definitivo y coherente ──
+  {
+    await admin.query(`DELETE FROM public.configuracion WHERE clave = 'ref_blue'`);
+    await b.query('BEGIN');
+    await b.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', '1500')`);
+    const op = uuid(), cuerpo = cuerpoCanje('cotiz');
+    const r1 = await sinError(registrar(a, op, cuerpo));
+    await b.query('COMMIT');
+    const r2 = await sinError(registrar(a, op, cuerpo)), r3 = await sinError(registrar(a, uuid(), cuerpo));
+    check('11c Con la cotización restaurada SIN confirmar, el alta no espera: 503 NO_DISPONIBLE; confirmada, el mismo id repite el 503 y uno nuevo se hace',
+      r1.ok && r1.r.status === 503 && r2.ok && JSON.stringify(r2.r) === JSON.stringify(r1.r) && r3.ok && r3.r.status === 200 && await canjesDe('cotiz') === 1, JSON.stringify([r1, r2, r3.ok && r3.r.status]));
+  }
+
   // ── 12 · Bajas y cambios de permiso EN CARRERA (revisión de Codex, ronda 16) ──
   {
     // a) Franco (admin) cambia la configuración mientras otra transacción lo pasa a vendedor: espera y, al confirmarse la baja, NO_AUTORIZADO.
@@ -343,6 +378,44 @@ try {
     const r = await w;
     check('12 Un alta durante la desactivación del vendedor ESPERA y, confirmada, se rechaza sin crear el canje', espera && !r.ok && /NO_AUTORIZADO/.test(r.e) && await canjesDe('baja') === 0, JSON.stringify([espera, r]));
     await admin.query(`UPDATE public.comercial_usuarios SET activo = true, actualizado_por = 'p' WHERE mm_usuario_id = 'U-1000000000000003'`);
+  }
+
+  {
+    // d) La baja GENERAL del CRM web (usuarios_autorizados) en carrera con un cambio de configuración: espera y frena.
+    await b.query('BEGIN');
+    await b.query(`UPDATE public.usuarios_autorizados SET activo = false WHERE email = 'franco@prueba.invalid'`);
+    const ver = (await admin.query(`SELECT version FROM public.canje_configuracion WHERE marca = 'im'`)).rows[0].version;
+    const cambio = sinError((async () => {
+      await a.query('BEGIN');
+      await a.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ email: 'franco@prueba.invalid', sub: subDe('franco@prueba.invalid') })]);
+      await a.query('SET LOCAL ROLE authenticated');
+      try { return (await a.query(`SELECT public.canje_configuracion_cambiar('im', 61, 30, $1) AS r`, [ver])).rows[0].r; } finally { await a.query('ROLLBACK').catch(() => {}); }
+    })());
+    const espera = await esperaBloqueo(admin, a.pid);
+    await b.query('COMMIT');
+    const r = await cambio;
+    check('12 La baja general del CRM web en carrera con un cambio de configuración: el cambio ESPERA y, confirmada la baja, NO_AUTORIZADO', espera && !r.ok && /NO_AUTORIZADO/.test(r.e), JSON.stringify([espera, r]));
+    await admin.query(`UPDATE public.usuarios_autorizados SET activo = true WHERE email = 'franco@prueba.invalid'`);
+  }
+  {
+    // e) Dos admins que se editan entre sí a la vez (30 rondas): nunca un interbloqueo (orden fijo de bloqueos).
+    await admin.query(`INSERT INTO public.usuarios_autorizados (email, activo) VALUES ('angel@prueba.invalid', true) ON CONFLICT DO NOTHING`);
+    const web = async (c, quien, otroMm, n) => {
+      await c.query('BEGIN');
+      await c.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ email: `${quien}@prueba.invalid`, sub: subDe(`${quien}@prueba.invalid`) })]);
+      await c.query('SET LOCAL ROLE authenticated');
+      try {
+        await dormir(Math.floor(Math.random() * 6));
+        await c.query(`SELECT public.comercial_usuario_guardar($1, $2, 'admin', ARRAY['im','parfum'], true, $3)`, [otroMm, `Admin ${n}`, quien === 'angel' ? 'franco@prueba.invalid' : 'angel@prueba.invalid']);
+        await c.query('COMMIT'); return true;
+      } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
+    };
+    let errores = [];
+    for (let i = 0; i < 30; i++) {
+      const rs = await Promise.all([sinError(web(a, 'angel', 'U-f000000000000002', i)), sinError(web(b, 'franco', 'U-a000000000000001', i))]);
+      errores.push(...rs.filter((x) => !x.ok).map((x) => x.e));
+    }
+    check('12 Dos admins que se editan entre sí a la vez (30 rondas): ninguna falla ni interbloqueo', errores.length === 0, errores.slice(0, 3).join(' | '));
   }
 
   console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`);

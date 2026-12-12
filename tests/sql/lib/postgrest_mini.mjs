@@ -16,7 +16,7 @@ export async function levantarPostgrest(db, { anon = 'anon-de-prueba', esquema =
     req.on('end', async () => {
       const responder = (estado, cuerpo) => { res.writeHead(estado, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(cuerpo)); };
       const m = (req.url || '').match(/^\/rest\/v1\/rpc\/([a-z_][a-z0-9_]*)$/);
-      pedidos.push({ metodo: req.method, url: req.url });
+      pedidos.push({ metodo: req.method, url: req.url, crudo: datos });   // el cuerpo tal cual llegó (para revisar qué viaja)
       if (!m) return responder(404, { code: 'PGRST202', message: 'no existe' });
       if (req.method !== 'POST') return responder(405, { code: 'PGRST000', message: 'solo POST en esta imitación' });
       if (req.headers.apikey !== anon) return responder(401, { code: 'PGRST301', message: 'JWT inválido' });

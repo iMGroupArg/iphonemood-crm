@@ -417,6 +417,26 @@ try {
     }
     check('12 Dos admins que se editan entre sí a la vez (30 rondas): ninguna falla ni interbloqueo', errores.length === 0, errores.slice(0, 3).join(' | '));
   }
+  {
+    // f) Alguien del CRM web que NO es admin comercial no llega a tomar ni a esperar el bloqueo de un perfil (ronda 18):
+    //    con el perfil de Angel bloqueado por otra transacción, su pedido contesta NO_AUTORIZADO enseguida, sin esperar.
+    await admin.query(`INSERT INTO public.usuarios_autorizados (email, activo) VALUES ('empleado@prueba.invalid', true) ON CONFLICT DO NOTHING`);
+    await b.query('BEGIN');
+    await b.query(`SELECT 1 FROM public.comercial_usuarios WHERE mm_usuario_id = 'U-a000000000000001' FOR UPDATE`);
+    const t0 = Date.now();
+    const intento = sinError((async () => {
+      await a.query('BEGIN');
+      await a.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ email: 'empleado@prueba.invalid', sub: subDe('empleado@prueba.invalid') })]);
+      await a.query('SET LOCAL ROLE authenticated');
+      try { return (await a.query(`SELECT public.comercial_usuario_guardar('U-a000000000000001', 'Tomado', 'admin', ARRAY['im'], true, NULL) AS r`)).rows[0].r; } finally { await a.query('ROLLBACK').catch(() => {}); }
+    })());
+    const r = await Promise.race([intento, dormir(1500).then(() => 'esperando')]);
+    const espero = r === 'esperando';
+    await b.query('ROLLBACK');
+    const fin = await intento;
+    check('12 Un usuario del CRM web que no es admin, con el perfil de destino bloqueado: NO_AUTORIZADO sin esperar el bloqueo',
+      !espero && !fin.ok && /NO_AUTORIZADO/.test(fin.e), JSON.stringify([espero, fin]));
+  }
 
   console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`);
   clearTimeout(reloj);

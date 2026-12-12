@@ -588,7 +588,10 @@ END $$;
 
 -- Los canjes de una conversación (su versión vigente), del más nuevo al más viejo. Vendedor: los suyos; admin: todos.
 -- Solo de las marcas del actor y de la marca de la conversación.
-CREATE OR REPLACE FUNCTION public.mm_canjes_listar(p_secreto TEXT, p_actor JSONB, p_negocio TEXT, p_conversacion_ref TEXT) RETURNS JSONB
+-- p_ref_anterior: solo si Mood Manager tuvo que cambiar la sal del chat; las dos referencias del MISMO chat se leen en una
+-- sola consulta, bajo un solo control de permisos (revisión de Codex, ronda 18). La versión de 4 argumentos se reemplaza.
+DROP FUNCTION IF EXISTS public.mm_canjes_listar(TEXT, JSONB, TEXT, TEXT);
+CREATE OR REPLACE FUNCTION public.mm_canjes_listar(p_secreto TEXT, p_actor JSONB, p_negocio TEXT, p_conversacion_ref TEXT, p_ref_anterior TEXT DEFAULT NULL) RETURNS JSONB
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
   u public.comercial_usuarios;
@@ -597,13 +600,14 @@ DECLARE
 BEGIN
   PERFORM public.mm__entrada(p_secreto, false);
   u := public.mm__actor(p_actor, true);
-  IF v_marca IS NULL OR p_conversacion_ref IS NULL OR p_conversacion_ref !~ '^c1_[0-9a-f]{64}$' THEN
+  IF v_marca IS NULL OR p_conversacion_ref IS NULL OR p_conversacion_ref !~ '^c1_[0-9a-f]{64}$'
+     OR (p_ref_anterior IS NOT NULL AND (p_ref_anterior !~ '^c1_[0-9a-f]{64}$' OR p_ref_anterior = p_conversacion_ref)) THEN
     RETURN public.mm__error(400, 'DATOS_INVALIDOS', 'Ese chat no existe.');
   END IF;
   IF NOT v_marca = ANY (u.marcas) THEN RETURN public.mm__error(403, 'MARCA_INCORRECTA', 'No trabajás con esa marca.'); END IF;
   SELECT COALESCE(jsonb_agg(public.mm__canje_publico(c, v) ORDER BY c.creado_en DESC, c.id DESC), '[]'::jsonb) INTO v_lista
     FROM public.canjes c JOIN public.canje_versiones v ON v.canje_id = c.id AND v.version = c.version_actual
-   WHERE c.conversacion_ref = p_conversacion_ref AND c.marca = v_marca AND (u.rol = 'admin' OR c.vendedor_id = u.id);
+   WHERE c.conversacion_ref IN (p_conversacion_ref, p_ref_anterior) AND c.marca = v_marca AND (u.rol = 'admin' OR c.vendedor_id = u.id);
   RETURN jsonb_build_object('status', 200, 'cuerpo', jsonb_build_object('ok', true, 'canjes', v_lista));
 END $$;
 
@@ -623,11 +627,11 @@ REVOKE ALL ON FUNCTION public.mm_configuracion_canje(TEXT, JSONB, TEXT)         
 REVOKE ALL ON FUNCTION public.canje_configuracion_cambiar(TEXT, INTEGER, INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm_canje_registrar(TEXT, JSONB, UUID, TEXT, JSONB)     FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm_canje_revalorar(TEXT, JSONB, UUID, TEXT, UUID, JSONB) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.mm_canjes_listar(TEXT, JSONB, TEXT, TEXT)              FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.mm_canjes_listar(TEXT, JSONB, TEXT, TEXT, TEXT)        FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.mm_configuracion_canje(TEXT, JSONB, TEXT)           TO anon;
 GRANT EXECUTE ON FUNCTION public.mm_canje_registrar(TEXT, JSONB, UUID, TEXT, JSONB)  TO anon;
 GRANT EXECUTE ON FUNCTION public.mm_canje_revalorar(TEXT, JSONB, UUID, TEXT, UUID, JSONB) TO anon;
-GRANT EXECUTE ON FUNCTION public.mm_canjes_listar(TEXT, JSONB, TEXT, TEXT)           TO anon;
+GRANT EXECUTE ON FUNCTION public.mm_canjes_listar(TEXT, JSONB, TEXT, TEXT, TEXT)     TO anon;
 GRANT EXECUTE ON FUNCTION public.canje_configuracion_cambiar(TEXT, INTEGER, INTEGER, INTEGER) TO authenticated;
 
 COMMIT;
@@ -648,7 +652,7 @@ SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
                              OR has_table_privilege(r, 'public.' || t, 'UPDATE') OR has_table_privilege(r, 'public.' || t, 'DELETE'))
   UNION ALL SELECT '45.4', 'Las 4 funciones de entrada las ejecuta solo anon; el cambio de configuración solo authenticated; los ayudantes nadie',
          NOT EXISTS (SELECT 1 FROM unnest(ARRAY['public.mm_configuracion_canje(text, jsonb, text)', 'public.mm_canje_registrar(text, jsonb, uuid, text, jsonb)',
-                                                'public.mm_canje_revalorar(text, jsonb, uuid, text, uuid, jsonb)', 'public.mm_canjes_listar(text, jsonb, text, text)']) f
+                                                'public.mm_canje_revalorar(text, jsonb, uuid, text, uuid, jsonb)', 'public.mm_canjes_listar(text, jsonb, text, text, text)']) f
                       WHERE NOT has_function_privilege('anon', f::regprocedure, 'EXECUTE') OR has_function_privilege('authenticated', f::regprocedure, 'EXECUTE')
                          OR EXISTS (SELECT 1 FROM pg_proc p, aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a WHERE p.oid = f::regprocedure AND a.grantee = 0))
          AND has_function_privilege('authenticated', 'public.canje_configuracion_cambiar(text, integer, integer, integer)', 'EXECUTE')

@@ -225,6 +225,19 @@ BEGIN
   RETURN u;
 END $$;
 
+-- El mismo control, SIN bloquear nada: lo primero que hace la pantalla de usuarios, para que alguien que no es admin no
+-- llegue a tomar (ni a esperar) el bloqueo de un perfil ajeno (revisión de Codex, ronda 18). Después se repite bloqueado.
+CREATE OR REPLACE FUNCTION public.mm__admin_web_previo() RETURNS VOID
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE v_sub TEXT := COALESCE(auth.jwt() ->> 'sub', '');
+BEGIN
+  IF v_sub !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+     OR NOT EXISTS (SELECT 1 FROM public.usuarios_autorizados WHERE email = (auth.jwt() ->> 'email') AND activo = true)
+     OR NOT EXISTS (SELECT 1 FROM public.comercial_usuarios WHERE auth_user_id = v_sub::uuid AND activo AND rol = 'admin') THEN
+    RAISE EXCEPTION 'NO_AUTORIZADO';
+  END IF;
+END $$;
+
 -- Alta o cambio desde el CRM web: solo un admin comercial activo. p_auth_email: el correo de una cuenta EXISTENTE del CRM
 -- web (se vincula su id; si la cuenta se reemplaza, hay que volver a vincularla). Devuelve el id.
 -- La carga inicial (Angel, Franco y Lautaro) la hace Franco desde el SQL Editor con un INSERT por fila (ver el final).
@@ -241,11 +254,11 @@ DECLARE
   v_n INTEGER;
   v_id BIGINT;
 BEGIN
-  -- Orden FIJO de bloqueos (revisión de Codex, ronda 17): primero las dos filas en juego (quien edita y a quien edita),
-  -- por id; después el control de admin. Dos admins que se editan entre sí se esperan en vez de trabarse.
-  IF v_sub ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
-    PERFORM 1 FROM public.comercial_usuarios WHERE auth_user_id = v_sub::uuid OR mm_usuario_id = p_mm_usuario_id ORDER BY id FOR UPDATE;
-  END IF;
+  -- 1) Control previo sin bloqueos: quien no es admin se va sin tocar ninguna fila (ronda 18).
+  -- 2) Orden FIJO de bloqueos (ronda 17): las dos filas en juego (quien edita y a quien edita), por id.
+  -- 3) El control de admin otra vez, ya bloqueado: una baja o un cambio de rol confirmado mientras tanto frena acá.
+  PERFORM public.mm__admin_web_previo();
+  PERFORM 1 FROM public.comercial_usuarios WHERE auth_user_id = v_sub::uuid OR mm_usuario_id = p_mm_usuario_id ORDER BY id FOR UPDATE;
   yo := public.mm__admin_web(NULL);
   v_por := COALESCE(yo.auth_email, yo.mm_usuario_id);
   IF v_email IS NOT NULL THEN
@@ -536,6 +549,7 @@ REVOKE ALL ON FUNCTION public.mm_rotacion_terminar()                     FROM PU
 REVOKE ALL ON FUNCTION public.comercial_usuarios__historial()            FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.comercial_usuario_guardar(TEXT, TEXT, TEXT, TEXT[], BOOLEAN, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__admin_web(TEXT)                         FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.mm__admin_web_previo()                      FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__objeto_visible(public.comercial_usuarios, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__actor(JSONB, BOOLEAN)                  FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__marca(TEXT)                            FROM PUBLIC, anon, authenticated;

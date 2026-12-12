@@ -51,7 +51,7 @@ const RUTAS = [
     args: (m, b) => { if (!UUID.test(m[1])) throw new ErrorPedido('NO_EXISTE'); return { ...escritura(b), p_canje_id: m[1].toLowerCase() }; },
     operacion: (m, b) => operacionDe(b),
   },
-  { metodo: 'GET', patron: /^canjes$/, fn: 'mm_canjes_listar', escritura: false, nombre: 'canjes (lista)', args: (m, b, q) => ({ p_negocio: texto(q.negocio), p_conversacion_ref: texto(q.ref) }) },
+  { metodo: 'GET', patron: /^canjes$/, fn: 'mm_canjes_listar', escritura: false, nombre: 'canjes (lista)', args: (m, b, q) => ({ p_negocio: texto(q.negocio), p_conversacion_ref: texto(q.ref), p_ref_anterior: texto(q.refAnterior) }) },
 ];
 
 function texto(v) { return typeof v === 'string' && v.length <= 200 ? v : null; }

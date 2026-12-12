@@ -55,8 +55,8 @@ const registrar = (ctx, quien, op, cuerpo, negocio = 'im') => comoAnon(ctx.db, a
   val(await ctx.db.query(`SELECT public.mm_canje_registrar($1, $2::jsonb, $3::uuid, $4, $5::jsonb) AS r`, [SECRETO_MM, actor(quien), op, negocio, JSON.stringify(cuerpo)])));
 const revalorar = (ctx, quien, op, id, cuerpo, negocio = 'im') => comoAnon(ctx.db, async () =>
   val(await ctx.db.query(`SELECT public.mm_canje_revalorar($1, $2::jsonb, $3::uuid, $4, $5::uuid, $6::jsonb) AS r`, [SECRETO_MM, actor(quien), op, negocio, id, JSON.stringify(cuerpo)])));
-const listar = (ctx, quien, r, negocio = 'im') => comoAnon(ctx.db, async () =>
-  val(await ctx.db.query(`SELECT public.mm_canjes_listar($1, $2::jsonb, $3, $4) AS r`, [SECRETO_MM, actor(quien), negocio, r])));
+const listar = (ctx, quien, r, negocio = 'im', anterior = null) => comoAnon(ctx.db, async () =>
+  val(await ctx.db.query(`SELECT public.mm_canjes_listar($1, $2::jsonb, $3, $4, $5) AS r`, [SECRETO_MM, actor(quien), negocio, r, anterior])));
 const config = (ctx, quien, negocio = 'im') => comoAnon(ctx.db, async () => val(await ctx.db.query(`SELECT public.mm_configuracion_canje($1, $2::jsonb, $3) AS r`, [SECRETO_MM, actor(quien), negocio])));
 const reconciliar = (ctx, quien, op) => comoAnon(ctx.db, async () => val(await ctx.db.query(`SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid, 'im') AS r`, [SECRETO_MM, actor(quien), op])));
 const cambiarConfig = (ctx, email, umbral, dias, base) => comoRol(ctx.db, 'authenticated', email, async () =>
@@ -261,6 +261,15 @@ console.log('\n══ Mood Manager: Plan Canje manual (Postgres en WebAssembly) 
   const vacia = await listar(ctx, 'lautaro', ref('sin canjes'));
   check('9 Un chat sin canjes: la lista vacía (siempre presente)', vacia.status === 200 && Array.isArray(vacia.cuerpo.canjes) && vacia.cuerpo.canjes.length === 0);
   check('9 Con otra marca: MARCA_INCORRECTA', (await listar(ctx, 'parfum', ref('L'))).cuerpo.codigo === 'MARCA_INCORRECTA');
+  // Sal cambiada en Mood Manager (ronda 18): las dos referencias del mismo chat en UNA consulta, con el mismo alcance.
+  const n = await alta(ctx, { ref: ref('L nueva'), valor: 120 }, 'lautaro');
+  const dos = (await listar(ctx, 'lautaro', ref('L nueva'), 'im', ref('L'))).cuerpo.canjes, dosA = (await listar(ctx, 'franco', ref('L nueva'), 'im', ref('L'))).cuerpo.canjes;
+  check('9 Con la referencia anterior: el vendedor ve sus canjes de las dos referencias (y no los del admin), en una sola respuesta',
+    dos.length === 2 && dos[0].id === n.id && dos[1].id === a.id, JSON.stringify(dos.map((c) => c.id)));
+  check('9 Con la referencia anterior: el admin ve los tres, del más nuevo al más viejo', dosA.length === 3 && dosA[0].id === n.id && dosA[1].id === b.id && dosA[2].id === a.id);
+  check('9 Una referencia anterior mal formada o igual a la vigente: DATOS_INVALIDOS (nada a medias)',
+    (await listar(ctx, 'lautaro', ref('L nueva'), 'im', 'c1_xx')).cuerpo.codigo === 'DATOS_INVALIDOS'
+    && (await listar(ctx, 'lautaro', ref('L'), 'im', ref('L'))).cuerpo.codigo === 'DATOS_INVALIDOS');
 }
 
 // ── 10 · Configuración: lectura, cambio solo de admins, historial, revalidación ──

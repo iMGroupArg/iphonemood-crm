@@ -25,8 +25,17 @@
 --      Sin rangos ni tolerancias. Un usado vendido sin estado registrado nunca es referencia.
 --    · Sin referencia: 'nunca_vendido' | 'referencia_vencida' (con la fecha de la última) | 'estado_sin_registrar' (solo hay
 --      ventas de ese modelo y capacidad sin el estado cargado). Valoración libre, aceptada.
---    · Control en enteros: valor × 100 > umbral × referencia (los dos en centavos de peso con la ref_blue vigente) →
---      pendiente (se pide autorización); exactamente el umbral → aceptada.
+--    · Control en enteros: valor × 100 > umbral × referencia, los dos en CENTAVOS DE PESO ENTEROS: USD × ref_blue
+--      redondeado al centavo (mitad hacia arriba) ANTES de comparar → pendiente (se pide autorización); exactamente el
+--      umbral → aceptada. El porcentaje es solo para mostrar (1 decimal).
+--    · Qué ventas cuentan (un solo criterio para la referencia y para "estado sin registrar", mm__ventas_usadas):
+--      iPhone, no 'Nuevo / Sellado', venta no anulada, línea no regalada, precio > 0, con fecha y no posterior a mañana
+--      (la misma tolerancia de zona horaria que el script 8). La más reciente por fecha de venta, después por hora de
+--      carga de la venta (ventas.creado_en) y por último por id. Un pedido 'Nuevo / Sellado' nunca tiene referencia.
+--      Límite conocido: el estado se lee del stock vendido tal como está hoy (si alguien lo edita después de la venta,
+--      cambia la referencia). Congelarlo al vender va con C16 completo.
+--    · Sin cotización ref_blue: rechazo DEFINITIVO y guardado (503 NO_DISPONIBLE): repetir devuelve lo mismo, aunque
+--      la cotización ya esté cargada (la persona confirma de nuevo con otra operación).
 --    · El pedido nunca trae referencia, sinReferencia ni porcentaje (CAMPO_NO_PERMITIDO). Estado fuera de la lista →
 --      ESTADO_INVALIDO. Un canje es de su conversación y de su marca. Una versión nueva anula la autorización anterior.
 --    · Cada canje guarda el umbral, los días y la versión de configuración que usó, y la cotización con que se pasó a pesos.
@@ -141,12 +150,12 @@ CREATE TABLE IF NOT EXISTS public.canje_versiones (
   referencia_fecha      DATE NULL,
   sin_referencia_motivo TEXT NULL CHECK (sin_referencia_motivo IN ('nunca_vendido', 'referencia_vencida', 'estado_sin_registrar')),
   ultima_venta          DATE NULL,
-  porcentaje            NUMERIC(8,1) NULL,
+  porcentaje            NUMERIC NULL,
   umbral                INTEGER NOT NULL,
   dias_referencia       INTEGER NOT NULL,
   config_version        INTEGER NOT NULL,
   cotizacion            NUMERIC NOT NULL CHECK (cotizacion > 0),         -- la ref_blue con que se pasó a pesos
-  valor_pesos_centavos  NUMERIC NOT NULL CHECK (valor_pesos_centavos > 0),
+  valor_pesos_centavos  BIGINT NOT NULL CHECK (valor_pesos_centavos > 0),
   presupuesto_id        UUID NULL,                                        -- C8: el ÚNICO presupuesto que la usa
   por                   BIGINT NOT NULL REFERENCES public.comercial_usuarios(id),
   en                    TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -212,18 +221,37 @@ DROP TRIGGER IF EXISTS canje_versiones_fija_tg ON public.canje_versiones;
 CREATE TRIGGER canje_versiones_fija_tg BEFORE UPDATE ON public.canje_versiones FOR EACH ROW EXECUTE FUNCTION public.mm_canje__version_fija();
 
 -- ── 4 · Ayudantes ────────────────────────────────────────────────────────────
--- La ref_blue vigente (configuracion.ref_blue). Sin una cotización positiva, no se puede pasar a pesos: NO_DISPONIBLE
--- (se tira como error: la transacción se deshace entera y la operación no queda registrada; reconciliar dirá no_existe).
+-- La ref_blue vigente (configuracion.ref_blue), o NULL si no hay una cotización positiva válida. Sin cotización, la
+-- escritura termina con un rechazo DEFINITIVO y guardado (503 NO_DISPONIBLE): un pedido idéntico demorado no puede
+-- ejecutarse después con otra cotización (revisión de Codex, ronda 16).
 CREATE OR REPLACE FUNCTION public.mm__ref_blue() RETURNS NUMERIC
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE v_txt TEXT; v NUMERIC;
 BEGIN
   SELECT valor INTO v_txt FROM public.configuracion WHERE clave = 'ref_blue';
-  IF v_txt IS NULL OR btrim(v_txt) !~ '^[0-9]+(\.[0-9]+)?$' THEN RAISE EXCEPTION 'NO_DISPONIBLE'; END IF;
+  IF v_txt IS NULL OR btrim(v_txt) !~ '^[0-9]{1,9}(\.[0-9]{1,8})?$' THEN RETURN NULL; END IF;
   v := btrim(v_txt)::NUMERIC;
-  IF v <= 0 THEN RAISE EXCEPTION 'NO_DISPONIBLE'; END IF;
+  IF v <= 0 THEN RETURN NULL; END IF;
   RETURN v;
 END $$;
+
+-- Las ventas de iPhones USADOS de un modelo y capacidad que pueden servir de referencia, con el estado del equipo vendido
+-- tal como está cargado (puede faltar en los históricos). UN SOLO criterio para la referencia y para "estado sin registrar".
+CREATE OR REPLACE FUNCTION public.mm__ventas_usadas(p_modelo TEXT, p_capacidad TEXT)
+RETURNS TABLE (precio_cent BIGINT, fecha DATE, cargada TIMESTAMPTZ, venta_id BIGINT, item_id BIGINT, estetico TEXT, funcional TEXT, bateria INTEGER)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+  SELECT round(vi.precio_usd * 100)::BIGINT, v.fecha_venta, v.creado_en, v.id, vi.id, s.estado_producto, s.estado_funcional, s.bateria_pct
+    FROM public.venta_items vi
+    JOIN public.ventas v ON v.id = vi.venta_id
+    JOIN public.stock  s ON s.id = vi.stock_id
+   WHERE lower(COALESCE(s.categoria, '')) = 'iphone'
+     AND s.estado_producto IS DISTINCT FROM 'Nuevo / Sellado'
+     AND s.modelo = p_modelo AND s.storage = p_capacidad
+     AND v.estado IS DISTINCT FROM 'anulada'
+     AND COALESCE(vi.es_regalo, FALSE) = FALSE
+     AND vi.precio_usd > 0
+     AND v.fecha_venta IS NOT NULL AND v.fecha_venta <= CURRENT_DATE + 1
+$$;
 
 -- Valida el equipo y el valor de un pedido de canje. Devuelve NULL si está bien o el error (status + cuerpo, sin operacionId).
 CREATE OR REPLACE FUNCTION public.mm__canje_validar(p_cuerpo JSONB, p_claves TEXT[]) RETURNS JSONB
@@ -275,41 +303,30 @@ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
   e JSONB := p_cuerpo -> 'equipo';
   v_valor_cent BIGINT := round((p_cuerpo ->> 'valor')::NUMERIC * 100);
-  v_pesos_cent NUMERIC;
+  v_pesos_cent BIGINT;
   v_ref_cent BIGINT; v_ref_fecha DATE; v_ultima DATE;
-  v_ref_pesos_cent NUMERIC;
+  v_ref_pesos_cent BIGINT;
   v_motivo TEXT; v_estado TEXT; v_pct NUMERIC;
 BEGIN
-  v_pesos_cent := CASE WHEN p_cuerpo ->> 'moneda' = 'USD' THEN v_valor_cent * p_dolar ELSE v_valor_cent END;
+  -- Centavos de peso ENTEROS: USD × cotización redondeado al centavo (round de NUMERIC: mitad hacia arriba).
+  v_pesos_cent := CASE WHEN p_cuerpo ->> 'moneda' = 'USD' THEN round(v_valor_cent * p_dolar)::BIGINT ELSE v_valor_cent END;
   -- La última venta válida de un usado IGUAL (cualquier fecha), para distinguir "vencida" de "nunca vendido".
-  SELECT round(vi.precio_usd * 100)::BIGINT, v.fecha_venta INTO v_ref_cent, v_ref_fecha
-    FROM public.venta_items vi
-    JOIN public.ventas v ON v.id = vi.venta_id
-    JOIN public.stock  s ON s.id = vi.stock_id
-   WHERE lower(COALESCE(s.categoria, '')) = 'iphone'
-     AND s.estado_producto IS NOT NULL AND s.estado_producto <> 'Nuevo / Sellado'
-     AND s.modelo = e ->> 'modelo' AND s.storage = e ->> 'capacidad'
-     AND s.estado_producto = e ->> 'estadoEstetico' AND s.estado_funcional = e ->> 'estadoFuncional'
-     AND s.bateria_pct = (e ->> 'bateria')::INTEGER
-     AND v.estado IS DISTINCT FROM 'anulada'
-     AND COALESCE(vi.es_regalo, FALSE) = FALSE
-     AND vi.precio_usd > 0
-     AND v.fecha_venta IS NOT NULL AND v.fecha_venta <= CURRENT_DATE + 1     -- una fecha futura mal tipeada no cuenta (como el script 8)
-   ORDER BY v.fecha_venta DESC, v.id DESC, vi.id DESC
-   LIMIT 1;
+  -- Un pedido 'Nuevo / Sellado' nunca tiene referencia (la referencia es de usados).
+  IF e ->> 'estadoEstetico' <> 'Nuevo / Sellado' THEN
+    SELECT x.precio_cent, x.fecha INTO v_ref_cent, v_ref_fecha
+      FROM public.mm__ventas_usadas(e ->> 'modelo', e ->> 'capacidad') x
+     WHERE x.estetico = e ->> 'estadoEstetico' AND x.funcional = e ->> 'estadoFuncional' AND x.bateria = (e ->> 'bateria')::INTEGER
+     ORDER BY x.fecha DESC, x.cargada DESC NULLS LAST, x.venta_id DESC, x.item_id DESC
+     LIMIT 1;
+  END IF;
 
   IF v_ref_cent IS NULL THEN
-    -- ¿Hay ventas de ese modelo y capacidad, todas sin el estado registrado (históricas, anteriores a C16)?
-    IF EXISTS (SELECT 1 FROM public.venta_items vi JOIN public.ventas v ON v.id = vi.venta_id JOIN public.stock s ON s.id = vi.stock_id
-                WHERE lower(COALESCE(s.categoria, '')) = 'iphone' AND s.estado_producto IS DISTINCT FROM 'Nuevo / Sellado'
-                  AND s.modelo = e ->> 'modelo' AND s.storage = e ->> 'capacidad'
-                  AND (s.estado_producto IS NULL OR s.estado_funcional IS NULL OR s.bateria_pct IS NULL)
-                  AND v.estado IS DISTINCT FROM 'anulada' AND COALESCE(vi.es_regalo, FALSE) = FALSE AND vi.precio_usd > 0)
-       AND NOT EXISTS (SELECT 1 FROM public.venta_items vi JOIN public.ventas v ON v.id = vi.venta_id JOIN public.stock s ON s.id = vi.stock_id
-                WHERE lower(COALESCE(s.categoria, '')) = 'iphone' AND s.estado_producto IS NOT NULL AND s.estado_producto <> 'Nuevo / Sellado'
-                  AND s.modelo = e ->> 'modelo' AND s.storage = e ->> 'capacidad'
-                  AND s.estado_funcional IS NOT NULL AND s.bateria_pct IS NOT NULL
-                  AND v.estado IS DISTINCT FROM 'anulada' AND COALESCE(vi.es_regalo, FALSE) = FALSE AND vi.precio_usd > 0) THEN
+    -- ¿Las ventas de ese modelo y capacidad (MISMO universo) son todas sin el estado completo (históricas, antes de C16)?
+    IF e ->> 'estadoEstetico' <> 'Nuevo / Sellado'
+       AND EXISTS (SELECT 1 FROM public.mm__ventas_usadas(e ->> 'modelo', e ->> 'capacidad') x
+                    WHERE x.estetico IS NULL OR x.funcional IS NULL OR x.bateria IS NULL)
+       AND NOT EXISTS (SELECT 1 FROM public.mm__ventas_usadas(e ->> 'modelo', e ->> 'capacidad') x
+                    WHERE x.estetico IS NOT NULL AND x.funcional IS NOT NULL AND x.bateria IS NOT NULL) THEN
       v_motivo := 'estado_sin_registrar';
     ELSE
       v_motivo := 'nunca_vendido';
@@ -319,10 +336,10 @@ BEGIN
     v_motivo := 'referencia_vencida'; v_ultima := v_ref_fecha; v_ref_cent := NULL; v_ref_fecha := NULL;
     v_estado := 'aceptada';
   ELSE
-    v_ref_pesos_cent := v_ref_cent * p_dolar;
-    -- Control en ENTEROS (exacto con NUMERIC): justo en el umbral es aceptada.
+    v_ref_pesos_cent := round(v_ref_cent * p_dolar)::BIGINT;
+    -- Control en ENTEROS: justo en el umbral es aceptada.
     v_estado := CASE WHEN v_pesos_cent * 100 > cfg.umbral_porcentaje * v_ref_pesos_cent THEN 'pendiente' ELSE 'aceptada' END;
-    v_pct := round(v_pesos_cent * 100 / v_ref_pesos_cent, 1);     -- solo para mostrar
+    v_pct := round(v_pesos_cent::NUMERIC * 100 / v_ref_pesos_cent, 1);     -- solo para mostrar (división NO entera)
   END IF;
 
   RETURN jsonb_build_object('estado', v_estado, 'valor_centavos', v_valor_cent, 'valor_pesos_centavos', v_pesos_cent,
@@ -346,7 +363,7 @@ BEGIN
       (p_ev ->> 'valor_centavos')::BIGINT, p_cuerpo ->> 'moneda', COALESCE(p_cuerpo ->> 'observaciones', ''), COALESCE(p_motivo, ''), p_ev ->> 'estado',
       (p_ev ->> 'referencia_usd_cent')::BIGINT, (p_ev ->> 'referencia_fecha')::DATE, p_ev ->> 'sin_referencia_motivo', (p_ev ->> 'ultima_venta')::DATE,
       (p_ev ->> 'porcentaje')::NUMERIC, (p_ev ->> 'umbral')::INTEGER, (p_ev ->> 'dias_referencia')::INTEGER, (p_ev ->> 'config_version')::INTEGER,
-      (p_ev ->> 'cotizacion')::NUMERIC, (p_ev ->> 'valor_pesos_centavos')::NUMERIC, u.id)
+      (p_ev ->> 'cotizacion')::NUMERIC, (p_ev ->> 'valor_pesos_centavos')::BIGINT, u.id)
   RETURNING * INTO v;
   IF v.estado = 'pendiente' THEN
     -- Las condiciones que se autorizan, completas: una huella sobre TODAS (equipo, valor, moneda, referencia, umbral, configuración).
@@ -378,6 +395,20 @@ BEGIN
     'autorizacion', CASE WHEN a.id IS NULL THEN NULL ELSE jsonb_build_object('id', a.id, 'estado', a.estado) END);
 END $$;
 
+-- Alcance VIGENTE sobre un canje (gancho del script 44, §7.3): de una marca del actor y, para un vendedor, suyo.
+-- Lo usan la repetición de una operación y la reconciliación, también sobre una lápida.
+CREATE OR REPLACE FUNCTION public.mm__objeto_visible(u public.comercial_usuarios, p_objeto_tipo TEXT, p_objeto_id TEXT, p_conversacion_ref TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+  SELECT CASE
+    WHEN p_objeto_tipo IS NULL THEN true
+    WHEN p_objeto_tipo = 'canje' THEN EXISTS (
+      SELECT 1 FROM public.canjes c
+       WHERE c.id::text = p_objeto_id AND c.marca = ANY (u.marcas) AND (u.rol = 'admin' OR c.vendedor_id = u.id)
+         AND (p_conversacion_ref IS NULL OR c.conversacion_ref = p_conversacion_ref))
+    ELSE false END
+$$;
+
 -- Gancho de C8: cuando una versión deja de ser la vigente, los presupuestos que la usaban quedan desactualizados. Hasta que
 -- exista C8, no hay presupuestos que tocar.
 CREATE OR REPLACE FUNCTION public.mm__canje_al_reemplazar(p_canje UUID, p_version INTEGER) RETURNS VOID
@@ -395,7 +426,7 @@ DECLARE
   v_marca TEXT := public.mm__marca(p_negocio);
 BEGIN
   PERFORM public.mm__entrada(p_secreto, false);
-  u := public.mm__actor(p_actor, false);
+  u := public.mm__actor(p_actor, true);
   IF v_marca IS NULL THEN RETURN public.mm__error(400, 'DATOS_INVALIDOS', 'Ese negocio no existe.'); END IF;
   IF NOT v_marca = ANY (u.marcas) THEN RETURN public.mm__error(403, 'MARCA_INCORRECTA', 'No trabajás con esa marca.'); END IF;
   SELECT * INTO cfg FROM public.canje_configuracion WHERE marca = v_marca;
@@ -410,14 +441,14 @@ END $$;
 CREATE OR REPLACE FUNCTION public.canje_configuracion_cambiar(p_marca TEXT, p_umbral INTEGER, p_dias INTEGER, p_version_base INTEGER) RETURNS INTEGER
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
-  v_email TEXT := lower(btrim(COALESCE(auth.jwt() ->> 'email', '')));
+  yo public.comercial_usuarios;
+  v_email TEXT;
   cfg public.canje_configuracion;
   v_nueva INTEGER;
 BEGIN
-  IF public.is_authorized_user() IS NOT TRUE OR NOT EXISTS (
-       SELECT 1 FROM public.comercial_usuarios WHERE auth_email = v_email AND activo AND rol = 'admin' AND p_marca = ANY (marcas)) THEN
-    RAISE EXCEPTION 'NO_AUTORIZADO';
-  END IF;
+  -- El admin, por el id de su cuenta y bloqueado hasta el final (una baja simultánea espera; una confirmada antes, frena).
+  yo := public.mm__admin_web(p_marca);
+  v_email := COALESCE(yo.auth_email, yo.mm_usuario_id);
   IF p_umbral IS NULL OR p_umbral NOT BETWEEN 1 AND 100 OR p_dias IS NULL OR p_dias NOT BETWEEN 1 AND 3650 THEN RAISE EXCEPTION 'DATOS_INVALIDOS'; END IF;
   SELECT * INTO cfg FROM public.canje_configuracion WHERE marca = p_marca FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'RUBRO_NO_HABILITADO'; END IF;
@@ -448,6 +479,7 @@ DECLARE
   cfg public.canje_configuracion;
   c public.canjes; v public.canje_versiones;
   v_ref TEXT := p_cuerpo #>> '{conversacion,ref}';
+  v_dolar NUMERIC;
 BEGIN
   PERFORM public.mm__entrada(p_secreto, true);
   u := public.mm__actor(p_actor, true);
@@ -457,6 +489,10 @@ BEGIN
 
   IF v_marca IS NULL THEN RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(400, 'DATOS_INVALIDOS', 'Ese negocio no existe.')); END IF;
   IF NOT v_marca = ANY (u.marcas) THEN RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(403, 'MARCA_INCORRECTA', 'No trabajás con esa marca.')); END IF;
+  -- La configuración vigente, bloqueada para compartir: un cambio simultáneo espera (y la revalidación ve este canje).
+  -- Va ANTES de tocar la conversación: una marca sin Plan Canje no registra nada.
+  SELECT * INTO cfg FROM public.canje_configuracion WHERE marca = v_marca FOR SHARE;
+  IF NOT FOUND THEN RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(400, 'RUBRO_NO_HABILITADO', 'Por ahora, el Plan Canje es solo de iPhone Mood.')); END IF;
   IF jsonb_typeof(p_cuerpo) IS DISTINCT FROM 'object' THEN RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(400, 'DATOS_INVALIDOS', 'Faltan datos.')); END IF;
   r := public.mm__canje_validar(p_cuerpo, ARRAY['conversacion', 'equipo', 'valor', 'moneda', 'observaciones']);
   IF r IS NOT NULL THEN RETURN public.mm__operacion_terminar(u, p_operacion_id, r); END IF;
@@ -469,12 +505,13 @@ BEGIN
     RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(CASE WHEN v_err = 'MARCA_INCORRECTA' THEN 403 ELSE 400 END, v_err,
       CASE WHEN v_err = 'MARCA_INCORRECTA' THEN 'Ese chat es de otra marca.' ELSE 'Ese chat no existe.' END));
   END IF;
-  -- La configuración vigente, bloqueada para compartir: un cambio simultáneo espera (y la revalidación ve este canje).
-  SELECT * INTO cfg FROM public.canje_configuracion WHERE marca = v_marca FOR SHARE;
-  IF NOT FOUND THEN RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(400, 'RUBRO_NO_HABILITADO', 'Por ahora, el Plan Canje es solo de iPhone Mood.')); END IF;
+  v_dolar := public.mm__ref_blue();
+  IF v_dolar IS NULL THEN
+    RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(503, 'NO_DISPONIBLE', 'Falta la cotización del dólar en el CRM: no se guardó nada. Volvé a confirmar cuando esté cargada.'));
+  END IF;
 
   INSERT INTO public.canjes (marca, conversacion_ref, vendedor_id, version_actual) VALUES (v_marca, v_ref, u.id, 1) RETURNING * INTO c;
-  v := public.mm__canje_nueva_version(c, 1, p_cuerpo, public.mm__canje_evaluar(p_cuerpo, cfg, public.mm__ref_blue()), '', u);
+  v := public.mm__canje_nueva_version(c, 1, p_cuerpo, public.mm__canje_evaluar(p_cuerpo, cfg, v_dolar), '', u);
   RETURN public.mm__operacion_terminar(u, p_operacion_id, jsonb_build_object('status', 200, 'cuerpo', jsonb_build_object('ok', true, 'canje', public.mm__canje_publico(c, v))),
                                        'canje', c.id::text, c.conversacion_ref);
 END $$;
@@ -490,6 +527,7 @@ DECLARE
   cfg public.canje_configuracion;
   c public.canjes; v public.canje_versiones;
   v_motivo TEXT := btrim(COALESCE(p_cuerpo ->> 'motivo', ''));
+  v_dolar NUMERIC;
 BEGIN
   PERFORM public.mm__entrada(p_secreto, true);
   u := public.mm__actor(p_actor, true);
@@ -517,12 +555,16 @@ BEGIN
   END IF;
   SELECT * INTO cfg FROM public.canje_configuracion WHERE marca = v_marca FOR SHARE;
   IF NOT FOUND THEN RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(400, 'RUBRO_NO_HABILITADO', 'Por ahora, el Plan Canje es solo de iPhone Mood.')); END IF;
+  v_dolar := public.mm__ref_blue();
+  IF v_dolar IS NULL THEN
+    RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(503, 'NO_DISPONIBLE', 'Falta la cotización del dólar en el CRM: no se guardó nada. Volvé a confirmar cuando esté cargada.'));
+  END IF;
 
   -- La versión anterior pierde su autorización (pedida o aprobada) y los presupuestos que la usaban quedan desactualizados.
   UPDATE public.autorizaciones SET estado = 'anulada', anulada_motivo = 'versión nueva del canje'
    WHERE objeto_tipo = 'canje' AND objeto_id = c.id AND objeto_version = c.version_actual AND estado IN ('pedida', 'aprobada');
   PERFORM public.mm__canje_al_reemplazar(c.id, c.version_actual);
-  v := public.mm__canje_nueva_version(c, c.version_actual + 1, p_cuerpo, public.mm__canje_evaluar(p_cuerpo, cfg, public.mm__ref_blue()), v_motivo, u);
+  v := public.mm__canje_nueva_version(c, c.version_actual + 1, p_cuerpo, public.mm__canje_evaluar(p_cuerpo, cfg, v_dolar), v_motivo, u);
   UPDATE public.canjes SET version_actual = v.version WHERE id = c.id RETURNING * INTO c;
   RETURN public.mm__operacion_terminar(u, p_operacion_id, jsonb_build_object('status', 200, 'cuerpo', jsonb_build_object('ok', true, 'canje', public.mm__canje_publico(c, v))),
                                        'canje', c.id::text, c.conversacion_ref);
@@ -538,7 +580,7 @@ DECLARE
   v_lista JSONB;
 BEGIN
   PERFORM public.mm__entrada(p_secreto, false);
-  u := public.mm__actor(p_actor, false);
+  u := public.mm__actor(p_actor, true);
   IF v_marca IS NULL OR p_conversacion_ref IS NULL OR p_conversacion_ref !~ '^c1_[0-9a-f]{64}$' THEN
     RETURN public.mm__error(400, 'DATOS_INVALIDOS', 'Ese chat no existe.');
   END IF;
@@ -553,6 +595,8 @@ END $$;
 REVOKE ALL ON FUNCTION public.mm_canje__no_borrar()                                  FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm_canje__version_fija()                               FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__ref_blue()                                         FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.mm__ventas_usadas(TEXT, TEXT)                          FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.mm__objeto_visible(public.comercial_usuarios, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__canje_validar(JSONB, TEXT[])                       FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__canje_evaluar(JSONB, public.canje_configuracion, NUMERIC) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__canje_nueva_version(public.canjes, INTEGER, JSONB, JSONB, TEXT, public.comercial_usuarios) FROM PUBLIC, anon, authenticated;
@@ -586,12 +630,13 @@ SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
                           WHERE has_table_privilege(r, 'public.' || t, 'SELECT') OR has_table_privilege(r, 'public.' || t, 'INSERT')
                              OR has_table_privilege(r, 'public.' || t, 'UPDATE') OR has_table_privilege(r, 'public.' || t, 'DELETE'))
   UNION ALL SELECT '45.4', 'Las 4 funciones de entrada las ejecuta solo anon; el cambio de configuración solo authenticated; los ayudantes nadie',
-         has_function_privilege('anon', 'public.mm_canje_registrar(text, jsonb, uuid, text, jsonb)', 'EXECUTE')
-         AND NOT has_function_privilege('authenticated', 'public.mm_canje_registrar(text, jsonb, uuid, text, jsonb)', 'EXECUTE')
+         NOT EXISTS (SELECT 1 FROM unnest(ARRAY['public.mm_configuracion_canje(text, jsonb, text)', 'public.mm_canje_registrar(text, jsonb, uuid, text, jsonb)',
+                                                'public.mm_canje_revalorar(text, jsonb, uuid, text, uuid, jsonb)', 'public.mm_canjes_listar(text, jsonb, text, text)']) f
+                      WHERE NOT has_function_privilege('anon', f::regprocedure, 'EXECUTE') OR has_function_privilege('authenticated', f::regprocedure, 'EXECUTE')
+                         OR EXISTS (SELECT 1 FROM pg_proc p, aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a WHERE p.oid = f::regprocedure AND a.grantee = 0))
          AND has_function_privilege('authenticated', 'public.canje_configuracion_cambiar(text, integer, integer, integer)', 'EXECUTE')
          AND NOT has_function_privilege('anon', 'public.canje_configuracion_cambiar(text, integer, integer, integer)', 'EXECUTE')
          AND NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace, unnest(ARRAY['anon', 'authenticated']) r
                           WHERE n.nspname = 'public' AND (p.proname LIKE 'mm\_\_%' OR p.proname LIKE 'mm\_canje\_\_%') AND has_function_privilege(r, p.oid, 'EXECUTE'))
-  UNION ALL SELECT '45.5', 'Hay cotización ref_blue positiva (sin ella, el canje contesta NO_DISPONIBLE)',
-         EXISTS (SELECT 1 FROM public.configuracion WHERE clave = 'ref_blue' AND btrim(valor) ~ '^[0-9]+(\.[0-9]+)?$' AND btrim(valor)::NUMERIC > 0)
+  UNION ALL SELECT '45.5', 'Hay cotización ref_blue positiva (sin ella, el canje contesta NO_DISPONIBLE)', public.mm__ref_blue() IS NOT NULL
 ) c ORDER BY id;

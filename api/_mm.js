@@ -36,7 +36,8 @@ const RUTAS = [
   { metodo: 'GET', patron: /^identidad$/, fn: 'mm_identidad', escritura: false, nombre: 'identidad', args: () => ({}) },
   {
     metodo: 'POST', patron: /^operaciones\/([^/]+)\/reconciliar$/, fn: 'mm_operacion_reconciliar', escritura: true, nombre: 'operaciones/:id/reconciliar',
-    args: (m) => { if (!UUID.test(m[1])) throw new ErrorPedido('SIN_OPERACION'); return { p_operacion_id: m[1].toLowerCase() }; },
+    // La marca declarada viaja: la base la controla antes de registrar un descarte y contra la fila existente.
+    args: (m, b) => { if (!UUID.test(m[1])) throw new ErrorPedido('SIN_OPERACION'); return { p_operacion_id: m[1].toLowerCase(), p_negocio: texto(b && b.negocio) }; },
     operacion: (m) => (UUID.test(m[1]) ? m[1].toLowerCase() : null),
   },
   // Plan Canje (script 45): configuración vigente, alta, cambio (versión nueva) y lista por conversación.
@@ -64,12 +65,10 @@ function escritura(b) {
 }
 
 // Códigos que la base tira ANTES de registrar una operación (no hay nada que guardar) → estado HTTP. Todo lo demás lo devuelve la
-// base con su propio estado ({ status, cuerpo }).
-// NO_DISPONIBLE (por ejemplo, falta la cotización ref_blue) se tira como error: la transacción se deshizo entera y la
-// operación no quedó registrada (reconciliar dirá no_existe).
+// base con su propio estado ({ status, cuerpo }), ya guardado (también la falta de cotización: 503 NO_DISPONIBLE definitivo).
 const EXCEPCIONES = {
   ACTOR_DESCONOCIDO: 403, NO_AUTORIZADO: 403, CAMPO_NO_PERMITIDO: 400, DATOS_INVALIDOS: 400, SIN_OPERACION: 400, METODO_NO_PERMITIDO: 405,
-  NO_DISPONIBLE: 503, NO_EXISTE: 404,
+  NO_EXISTE: 404,
 };
 const TEXTOS = {
   ACTOR_DESCONOCIDO: 'Ese usuario no está dado de alta en el CRM.', NO_AUTORIZADO: 'No tenés permiso para esto.',
@@ -105,12 +104,26 @@ function claveValida(recibida) {
 // El proyecto de Supabase de PRODUCCIÓN. Un entorno que no sea "produccion" nunca habla con esa base (si a un CRM de pruebas le
 // faltara SUPABASE_URL, _catalogo.js caería a la de producción: acá se corta).
 const REF_PRODUCCION = 'oqvmiozafgogfcclwseu';
+const LOCAL = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+// ¿A dónde se le manda el secreto? Se valida protocolo y destino ANTES de mandar nada (revisión de Codex, ronda 16):
+//   · produccion: exactamente https://<ref de producción>.supabase.co;
+//   · cualquier otro entorno: https://<otro ref>.supabase.co (nunca un alias o dominio propio, que podría apuntar a producción),
+//     o http/https a esta misma computadora (las pruebas locales).
+function destinoValido(e) {
+  let u;
+  try { u = new URL(String(SUPABASE_URL)); } catch { return false; }
+  if (u.username || u.password || (u.pathname !== '/' && u.pathname !== '') || u.search || u.hash) return false;
+  const supabase = u.protocol === 'https:' && !u.port && /^[a-z0-9]{20}\.supabase\.co$/.test(u.hostname);
+  if (e === 'produccion') return supabase && u.hostname === `${REF_PRODUCCION}.supabase.co`;
+  if (LOCAL.has(u.hostname)) return u.protocol === 'http:' || u.protocol === 'https:';
+  return supabase && !u.hostname.startsWith(`${REF_PRODUCCION}.`);
+}
 
 function configurado() {
   const e = entorno();
   if (!e || !process.env[`MM_KEY_${e.toUpperCase()}`] || !process.env.MM_RPC_SECRET || !SUPABASE_URL || !SUPABASE_ANON) return false;
-  if (e !== 'produccion' && String(SUPABASE_URL).includes(REF_PRODUCCION)) return false;
-  return true;
+  return destinoValido(e);
 }
 
 // La ruta llega por la reescritura (?ruta=…); si no, se toma del camino original /api/mm/…
@@ -187,13 +200,13 @@ module.exports = async function handler(req, res) {
   if (!def) { error(res, 404, 'NO_DISPONIBLE', 'Esa función no está disponible.'); return; }
   if (def === 'otro-metodo') { res.setHeader('Allow', RUTAS.filter((r) => ruta.match(r.patron)).map((r) => r.metodo).join(', ')); error(res, 405, 'METODO_NO_PERMITIDO', TEXTOS.METODO_NO_PERMITIDO); return; }
 
+  // Primero el cuerpo y el id de la operación: todo rechazo de una escritura lo lleva cuando ya se conoce.
   const actorTxt = (req.headers || {})['x-mm-actor'];
-  if (typeof actorTxt !== 'string' || !ACTOR.test(actorTxt)) { error(res, 403, 'ACTOR_DESCONOCIDO', TEXTOS.ACTOR_DESCONOCIDO); return; }
-
   let parametros, operacionId = null;
   try {
     const cuerpo = cuerpoDe(req);
     operacionId = def.operacion ? def.operacion(m, cuerpo) : null;
+    if (typeof actorTxt !== 'string' || !ACTOR.test(actorTxt)) throw new ErrorPedido('ACTOR_DESCONOCIDO');
     parametros = { p_actor: { mm_usuario_id: actorTxt }, ...def.args(m, cuerpo, req.query || {}) };
   } catch (e) {
     if (e instanceof ErrorPedido) { error(res, EXCEPCIONES[e.codigo] || 400, e.codigo, TEXTOS[e.codigo] || TEXTOS.DATOS_INVALIDOS, operacionId); return; }
@@ -210,6 +223,12 @@ module.exports = async function handler(req, res) {
     return;
   }
 
+  // Una escritura: la respuesta tiene que ser de ESTA operación (la base siempre la incluye). Si no, no se sabe qué pasó.
+  if (r.ok && respuestaValida(r.json) && def.escritura && r.json.cuerpo.operacionId !== operacionId) {
+    console.error(`mm: ${metodo} ${def.nombre}: la base contestó sin la operación pedida`);
+    error(res, 502, 'INCIERTO', 'No se sabe si quedó: comprobalo antes de repetir.', operacionId);
+    return;
+  }
   if (r.ok && respuestaValida(r.json)) {
     console.log(`mm: ${metodo} ${def.nombre}: ${r.json.status}`);
     responder(res, r.json.status, r.json.cuerpo);

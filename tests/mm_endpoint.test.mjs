@@ -13,7 +13,7 @@ process.env.MM_ENTORNO = 'pruebas';
 process.env.MM_KEY_PRUEBAS = 'clave-de-mood-manager-PRUEBAS-0001-abcdef';
 process.env.MM_KEY_PRODUCCION = 'clave-de-mood-manager-PRODUCCION-0002-abcdef';
 process.env.MM_RPC_SECRET = 'secreto-rpc-mm-de-prueba-0003-abcdefabcdefabcdef';
-process.env.SUPABASE_URL = 'https://proyecto-de-pruebas.supabase.invalid';
+process.env.SUPABASE_URL = 'https://abcdefghijpruebas123.supabase.co';
 process.env.SUPABASE_ANON_KEY = 'anon-de-prueba';
 
 const require = createRequire(import.meta.url);
@@ -88,8 +88,36 @@ console.log('\n══ Entrada de Mood Manager al CRM (api/_mm.js) ══\n');
   const res = { code: 0, headers: {}, status(c) { this.code = c; return this; }, setHeader() {}, json(b) { this.body = b; } };
   await mmProd({ method: 'POST', headers: { 'x-mm-key': process.env.MM_KEY_PRUEBAS, 'x-mm-actor': ACTOR, 'x-forwarded-for': '7.7.7.7' }, query: { ruta: `operaciones/${OP}/reconciliar` }, body: {} }, res);
   check('2 Un CRM de PRUEBAS que apunta a la base de PRODUCCIÓN se niega a arrancar (NO_CONFIGURADO, sin llamar a nada)', res.code === 500 && res.body.codigo === 'NO_CONFIGURADO' && llamadas.length === 0, JSON.stringify(res.body));
+  // Protocolo y destino (revisión de Codex, ronda 16): el secreto solo viaja a un proyecto de Supabase que no sea el real, o a esta computadora.
+  const probar = async (url, entornoProbado = 'pruebas') => {
+    delete require.cache[ruta]; delete require.cache[rutaCat];
+    process.env.SUPABASE_URL = url; process.env.MM_ENTORNO = entornoProbado;
+    if (entornoProbado === 'produccion') process.env.MM_KEY_PRODUCCION = process.env.MM_KEY_PRUEBAS;
+    const r = { code: 0, headers: {}, status(c) { this.code = c; return this; }, setHeader() {}, json(b) { this.body = b; } };
+    await require(ruta)({ method: 'POST', headers: { 'x-mm-key': process.env.MM_KEY_PRUEBAS, 'x-mm-actor': ACTOR, 'x-forwarded-for': '7.7.7.8' }, query: { ruta: `operaciones/${OP}/reconciliar` }, body: { negocio: 'im' } }, r);
+    delete process.env.MM_KEY_PRODUCCION; process.env.MM_ENTORNO = 'pruebas';
+    return r.code === 500 && r.body.codigo === 'NO_CONFIGURADO' ? 'cerrado' : 'abierto';
+  };
+  const casos = [
+    ['http://abcdefghijpruebas123.supabase.co', 'cerrado'],            // sin TLS
+    ['https://crm.iphonemood.com.ar', 'cerrado'],                       // un dominio propio podría apuntar a producción
+    ['https://abcdefghijpruebas123.supabase.co.otro.com', 'cerrado'],
+    ['https://usuario:clave@abcdefghijpruebas123.supabase.co', 'cerrado'],
+    ['https://abcdefghijpruebas123.supabase.co/otra/ruta', 'cerrado'],
+    ['https://abcdefghijpruebas123.supabase.co:8443', 'cerrado'],
+    ['https://OQVMIOZAFGOGFCCLWSEU.supabase.co', 'cerrado'],
+    ['no es una url', 'cerrado'],
+    ['http://127.0.0.1:54321', 'abierto'],                              // las pruebas locales
+    ['https://abcdefghijpruebas123.supabase.co', 'abierto'],
+  ];
+  const mal = [];
+  for (const [url, esperado] of casos) { llamadas.length = 0; const r = await probar(url); if (r !== esperado || (esperado === 'cerrado' && llamadas.length)) mal.push(`${url} → ${r}`); }
+  check('2 Solo https://<proyecto>.supabase.co de un proyecto que no sea el real, o esta computadora; todo lo demás no arranca (sin llamar a nada)', mal.length === 0, mal.join(' | '));
+  check('2 El CRM de PRODUCCIÓN solo habla con su propio proyecto', await probar('https://abcdefghijpruebas123.supabase.co', 'produccion') === 'cerrado'
+    && await probar('https://oqvmiozafgogfcclwseu.supabase.co', 'produccion') === 'abierto');
+  llamadas.length = 0;
   delete require.cache[ruta]; delete require.cache[rutaCat];
-  process.env.SUPABASE_URL = 'https://proyecto-de-pruebas.supabase.invalid';
+  process.env.SUPABASE_URL = 'https://abcdefghijpruebas123.supabase.co';
   require(ruta);
 }
 
@@ -117,7 +145,7 @@ console.log('\n══ Entrada de Mood Manager al CRM (api/_mm.js) ══\n');
   reset();
   const r = await pedir();
   const l = llamadas[0];
-  check('4 Por POST a /rest/v1/rpc/mm_operacion_reconciliar del proyecto configurado, con la clave pública', l.method === 'POST' && l.url === 'https://proyecto-de-pruebas.supabase.invalid/rest/v1/rpc/mm_operacion_reconciliar' && l.headers.apikey === 'anon-de-prueba');
+  check('4 Por POST a /rest/v1/rpc/mm_operacion_reconciliar del proyecto configurado, con la clave pública', l.method === 'POST' && l.url === 'https://abcdefghijpruebas123.supabase.co/rest/v1/rpc/mm_operacion_reconciliar' && l.headers.apikey === 'anon-de-prueba');
   check('4 Con el secreto de la base, el actor y el id en minúsculas; sin seguir redirecciones', l.body.p_secreto === process.env.MM_RPC_SECRET && l.body.p_operacion_id === OP && l.redirect === 'error');
   check('4 Devuelve EXACTAMENTE el estado y el cuerpo que decidió la base, con Cache-Control: no-store', r.code === 200 && JSON.stringify(r.body) === JSON.stringify({ ok: true, operacionId: OP, estado: 'hecha' }) && r.headers['cache-control'] === 'no-store');
   reset();
@@ -151,6 +179,15 @@ console.log('\n══ Entrada de Mood Manager al CRM (api/_mm.js) ══\n');
   reset(); respuestaBase = { status: 200, json: { status: 200, cuerpo: { ok: false, codigo: 'X' } } };
   const contradice = await pedir();
   check('5 Una respuesta de la base que se contradice (200 con ok:false) también es INCIERTO, nunca un éxito', contradice.code === 502 && contradice.body.codigo === 'INCIERTO');
+  const otros = [];
+  for (const cuerpo of [{ ok: true, estado: 'hecha' }, { ok: true, operacionId: '00000000-0000-4000-8000-000000000000', estado: 'hecha' }]) {
+    for (const st of [200, 409]) {
+      reset(); respuestaBase = { status: 200, json: { status: st, cuerpo: st === 200 ? cuerpo : { ok: false, codigo: 'OPERACION_CAMBIADA', error: 'x', operacionId: cuerpo.operacionId } } };
+      const r = await pedir();
+      if (!(r.code === 502 && r.body.codigo === 'INCIERTO' && r.body.operacionId === OP)) otros.push(`${st}:${JSON.stringify(r.body)}`);
+    }
+  }
+  check('5 Una respuesta de ESCRITURA (éxito o rechazo) sin el operacionId pedido, o con otro: 502 INCIERTO con el id pedido', otros.length === 0, otros.join(' | '));
   reset(); falloRed = 'AbortError';
   const tiempo = await pedir();
   reset(); falloRed = 'TypeError';

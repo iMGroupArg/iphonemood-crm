@@ -35,7 +35,7 @@ const require = createRequire(import.meta.url);
 const mm = require(path.join(AQUI, '../../api/_mm.js'));
 
 let ip = 0;
-async function pedir(metodo, ruta, { actor = ACTORES.lautaro.mm, cuerpo = {}, clave = process.env.MM_KEY_PRUEBAS, query = {} } = {}) {
+async function pedir(metodo, ruta, { actor = ACTORES.lautaro.mm, cuerpo = { negocio: 'im' }, clave = process.env.MM_KEY_PRUEBAS, query = {} } = {}) {
   const res = { code: 0, headers: {}, body: null, status(c) { this.code = c; return this; }, setHeader(k, v) { this.headers[k.toLowerCase()] = v; }, json(b) { this.body = b; } };
   await mm({ method: metodo, headers: { 'x-mm-key': clave, 'x-mm-actor': actor, 'x-forwarded-for': `10.9.0.${++ip % 250}` }, query: { ...query, ruta }, body: cuerpo }, res);
   return res;
@@ -51,8 +51,14 @@ try {
   const op = crypto.randomUUID();
   const c1 = await pedir('POST', `operaciones/${op}/reconciliar`);
   check('Reconciliar por la entrada real: 200 no_existe con su operacionId', c1.code === 200 && c1.body.estado === 'no_existe' && c1.body.operacionId === op, JSON.stringify(c1.body));
-  const fila = (await db.query(`SELECT estado FROM public.mm_operaciones WHERE operacion_id = $1`, [op])).rows[0];
-  check('… y el id quedó descartado de verdad en la base (durable)', fila && fila.estado === 'descartada');
+  const fila = (await db.query(`SELECT estado, marca FROM public.mm_operaciones WHERE operacion_id = $1`, [op])).rows[0];
+  check('… y el id quedó descartado de verdad en la base (durable), con su marca', fila && fila.estado === 'descartada' && fila.marca === 'im');
+  const sinNegocio = await pedir('POST', `operaciones/${crypto.randomUUID()}/reconciliar`, { cuerpo: {} });
+  check('Reconciliar sin decir el negocio: 400 DATOS_INVALIDOS (la base no registra nada)', sinNegocio.code === 400 && sinNegocio.body.codigo === 'DATOS_INVALIDOS', JSON.stringify(sinNegocio.body));
+  const otraMarca = await pedir('POST', `operaciones/${crypto.randomUUID()}/reconciliar`, { cuerpo: { negocio: 'parfum' } });
+  check('Reconciliar en una marca que el vendedor no tiene: 403 MARCA_INCORRECTA', otraMarca.code === 403 && otraMarca.body.codigo === 'MARCA_INCORRECTA', JSON.stringify(otraMarca.body));
+  const sinActor = await pedir('POST', 'canjes', { actor: 'no-es-un-actor', cuerpo: { negocio: 'im', operacionId: op } });
+  check('Un rechazo propio de la entrada (actor inválido) en una escritura lleva el operacionId', sinActor.code === 403 && sinActor.body.codigo === 'ACTOR_DESCONOCIDO' && sinActor.body.operacionId === op, JSON.stringify(sinActor.body));
   await db.query(`UPDATE public.comercial_usuarios SET activo = false, actualizado_por = 'prueba' WHERE mm_usuario_id = $1`, [ACTORES.lautaro.mm]);
   const baja = await pedir('POST', `operaciones/${crypto.randomUUID()}/reconciliar`);
   check('Un usuario dado de baja en el CRM: 403 NO_AUTORIZADO aunque Mood Manager todavía lo tenga activo', baja.code === 403 && baja.body.codigo === 'NO_AUTORIZADO');
@@ -83,12 +89,18 @@ try {
   check('Lista del chat por la entrada real: el canje en su versión vigente', lista.code === 200 && lista.body.canjes.length === 1 && lista.body.canjes[0].version === 2 && lista.body.canjes[0].valor === 360, JSON.stringify(lista.body));
   const rec = await pedir('POST', `operaciones/${opA}/reconciliar`);
   check('Reconciliar el alta: hecha', rec.code === 200 && rec.body.estado === 'hecha');
+  const recAngel = await pedir('POST', `operaciones/${opA}/reconciliar`, { actor: ACTORES.angel.mm, cuerpo: { negocio: 'parfum' } });
+  check('La operación de otro actor no se ve (es otro registro): Angel desde iM Parfum recibe no_existe de SU id, nunca el de Lautaro', recAngel.code === 200 && recAngel.body.estado === 'no_existe', JSON.stringify(recAngel.body));
   await db.query(`DELETE FROM public.configuracion WHERE clave = 'ref_blue'`);
   const opSin = crypto.randomUUID();
   const sinDolar = await pedir('POST', 'canjes', { cuerpo: { ...alta, operacionId: opSin } });
   check('Sin cotización en el CRM: 503 NO_DISPONIBLE con el operacionId, y no se hizo nada', sinDolar.code === 503 && sinDolar.body.codigo === 'NO_DISPONIBLE' && sinDolar.body.operacionId === opSin
     && (await db.query('SELECT count(*)::int n FROM public.canjes')).rows[0].n === 1, JSON.stringify(sinDolar.body));
-  check('… y reconciliarla dice no_existe (la transacción se deshizo entera)', (await pedir('POST', `operaciones/${opSin}/reconciliar`)).body.estado === 'no_existe');
+  check('… el rechazo quedó guardado: reconciliarla dice hecha', (await pedir('POST', `operaciones/${opSin}/reconciliar`)).body.estado === 'hecha');
+  await db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', '1500')`);
+  const tarde = await pedir('POST', 'canjes', { cuerpo: { ...alta, operacionId: opSin } });
+  check('… y el mismo pedido repetido con la cotización ya cargada devuelve el mismo 503, sin crear el canje', tarde.code === 503 && tarde.body.codigo === 'NO_DISPONIBLE'
+    && (await db.query('SELECT count(*)::int n FROM public.canjes')).rows[0].n === 1, JSON.stringify(tarde.body));
   check('Todos los pedidos a la base fueron POST a /rest/v1/rpc/mm_* (ninguno GET, ninguno a otra cosa)', pgrst.pedidos.length > 0 && pgrst.pedidos.every((p) => p.metodo === 'POST' && /^\/rest\/v1\/rpc\/mm_/.test(p.url)), JSON.stringify(pgrst.pedidos));
 } finally {
   await pgrst.cerrar();

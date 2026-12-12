@@ -2,9 +2,26 @@
 // REALES de db/pendientes en el orden de corrida y una escritura DE PRUEBA que usa los ayudantes de C4 exactamente como lo
 // hacen las escrituras comerciales (identificar al actor → admitir la operación → efecto → terminar, todo en una transacción).
 import crypto from 'node:crypto';
-import { SQL, ESQUEMA_MINIMO } from './base_meli.mjs';
+import { SQL, ESQUEMA_MINIMO as ESQUEMA_BASE } from './base_meli.mjs';
 
-export { SQL, ESQUEMA_MINIMO };
+// Cuentas del CRM web (Supabase Auth) inventadas: el vínculo comercial es por su id (sub del JWT), no por el correo.
+export const subDe = (email) => { const h = crypto.createHash('md5').update(String(email)).digest('hex'); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`; };
+const CUENTAS_WEB = ['angel@prueba.invalid', 'franco@prueba.invalid', 'empleado@prueba.invalid'];
+export const ESQUEMA_MINIMO = ESQUEMA_BASE + `
+    CREATE TABLE IF NOT EXISTS auth.users (id UUID PRIMARY KEY, email TEXT UNIQUE);
+    INSERT INTO auth.users (id, email) VALUES ${CUENTAS_WEB.map((e) => `('${subDe(e)}', '${e}')`).join(', ')};
+`;
+export { SQL };
+
+// Como el CRM web: el JWT trae el correo Y el id de la cuenta (sub). `sub` se puede forzar (cuenta reemplazada).
+export const comoWeb = async (db, rol, email, fn, sub = email ? subDe(email) : null) => {
+  await db.query(`SELECT set_config('request.jwt.claims', $1, false)`, [email ? JSON.stringify({ email, sub }) : '{}']);
+  await db.query(`SET ROLE ${rol}`);
+  try { return await fn(); } finally {
+    await db.query('RESET ROLE');
+    await db.query(`SELECT set_config('request.jwt.claims', '{}', false)`);
+  }
+};
 export const SECRETO_MM = 'secreto-de-prueba-de-mood-manager-0123456789abcdef';
 export const hashMm = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
@@ -39,8 +56,7 @@ export const ESCRITURA_DE_PRUEBA = `
       RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(409, 'CANJE_CAMBIADO', 'rechazo definitivo de prueba'));
     END IF;
     INSERT INTO public.prueba_efectos (operacion, valor) VALUES (p_operacion_id, p_cuerpo ->> 'v') RETURNING id INTO v_id;
-    RETURN public.mm__operacion_terminar(u, p_operacion_id, jsonb_build_object('status', 200, 'cuerpo', jsonb_build_object('ok', true, 'efecto', v_id)),
-                                         'prueba', v_id::text, NULL);
+    RETURN public.mm__operacion_terminar(u, p_operacion_id, jsonb_build_object('status', 200, 'cuerpo', jsonb_build_object('ok', true, 'efecto', v_id)));
   END $f$;
   REVOKE ALL ON FUNCTION public.prueba_escribir(TEXT, JSONB, UUID, TEXT, JSONB, TEXT, NUMERIC, NUMERIC, BOOLEAN, BOOLEAN) FROM PUBLIC, authenticated;
   GRANT EXECUTE ON FUNCTION public.prueba_escribir(TEXT, JSONB, UUID, TEXT, JSONB, TEXT, NUMERIC, NUMERIC, BOOLEAN, BOOLEAN) TO anon;
@@ -50,7 +66,7 @@ export const ESCRITURA_DE_PRUEBA = `
 // Carga inicial de prueba (lo que en producción hace Franco fila por fila desde el SQL Editor).
 export async function cargarActores(q) {
   for (const a of Object.values(ACTORES)) {
-    await q(`INSERT INTO public.comercial_usuarios (mm_usuario_id, nombre, auth_email, rol, marcas, creado_por, actualizado_por)
-             VALUES ($1,$2,$3,$4,$5,'carga inicial','carga inicial') ON CONFLICT (mm_usuario_id) DO NOTHING`, [a.mm, a.nombre, a.email, a.rol, a.marcas]);
+    await q(`INSERT INTO public.comercial_usuarios (mm_usuario_id, nombre, auth_user_id, auth_email, rol, marcas, creado_por, actualizado_por)
+             VALUES ($1,$2,$3,$4,$5,$6,'carga inicial','carga inicial') ON CONFLICT (mm_usuario_id) DO NOTHING`, [a.mm, a.nombre, a.email ? subDe(a.email) : null, a.email, a.rol, a.marcas]);
   }
 }

@@ -16,7 +16,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { SQL, ESQUEMA_MINIMO, SECRETO_MM, hashMm, actor, ESCRITURA_DE_PRUEBA, cargarActores } from './lib/base_mm.mjs';
+import { SQL, ESQUEMA_MINIMO, SECRETO_MM, hashMm, actor, ESCRITURA_DE_PRUEBA, cargarActores, subDe } from './lib/base_mm.mjs';
 
 let ok = 0, fail = 0;
 const check = (n, cond, det = '') => { cond ? ok++ : fail++; console.log(`${cond ? '  ok  ' : ' FALLA'} │ ${n}${cond ? '' : '  → ' + det}`); };
@@ -62,7 +62,7 @@ const comoAnon = async (c, sql, p) => {
 };
 const escribir = (c, op, o = {}) => comoAnon(c, `SELECT public.prueba_escribir($1, $2::jsonb, $3::uuid, 'im', $4::jsonb, 'canje_registrar', $5, $6, $7, false) AS r`,
   [SECRETO_MM, actor(o.quien ?? 'lautaro'), op, JSON.stringify({ v: o.v ?? 'x' }), o.antes ?? 0, o.despues ?? 0, o.rechazar ?? false]);
-const reconciliar = (c, op, quien = 'lautaro') => comoAnon(c, `SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid) AS r`, [SECRETO_MM, actor(quien), op]);
+const reconciliar = (c, op, quien = 'lautaro') => comoAnon(c, `SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid, 'im') AS r`, [SECRETO_MM, actor(quien), op]);
 const sinError = (p) => p.then((r) => ({ ok: true, r }), (e) => ({ ok: false, e: String(e.message || e) }));
 
 // ¿La conexión `pid` está esperando un bloqueo (y no solo durmiendo)?
@@ -125,7 +125,7 @@ try {
     const op = uuid();
     await b.query('BEGIN');
     await b.query(`SET LOCAL ROLE anon`); await b.query(`SELECT set_config('request.method', 'POST', true)`);
-    const rc = (await b.query(`SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid) AS r`, [SECRETO_MM, actor('lautaro'), op])).rows[0].r;
+    const rc = (await b.query(`SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid, 'im') AS r`, [SECRETO_MM, actor('lautaro'), op])).rows[0].r;
     const w = sinError(escribir(a, op));
     const espera = await esperaBloqueo(admin, a.pid);
     await b.query('COMMIT');
@@ -139,12 +139,12 @@ try {
     const op = uuid();
     await b.query('BEGIN');
     await b.query(`SET LOCAL ROLE anon`); await b.query(`SELECT set_config('request.method', 'POST', true)`);
-    await b.query(`SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid) AS r`, [SECRETO_MM, actor('lautaro'), op]);
+    await b.query(`SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid, 'im') AS r`, [SECRETO_MM, actor('lautaro'), op]);
     const w = sinError(escribir(a, op));
-    await esperaBloqueo(admin, a.pid);
+    const espera = await esperaBloqueo(admin, a.pid);
     await b.query('ROLLBACK');
     const rw = await w;
-    check('4 Si la consulta se deshace, la escritura que esperaba reclama el id y hace UN efecto', rw.ok && rw.r.status === 200 && await efectos(op) === 1, JSON.stringify(rw));
+    check('4 Si la consulta se deshace, la escritura que esperaba (bloqueada de verdad) reclama el id y hace UN efecto', espera && rw.ok && rw.r.status === 200 && await efectos(op) === 1, JSON.stringify([espera, rw]));
   }
 
   // ── 5 · Rechazo definitivo con la consulta en el medio ─────────────────────────
@@ -166,7 +166,7 @@ try {
     const w = sinError(escribir(a, op, { despues: 3 }));
     await dormir(400);                                            // A reclamó y duerme
     const c = sinError(reconciliar(b, op));
-    await esperaBloqueo(admin, b.pid);
+    const espera6 = await esperaBloqueo(admin, b.pid);
     // Corte: se para el servidor con la escritura y la consulta colgadas (como un reinicio del CRM).
     await srv.stop();
     const [rw, rc] = await Promise.all([w, c]);
@@ -176,10 +176,17 @@ try {
     const b2 = await arr2.conectar(); conexiones.push(b2);
     a = a2; b = b2;
     const despues = await reconciliar(b, op);
+    // El descarte quedó CONFIRMADO: otro reinicio no lo borra, y la escritura tardía llega después.
+    await srv.stop();
+    const arr3 = await arrancar(dir, arr.port); srv = arr3.srv;
+    admin = await arr3.conectar(); conexiones.push(admin);
+    a = await arr3.conectar(); conexiones.push(a);
+    b = await arr3.conectar(); conexiones.push(b);
     const tardia = await escribir(a, op);
+    check('6 La consulta estaba bloqueada de verdad por la escritura demorada', espera6);
     check('6 El reinicio corta la escritura y la consulta demoradas (ninguna da un resultado falso)', !rw.ok && !rc.ok, JSON.stringify([rw.ok, rc.ok]));
     check('6 Después del reinicio, la consulta dice no_existe (la escritura nunca se confirmó) y hay CERO efectos', despues.cuerpo.estado === 'no_existe' && await efectos(op) === 0, JSON.stringify(despues));
-    check('6 … y el pedido demorado que se reanuda después del reinicio recibe OPERACION_DESCARTADA, sin efectos', tardia.cuerpo.codigo === 'OPERACION_DESCARTADA' && await efectos(op) === 0, JSON.stringify(tardia));
+    check('6 … y el pedido demorado que se reanuda después de OTRO reinicio (descarte confirmado) recibe OPERACION_DESCARTADA, sin efectos', tardia.cuerpo.codigo === 'OPERACION_DESCARTADA' && await efectos(op) === 0, JSON.stringify(tardia));
   }
 
   // ── 7 · Esfuerzo: 4 escrituras + 2 consultas del mismo id a la vez, 40 rondas ────────
@@ -236,9 +243,8 @@ try {
 
   // ── 9 · Cambio de configuración (sin confirmar) contra un alta: el alta ESPERA y usa la versión nueva ──
   {
-    await admin.query(`UPDATE public.comercial_usuarios SET auth_email = 'franco@prueba.invalid', actualizado_por = 'p' WHERE mm_usuario_id = 'U-f000000000000002'`);
     await b.query('BEGIN');
-    await b.query(`SELECT set_config('request.jwt.claims', '{"email":"franco@prueba.invalid"}', true)`);
+    await b.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ email: 'franco@prueba.invalid', sub: subDe('franco@prueba.invalid') })]);
     await b.query('SET LOCAL ROLE authenticated');
     await b.query(`SELECT public.canje_configuracion_cambiar('im', 80, 30, 1)`);
     const w = sinError(registrar(a, uuid(), cuerpoCanje('cfg')));
@@ -260,6 +266,83 @@ try {
     const vs = (await admin.query(`SELECT count(*)::int n FROM public.canje_versiones WHERE canje_id = $1`, [id])).rows[0].n;
     if (oks.length !== 1 || cambiados.length !== 1 || vs !== 2) mal++;
     check('10 Dos cambios simultáneos sobre la versión 1: uno crea la versión 2 y el otro recibe CANJE_CAMBIADO (nunca dos versiones 2)', mal === 0, JSON.stringify(rs.map((x) => x.ok ? x.r.cuerpo.codigo || x.r.status : x.e)));
+  }
+
+  // ── 11 · Barreras deterministas con las escrituras REALES: la transacción de la escritura queda abierta ──
+  // (B escribe sin confirmar; A consulta el mismo id y TIENE que esperar; B confirma → A dice hecha; repetir devuelve lo mismo.)
+  const abierta = async (c, sql, p) => { await c.query('BEGIN'); await c.query('SET LOCAL ROLE anon'); await c.query(`SELECT set_config('request.method', 'POST', true)`); return (await c.query(sql, p)).rows[0].r; };
+  const sqlAlta = `SELECT public.mm_canje_registrar($1, $2::jsonb, $3::uuid, 'im', $4::jsonb) AS r`;
+  const sqlCambio = `SELECT public.mm_canje_revalorar($1, $2::jsonb, $3::uuid, 'im', $4::uuid, $5::jsonb) AS r`;
+  {
+    const base = (await registrar(a, uuid(), cuerpoCanje('barrera'))).cuerpo.canje;
+    const casos = [
+      ['alta', (op) => [sqlAlta, [SECRETO_MM, actor('lautaro'), op, cuerpoCanje('barrera-alta')]], (r) => r.status === 200 && !!r.cuerpo.canje],
+      ['cambio (revalorar)', (op) => [sqlCambio, [SECRETO_MM, actor('lautaro'), op, base.id, JSON.stringify({ versionBase: 1, equipo: JSON.parse(cuerpoCanje('x')).equipo, valor: 280, moneda: 'USD', motivo: 'barrera' })]], (r) => r.status === 200 && r.cuerpo.canje.version === 2],
+      ['rechazo definitivo (DATOS_INVALIDOS)', (op) => [sqlAlta, [SECRETO_MM, actor('lautaro'), op, JSON.stringify({ ...JSON.parse(cuerpoCanje('barrera-mal')), valor: -1 })]], (r) => r.status === 400 && r.cuerpo.codigo === 'DATOS_INVALIDOS'],
+    ];
+    for (const [nombre, armar, esperado] of casos) {
+      const op = uuid(), [sql, p] = armar(op);
+      const rB = await abierta(b, sql, p);
+      const c = sinError(reconciliar(a, op));
+      const espera = await esperaBloqueo(admin, a.pid);
+      await b.query('COMMIT');
+      const rc = await c;
+      const rep = await sinError(comoAnon(a, sql, p));
+      check(`11 ${nombre}: con la escritura sin confirmar la consulta ESPERA; al confirmar dice hecha y repetir devuelve EXACTAMENTE lo guardado`,
+        espera && esperado(rB) && rB.cuerpo.operacionId === op && rc.ok && rc.r.cuerpo.estado === 'hecha' && rep.ok && JSON.stringify(rep.r) === JSON.stringify(rB), JSON.stringify([espera, rB, rc, rep]));
+    }
+    // La escritura real se deshace (se cae la conexión antes de confirmar): la consulta que esperaba descarta y la repetición recibe OPERACION_DESCARTADA.
+    const op = uuid(), [sql, p] = casos[0][1](op);
+    await abierta(b, sql, p);
+    const c = sinError(reconciliar(a, op));
+    const espera = await esperaBloqueo(admin, a.pid);
+    await b.query('ROLLBACK');
+    const rc = await c, rep = await sinError(comoAnon(a, sql, p));
+    check('11 Alta real deshecha: la consulta que esperaba dice no_existe y el reintento del mismo id recibe OPERACION_DESCARTADA (sin canje)',
+      espera && rc.ok && rc.r.cuerpo.estado === 'no_existe' && rep.ok && rep.r.cuerpo.codigo === 'OPERACION_DESCARTADA' && await canjesDe('barrera-alta') === 1, JSON.stringify([rc, rep]));
+  }
+
+  // ── 12 · Bajas y cambios de permiso EN CARRERA (revisión de Codex, ronda 16) ──
+  {
+    // a) Franco (admin) cambia la configuración mientras otra transacción lo pasa a vendedor: espera y, al confirmarse la baja, NO_AUTORIZADO.
+    await b.query('BEGIN');
+    await b.query(`UPDATE public.comercial_usuarios SET rol = 'vendedor', actualizado_por = 'p' WHERE mm_usuario_id = 'U-f000000000000002'`);
+    const ver = (await admin.query(`SELECT version FROM public.canje_configuracion WHERE marca = 'im'`)).rows[0].version;
+    const cambio = sinError((async () => {
+      await a.query('BEGIN');
+      await a.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ email: 'franco@prueba.invalid', sub: subDe('franco@prueba.invalid') })]);
+      await a.query('SET LOCAL ROLE authenticated');
+      try { return (await a.query(`SELECT public.canje_configuracion_cambiar('im', 60, 30, $1) AS r`, [ver])).rows[0].r; } finally { await a.query('ROLLBACK').catch(() => {}); }
+    })());
+    const espera = await esperaBloqueo(admin, a.pid);
+    await b.query('COMMIT');
+    const r = await cambio;
+    const sigue = (await admin.query(`SELECT umbral_porcentaje, version FROM public.canje_configuracion WHERE marca = 'im'`)).rows[0];
+    check('12 Un cambio de configuración durante la baja del admin ESPERA y, confirmada la baja, se rechaza (NO_AUTORIZADO); la configuración no cambia',
+      espera && !r.ok && /NO_AUTORIZADO/.test(r.e) && sigue.version === ver, JSON.stringify([espera, r, sigue]));
+    await admin.query(`UPDATE public.comercial_usuarios SET rol = 'admin', actualizado_por = 'p' WHERE mm_usuario_id = 'U-f000000000000002'`);
+  }
+  {
+    // b) Lautaro lista canjes mientras otra transacción le saca la marca: espera y, confirmada, MARCA_INCORRECTA (no ve nada).
+    await b.query('BEGIN');
+    await b.query(`UPDATE public.comercial_usuarios SET marcas = ARRAY['parfum'], actualizado_por = 'p' WHERE mm_usuario_id = 'U-1000000000000003'`);
+    const l = sinError(comoAnon(a, `SELECT public.mm_canjes_listar($1, $2::jsonb, 'im', $3) AS r`, [SECRETO_MM, actor('lautaro'), refChat('barrera')]));
+    const espera = await esperaBloqueo(admin, a.pid);
+    await b.query('COMMIT');
+    const r = await l;
+    check('12 Una lectura durante la revocación de la marca ESPERA y, confirmada, contesta MARCA_INCORRECTA sin datos', espera && r.ok && r.r.cuerpo.codigo === 'MARCA_INCORRECTA' && !r.r.cuerpo.canjes, JSON.stringify([espera, r]));
+    await admin.query(`UPDATE public.comercial_usuarios SET marcas = ARRAY['im'], actualizado_por = 'p' WHERE mm_usuario_id = 'U-1000000000000003'`);
+  }
+  {
+    // c) Una escritura real durante la desactivación del usuario: espera y, confirmada, no escribe nada.
+    await b.query('BEGIN');
+    await b.query(`UPDATE public.comercial_usuarios SET activo = false, actualizado_por = 'p' WHERE mm_usuario_id = 'U-1000000000000003'`);
+    const w = sinError(registrar(a, uuid(), cuerpoCanje('baja')));
+    const espera = await esperaBloqueo(admin, a.pid);
+    await b.query('COMMIT');
+    const r = await w;
+    check('12 Un alta durante la desactivación del vendedor ESPERA y, confirmada, se rechaza sin crear el canje', espera && !r.ok && /NO_AUTORIZADO/.test(r.e) && await canjesDe('baja') === 0, JSON.stringify([espera, r]));
+    await admin.query(`UPDATE public.comercial_usuarios SET activo = true, actualizado_por = 'p' WHERE mm_usuario_id = 'U-1000000000000003'`);
   }
 
   console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`);

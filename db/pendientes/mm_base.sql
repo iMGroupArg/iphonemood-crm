@@ -57,6 +57,9 @@ BEGIN
   IF to_regclass('public.usuarios_autorizados') IS NULL OR to_regprocedure('public.is_authorized_user()') IS NULL THEN
     RAISE EXCEPTION 'Falta usuarios_autorizados / is_authorized_user() (migración de RLS)';
   END IF;
+  IF to_regclass('auth.users') IS NULL THEN
+    RAISE EXCEPTION 'Falta auth.users (Supabase Auth): el vínculo con el CRM web es por el id de la cuenta';
+  END IF;
 END $$;
 
 -- ── 1 · Secreto del servidor del CRM ─────────────────────────────────────────
@@ -98,6 +101,7 @@ CREATE OR REPLACE FUNCTION public.mm_generar_secreto(p_rotacion BOOLEAN DEFAULT 
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE v_s TEXT := encode(extensions.gen_random_bytes(32), 'hex');
 BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('mm_config_secreto'));
   INSERT INTO public.mm_config (clave, valor) VALUES (CASE WHEN p_rotacion THEN 'rpc_secret_sha256_siguiente' ELSE 'rpc_secret_sha256' END,
                                                       encode(extensions.digest(v_s, 'sha256'), 'hex'))
   ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor, cambiado_en = now();
@@ -108,9 +112,11 @@ CREATE OR REPLACE FUNCTION public.mm_rotacion_terminar() RETURNS VOID
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE v TEXT;
 BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('mm_config_secreto'));
   SELECT valor INTO v FROM public.mm_config WHERE clave = 'rpc_secret_sha256_siguiente';
   IF v IS NULL THEN RAISE EXCEPTION 'No hay una rotación en curso'; END IF;
-  UPDATE public.mm_config SET valor = v, cambiado_en = now() WHERE clave = 'rpc_secret_sha256';
+  INSERT INTO public.mm_config (clave, valor) VALUES ('rpc_secret_sha256', v)
+  ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor, cambiado_en = now();
   DELETE FROM public.mm_config WHERE clave = 'rpc_secret_sha256_siguiente';
 END $$;
 
@@ -121,7 +127,8 @@ CREATE TABLE IF NOT EXISTS public.comercial_usuarios (
   mm_usuario_id   TEXT NOT NULL UNIQUE,              -- el ID interno U-… de Mood Manager (nunca el nombre de usuario)
   nombre          TEXT NOT NULL,                      -- cómo se muestra (vendedor del presupuesto, quién autorizó)
   persona_id      UUID NULL,                          -- la persona del CRM, si corresponde
-  auth_email      TEXT NULL UNIQUE,                   -- su usuario del CRM web (usuarios_autorizados.email), si tiene
+  auth_user_id    UUID NULL UNIQUE,                   -- su cuenta del CRM web (auth.users.id = sub del JWT): EL vínculo
+  auth_email      TEXT NULL,                          -- el correo de esa cuenta al vincularla (solo para mostrar)
   rol             TEXT NOT NULL,
   marcas          TEXT[] NOT NULL,
   activo          BOOLEAN NOT NULL DEFAULT true,
@@ -133,7 +140,8 @@ CREATE TABLE IF NOT EXISTS public.comercial_usuarios (
   CONSTRAINT comercial_usuarios_nombre_ck CHECK (length(btrim(nombre)) BETWEEN 1 AND 60),
   CONSTRAINT comercial_usuarios_rol_ck    CHECK (rol IN ('admin', 'vendedor')),
   CONSTRAINT comercial_usuarios_marcas_ck CHECK (cardinality(marcas) BETWEEN 1 AND 2 AND marcas <@ ARRAY['im', 'parfum']::TEXT[]),
-  CONSTRAINT comercial_usuarios_email_ck  CHECK (auth_email IS NULL OR auth_email = lower(btrim(auth_email)))
+  CONSTRAINT comercial_usuarios_email_ck  CHECK (auth_email IS NULL OR auth_email = lower(btrim(auth_email))),
+  CONSTRAINT comercial_usuarios_auth_ck   CHECK ((auth_user_id IS NULL) = (auth_email IS NULL))
 );
 CREATE TABLE IF NOT EXISTS public.comercial_usuarios_historial (
   id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -155,13 +163,13 @@ DECLARE
   f_a JSONB; f_d JSONB;
 BEGIN
   IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'Los usuarios comerciales no se borran: se desactivan (activo = false)'; END IF;
-  f_d := jsonb_build_object('mm_usuario_id', NEW.mm_usuario_id, 'nombre', NEW.nombre, 'persona_id', NEW.persona_id, 'auth_email', NEW.auth_email,
+  f_d := jsonb_build_object('mm_usuario_id', NEW.mm_usuario_id, 'nombre', NEW.nombre, 'persona_id', NEW.persona_id, 'auth_user_id', NEW.auth_user_id, 'auth_email', NEW.auth_email,
                             'rol', NEW.rol, 'marcas', to_jsonb(NEW.marcas), 'activo', NEW.activo);
   IF TG_OP = 'INSERT' THEN
     INSERT INTO public.comercial_usuarios_historial (usuario_id, accion, antes, despues, por) VALUES (NEW.id, 'alta', NULL, f_d, NEW.creado_por);
   ELSE
     IF NEW.mm_usuario_id IS DISTINCT FROM OLD.mm_usuario_id THEN RAISE EXCEPTION 'El ID de Mood Manager de un usuario no se cambia: dar de alta otro'; END IF;
-    f_a := jsonb_build_object('mm_usuario_id', OLD.mm_usuario_id, 'nombre', OLD.nombre, 'persona_id', OLD.persona_id, 'auth_email', OLD.auth_email,
+    f_a := jsonb_build_object('mm_usuario_id', OLD.mm_usuario_id, 'nombre', OLD.nombre, 'persona_id', OLD.persona_id, 'auth_user_id', OLD.auth_user_id, 'auth_email', OLD.auth_email,
                               'rol', OLD.rol, 'marcas', to_jsonb(OLD.marcas), 'activo', OLD.activo);
     IF f_a IS DISTINCT FROM f_d THEN
       INSERT INTO public.comercial_usuarios_historial (usuario_id, accion, antes, despues, por) VALUES (NEW.id, 'cambio', f_a, f_d, NEW.actualizado_por);
@@ -176,25 +184,47 @@ DROP TRIGGER IF EXISTS comercial_usuarios_no_borrar_tg ON public.comercial_usuar
 CREATE TRIGGER comercial_usuarios_no_borrar_tg BEFORE DELETE ON public.comercial_usuarios
   FOR EACH ROW EXECUTE FUNCTION public.comercial_usuarios__historial();
 
--- Alta o cambio desde el CRM web: solo un admin comercial activo (por su usuario del CRM web). Devuelve el id.
+-- El admin comercial que llama desde el CRM web: por el id ESTABLE de su cuenta (sub del JWT), nunca solo por el correo
+-- (una cuenta reemplazada que recibe el mismo correo es otra persona y no hereda nada). Lo toma FOR SHARE: una baja o un
+-- cambio de rol simultáneo espera, y si se confirmó antes, la fila ya no cumple y no hay permiso (sin ventana entre el
+-- control y el efecto). Sin admin: NO_AUTORIZADO.
+CREATE OR REPLACE FUNCTION public.mm__admin_web(p_marca TEXT DEFAULT NULL) RETURNS public.comercial_usuarios
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+  v_sub TEXT := COALESCE(auth.jwt() ->> 'sub', '');
+  u public.comercial_usuarios;
+BEGIN
+  IF public.is_authorized_user() IS NOT TRUE OR v_sub !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN RAISE EXCEPTION 'NO_AUTORIZADO'; END IF;
+  SELECT * INTO u FROM public.comercial_usuarios
+   WHERE auth_user_id = v_sub::uuid AND activo AND rol = 'admin' AND (p_marca IS NULL OR p_marca = ANY (marcas))
+   FOR SHARE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'NO_AUTORIZADO'; END IF;
+  RETURN u;
+END $$;
+
+-- Alta o cambio desde el CRM web: solo un admin comercial activo. p_auth_email: el correo de una cuenta EXISTENTE del CRM
+-- web (se vincula su id; si la cuenta se reemplaza, hay que volver a vincularla). Devuelve el id.
 -- La carga inicial (Angel, Franco y Lautaro) la hace Franco desde el SQL Editor con un INSERT por fila (ver el final).
 CREATE OR REPLACE FUNCTION public.comercial_usuario_guardar(
   p_mm_usuario_id TEXT, p_nombre TEXT, p_rol TEXT, p_marcas TEXT[], p_activo BOOLEAN, p_auth_email TEXT DEFAULT NULL
 ) RETURNS BIGINT
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
-  v_email TEXT := lower(btrim(COALESCE(auth.jwt() ->> 'email', '')));
+  yo public.comercial_usuarios := public.mm__admin_web(NULL);
+  v_por TEXT := COALESCE(yo.auth_email, yo.mm_usuario_id);
+  v_email TEXT := NULLIF(lower(btrim(COALESCE(p_auth_email, ''))), '');
+  v_auth UUID;
   v_id BIGINT;
 BEGIN
-  IF public.is_authorized_user() IS NOT TRUE OR NOT EXISTS (
-       SELECT 1 FROM public.comercial_usuarios WHERE auth_email = v_email AND activo AND rol = 'admin') THEN
-    RAISE EXCEPTION 'NO_AUTORIZADO';
+  IF v_email IS NOT NULL THEN
+    SELECT id INTO v_auth FROM auth.users WHERE lower(email) = v_email;
+    IF NOT FOUND THEN RAISE EXCEPTION 'CUENTA_WEB_INEXISTENTE'; END IF;
   END IF;
-  INSERT INTO public.comercial_usuarios (mm_usuario_id, nombre, auth_email, rol, marcas, activo, creado_por, actualizado_por)
-  VALUES (p_mm_usuario_id, btrim(p_nombre), NULLIF(lower(btrim(COALESCE(p_auth_email, ''))), ''), p_rol, p_marcas, COALESCE(p_activo, true), v_email, v_email)
+  INSERT INTO public.comercial_usuarios (mm_usuario_id, nombre, auth_user_id, auth_email, rol, marcas, activo, creado_por, actualizado_por)
+  VALUES (p_mm_usuario_id, btrim(p_nombre), v_auth, v_email, p_rol, p_marcas, COALESCE(p_activo, true), v_por, v_por)
   ON CONFLICT (mm_usuario_id) DO UPDATE SET
-    nombre = EXCLUDED.nombre, auth_email = EXCLUDED.auth_email, rol = EXCLUDED.rol, marcas = EXCLUDED.marcas, activo = EXCLUDED.activo,
-    actualizado_por = v_email, actualizado_en = now()
+    nombre = EXCLUDED.nombre, auth_user_id = EXCLUDED.auth_user_id, auth_email = EXCLUDED.auth_email, rol = EXCLUDED.rol,
+    marcas = EXCLUDED.marcas, activo = EXCLUDED.activo, actualizado_por = v_por, actualizado_en = now()
   RETURNING id INTO v_id;
   RETURN v_id;
 END $$;
@@ -202,7 +232,8 @@ END $$;
 -- El actor de un pedido de Mood Manager: SOLO { "mm_usuario_id": "U-…" }. Un rol, una marca o cualquier otra clave
 -- que mande el pedido se rechaza (CAMPO_NO_PERMITIDO): el rol y las marcas salen de esta tabla, nunca del pedido.
 -- Sin fila: ACTOR_DESCONOCIDO. Desactivado: NO_AUTORIZADO. p_bloquear: lo toma FOR SHARE, así un cambio de rol o una baja
--- simultánea espera a que termine la escritura (y la siguiente ya lo ve).
+-- simultánea espera a que termine el pedido (y el siguiente ya lo ve). Todas las funciones de entrada lo piden bloqueado,
+-- también las lecturas: el perfil que autoriza es el mismo que rige hasta la respuesta (revisión de Codex, ronda 16).
 CREATE OR REPLACE FUNCTION public.mm__actor(p_actor JSONB, p_bloquear BOOLEAN) RETURNS public.comercial_usuarios
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE u public.comercial_usuarios;
@@ -318,11 +349,24 @@ LANGUAGE sql IMMUTABLE SET search_path = public, pg_temp AS $$
            'cuerpo', COALESCE(p_extra, '{}'::jsonb) || jsonb_strip_nulls(jsonb_build_object('ok', false, 'codigo', p_codigo, 'error', p_texto, 'operacionId', p_operacion_id)))
 $$;
 
+-- Alcance VIGENTE sobre el objeto de una operación (canje, presupuesto…). Lo completa el script de cada objeto (el 45 para
+-- canjes): un vendedor no recupera el resultado ni el estado de una operación sobre un canje que hoy no es suyo, aunque la
+-- operación la haya hecho él cuando era admin. Se crea solo si todavía no existe: volver a correr este script no pisa la
+-- versión de los scripts siguientes.
+DO $$
+BEGIN
+  IF to_regprocedure('public.mm__objeto_visible(public.comercial_usuarios, text, text, text)') IS NULL THEN
+    EXECUTE $f$CREATE FUNCTION public.mm__objeto_visible(u public.comercial_usuarios, p_objeto_tipo TEXT, p_objeto_id TEXT, p_conversacion_ref TEXT)
+      RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS 'SELECT p_objeto_tipo IS NULL'$f$;
+  END IF;
+END $$;
+
 -- ¿El actor puede ver/usar el resultado de esta fila? (§7.3: identidad activa ya controlada por mm__actor; marca vigente;
--- rol vigente para ese tipo de operación). Una marca revocada no revela nada: se contesta como a cualquiera sin permiso.
+-- rol vigente para ese tipo de operación; alcance vigente sobre su objeto). Lo que no pasa no revela nada.
 CREATE OR REPLACE FUNCTION public.mm__operacion_visible(u public.comercial_usuarios, o public.mm_operaciones) RETURNS BOOLEAN
-LANGUAGE sql STABLE SET search_path = public, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
   SELECT (o.marca IS NULL OR o.marca = ANY (u.marcas)) AND (o.tipo IS NULL OR public.mm__permite(u.rol, o.tipo))
+     AND public.mm__objeto_visible(u, o.objeto_tipo, o.objeto_id, o.conversacion_ref)
 $$;
 
 -- PRIMER PASO de toda escritura. Devuelve NULL si la operación quedó admitida (el que llama hace el trabajo y termina con
@@ -346,8 +390,8 @@ BEGIN
   IF o.estado = 'descartada' THEN
     RETURN public.mm__error(409, 'OPERACION_DESCARTADA', 'Esa operación se dio por no hecha: hacé un pedido nuevo.', p_operacion_id);
   END IF;
-  IF NOT public.mm__operacion_visible(u, o) THEN
-    RETURN public.mm__error(403, 'NO_AUTORIZADO', 'No tenés permiso para esto.', p_operacion_id);
+  IF NOT public.mm__operacion_visible(u, o) OR o.marca IS DISTINCT FROM p_marca THEN
+    RETURN public.mm__error(404, 'OPERACION_AJENA', 'Esa operación no es de este negocio.', p_operacion_id);
   END IF;
   IF o.huella IS DISTINCT FROM p_huella THEN
     RETURN public.mm__error(409, 'OPERACION_CAMBIADA', 'Esa operación ya se hizo con otros datos.', p_operacion_id);
@@ -392,34 +436,39 @@ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS 
 DECLARE u public.comercial_usuarios;
 BEGIN
   PERFORM public.mm__entrada(p_secreto, false);
-  u := public.mm__actor(p_actor, false);
+  u := public.mm__actor(p_actor, true);
   RETURN jsonb_build_object('status', 200, 'cuerpo', jsonb_build_object('ok', true,
            'usuario', jsonb_build_object('nombre', u.nombre, 'rol', u.rol, 'marcas', to_jsonb(u.marcas))));
 END $$;
 
--- Reconciliación (§7.2), POST. 'no_existe' deja el id descartado para siempre.
-CREATE OR REPLACE FUNCTION public.mm_operacion_reconciliar(p_secreto TEXT, p_actor JSONB, p_operacion_id UUID) RETURNS JSONB
+-- Reconciliación (§7.2), POST, dentro de la marca declarada (p_negocio). 'no_existe' deja el id descartado para siempre
+-- EN ESA MARCA. Una marca que el actor no tiene se rechaza ANTES de registrar nada; una fila de otra marca, o cuyo objeto
+-- hoy no le corresponde, contesta OPERACION_AJENA sin decir en qué estado está.
+CREATE OR REPLACE FUNCTION public.mm_operacion_reconciliar(p_secreto TEXT, p_actor JSONB, p_operacion_id UUID, p_negocio TEXT) RETURNS JSONB
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
   u public.comercial_usuarios;
   o public.mm_operaciones;
   v_ins INTEGER;
   v_estado TEXT;
+  v_marca TEXT := public.mm__marca(p_negocio);
 BEGIN
   PERFORM public.mm__entrada(p_secreto, true);
   u := public.mm__actor(p_actor, true);
   IF p_operacion_id IS NULL THEN RETURN public.mm__error(400, 'SIN_OPERACION', 'Falta el identificador de la operación.'); END IF;
-  INSERT INTO public.mm_operaciones (actor_id, operacion_id, estado) VALUES (u.id, p_operacion_id, 'descartada')
+  IF v_marca IS NULL THEN RETURN public.mm__error(400, 'DATOS_INVALIDOS', 'Ese negocio no existe.', p_operacion_id); END IF;
+  IF NOT v_marca = ANY (u.marcas) THEN RETURN public.mm__error(403, 'MARCA_INCORRECTA', 'No trabajás con esa marca.', p_operacion_id); END IF;
+  INSERT INTO public.mm_operaciones (actor_id, operacion_id, estado, marca) VALUES (u.id, p_operacion_id, 'descartada', v_marca)
   ON CONFLICT (actor_id, operacion_id) DO NOTHING;
   GET DIAGNOSTICS v_ins = ROW_COUNT;
   IF v_ins = 1 THEN
     v_estado := 'no_existe';
   ELSE
     SELECT * INTO o FROM public.mm_operaciones WHERE actor_id = u.id AND operacion_id = p_operacion_id;
-    IF o.estado = 'descartada' THEN
+    IF o.marca IS DISTINCT FROM v_marca OR NOT public.mm__operacion_visible(u, o) THEN
+      RETURN public.mm__error(404, 'OPERACION_AJENA', 'Esa operación no es de este negocio.', p_operacion_id);
+    ELSIF o.estado = 'descartada' THEN
       v_estado := 'no_existe';
-    ELSIF NOT public.mm__operacion_visible(u, o) THEN
-      RETURN public.mm__error(403, 'NO_AUTORIZADO', 'No tenés permiso para esto.', p_operacion_id);
     ELSIF o.estado = 'en_curso' THEN
       v_estado := 'en_curso';
     ELSIF o.depurada THEN
@@ -451,6 +500,8 @@ REVOKE ALL ON FUNCTION public.mm_generar_secreto(BOOLEAN)                FROM PU
 REVOKE ALL ON FUNCTION public.mm_rotacion_terminar()                     FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.comercial_usuarios__historial()            FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.comercial_usuario_guardar(TEXT, TEXT, TEXT, TEXT[], BOOLEAN, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.mm__admin_web(TEXT)                         FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.mm__objeto_visible(public.comercial_usuarios, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__actor(JSONB, BOOLEAN)                  FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__marca(TEXT)                            FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__permite(TEXT, TEXT)                    FROM PUBLIC, anon, authenticated;
@@ -462,11 +513,13 @@ REVOKE ALL ON FUNCTION public.mm__operacion_visible(public.comercial_usuarios, p
 REVOKE ALL ON FUNCTION public.mm__operacion_admitir(public.comercial_usuarios, UUID, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__operacion_terminar(public.comercial_usuarios, UUID, JSONB, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm_identidad(TEXT, JSONB)                  FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.mm_operacion_reconciliar(TEXT, JSONB, UUID) FROM PUBLIC, anon, authenticated;
+-- La versión anterior (sin marca) se reemplaza: nadie debe poder reconciliar sin decir de qué negocio.
+DROP FUNCTION IF EXISTS public.mm_operacion_reconciliar(TEXT, JSONB, UUID);
+REVOKE ALL ON FUNCTION public.mm_operacion_reconciliar(TEXT, JSONB, UUID, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm_operaciones_depurar(INTEGER)            FROM PUBLIC, anon, authenticated;
 -- Entrada de Mood Manager: solo anon (con el secreto). Pantalla de usuarios del CRM web: solo authenticated (y adentro, solo admins).
 GRANT EXECUTE ON FUNCTION public.mm_identidad(TEXT, JSONB)                  TO anon;
-GRANT EXECUTE ON FUNCTION public.mm_operacion_reconciliar(TEXT, JSONB, UUID) TO anon;
+GRANT EXECUTE ON FUNCTION public.mm_operacion_reconciliar(TEXT, JSONB, UUID, TEXT) TO anon;
 GRANT EXECUTE ON FUNCTION public.comercial_usuario_guardar(TEXT, TEXT, TEXT, TEXT[], BOOLEAN, TEXT) TO authenticated;
 
 COMMIT;
@@ -486,11 +539,12 @@ SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
                              OR has_table_privilege(r, 'public.' || t, 'UPDATE') OR has_table_privilege(r, 'public.' || t, 'DELETE'))
   UNION ALL SELECT '44.3', 'Las funciones de entrada las ejecuta anon y NO authenticated ni PUBLIC',
          has_function_privilege('anon', 'public.mm_identidad(text, jsonb)', 'EXECUTE')
-         AND has_function_privilege('anon', 'public.mm_operacion_reconciliar(text, jsonb, uuid)', 'EXECUTE')
+         AND has_function_privilege('anon', 'public.mm_operacion_reconciliar(text, jsonb, uuid, text)', 'EXECUTE')
          AND NOT has_function_privilege('authenticated', 'public.mm_identidad(text, jsonb)', 'EXECUTE')
-         AND NOT has_function_privilege('authenticated', 'public.mm_operacion_reconciliar(text, jsonb, uuid)', 'EXECUTE')
+         AND NOT has_function_privilege('authenticated', 'public.mm_operacion_reconciliar(text, jsonb, uuid, text)', 'EXECUTE')
+         AND to_regprocedure('public.mm_operacion_reconciliar(text, jsonb, uuid)') IS NULL
          AND NOT EXISTS (SELECT 1 FROM pg_proc p, aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
-                          WHERE p.oid IN ('public.mm_identidad(text, jsonb)'::regprocedure, 'public.mm_operacion_reconciliar(text, jsonb, uuid)'::regprocedure)
+                          WHERE p.oid IN ('public.mm_identidad(text, jsonb)'::regprocedure, 'public.mm_operacion_reconciliar(text, jsonb, uuid, text)'::regprocedure)
                             AND a.grantee = 0)
   UNION ALL SELECT '44.4', 'Los ayudantes mm__* y la generación del secreto no los ejecuta anon ni authenticated',
          NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace, unnest(ARRAY['anon', 'authenticated']) r
@@ -504,6 +558,9 @@ SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
 
 -- ── Carga inicial (la hace Franco con Angel, fila por fila; NO se corre sola) ────────────────────────────────
 -- Los mm_usuario_id los da Angel desde Mood Manager (Ajustes → Usuarios: el ID interno "U-…", no el nombre).
---   INSERT INTO public.comercial_usuarios (mm_usuario_id, nombre, auth_email, rol, marcas, creado_por, actualizado_por)
---   VALUES ('U-0000000000000000', 'Angel',   NULL, 'admin',    ARRAY['im','parfum'], 'carga inicial', 'carga inicial');
+-- El vínculo con el CRM web es el id de la cuenta (auth.users.id), tomado por el correo en el momento de la carga.
+--   INSERT INTO public.comercial_usuarios (mm_usuario_id, nombre, auth_user_id, auth_email, rol, marcas, creado_por, actualizado_por)
+--   SELECT 'U-0000000000000000', 'Angel', id, lower(email), 'admin', ARRAY['im','parfum'], 'carga inicial', 'carga inicial'
+--     FROM auth.users WHERE lower(email) = 'correo-del-crm-web@ejemplo';
+--   (sin cuenta del CRM web: VALUES (…, NULL, NULL, …): usa Mood Manager pero no administra desde el CRM web)
 --   … Franco: 'admin'; Lautaro: 'vendedor' (con las marcas que correspondan).

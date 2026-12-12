@@ -13,8 +13,8 @@
 import { PGlite } from '@electric-sql/pglite';
 import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto';
 import crypto from 'node:crypto';
-import { SQL, ESQUEMA_MINIMO, SECRETO_MM, hashMm, ACTORES, actor, ESCRITURA_DE_PRUEBA, cargarActores } from './lib/base_mm.mjs';
-import { comoRol } from './lib/base_meli.mjs';
+import { SQL, ESQUEMA_MINIMO, SECRETO_MM, hashMm, ACTORES, actor, ESCRITURA_DE_PRUEBA, cargarActores, subDe } from './lib/base_mm.mjs';
+import { comoWeb as comoRol } from './lib/base_mm.mjs';
 
 let ok = 0, fail = 0;
 const check = (n, cond, det = '') => { cond ? ok++ : fail++; console.log(`${cond ? '  ok  ' : ' FALLA'} │ ${n}${cond ? '' : '  → ' + det}`); };
@@ -36,7 +36,7 @@ async function base({ conSecreto = true, conActores = true } = {}) {
 const comoAnon = async (db, fn) => { await db.query('SET ROLE anon'); try { return await fn(); } finally { await db.query('RESET ROLE'); } };
 const val = (rows) => rows.rows[0].r;
 const identidad = (db, a, secreto = SECRETO_MM) => comoAnon(db, async () => val(await db.query(`SELECT public.mm_identidad($1, $2::jsonb) AS r`, [secreto, a])));
-const reconciliar = (db, a, op, secreto = SECRETO_MM) => comoAnon(db, async () => val(await db.query(`SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid) AS r`, [secreto, a, op])));
+const reconciliar = (db, a, op, secreto = SECRETO_MM, negocio = 'im') => comoAnon(db, async () => val(await db.query(`SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid, $4) AS r`, [secreto, a, op, negocio])));
 const escribir = (db, a, op, o = {}) => comoAnon(db, async () => val(await db.query(
   `SELECT public.prueba_escribir($1, $2::jsonb, $3::uuid, $4, $5::jsonb, $6, 0, 0, $7, $8) AS r`,
   [o.secreto ?? SECRETO_MM, a, op, o.negocio ?? 'im', JSON.stringify(o.cuerpo ?? { v: 'x' }), o.tipo ?? 'canje_registrar', o.rechazar ?? false, o.romper ?? false])));
@@ -91,7 +91,7 @@ console.log('\n══ Mood Manager, bloque A: identidad, entrada y operaciones (
     && codigo(await falla(() => identidad(db3, actor('lautaro'), 'mal'))) === 'METODO_NO_PERMITIDO');
   await db3.query(`SELECT set_config('request.method', 'POST', false)`);
   await db3.query('SET ROLE anon');
-  const eRo = await falla(async () => { await db3.query('BEGIN READ ONLY'); try { return await db3.query(`SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid)`, [SECRETO_MM, actor('lautaro'), uuid()]); } finally { await db3.query('ROLLBACK'); } });
+  const eRo = await falla(async () => { await db3.query('BEGIN READ ONLY'); try { return await db3.query(`SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid, 'im')`, [SECRETO_MM, actor('lautaro'), uuid()]); } finally { await db3.query('ROLLBACK'); } });
   await db3.query('RESET ROLE');
   check('2 Una escritura (reconciliar) en una transacción de solo lectura: METODO_NO_PERMITIDO', codigo(eRo) === 'METODO_NO_PERMITIDO', eRo);
 }
@@ -150,7 +150,7 @@ console.log('\n══ Mood Manager, bloque A: identidad, entrada y operaciones (
   }
   check(`4 Ninguno de los ${ayudantes.length} ayudantes mm__* lo ejecuta anon, authenticated ni los agentes`, ayudantes.length >= 10 && ejecutables.length === 0, ejecutables.join(', '));
   const entrada = [];
-  for (const f of ['public.mm_identidad(text, jsonb)', 'public.mm_operacion_reconciliar(text, jsonb, uuid)']) for (const r of ['authenticated', 'agentes_ro', 'agentes_revisor']) {
+  for (const f of ['public.mm_identidad(text, jsonb)', 'public.mm_operacion_reconciliar(text, jsonb, uuid, text)']) for (const r of ['authenticated', 'agentes_ro', 'agentes_revisor']) {
     if ((await db.query(`SELECT has_function_privilege($1, $2::regprocedure, 'EXECUTE') x`, [r, f])).rows[0].x) entrada.push(`${r}:${f}`);
   }
   check('4 Las funciones de entrada solo las ejecuta anon: ni un usuario logueado ni los agentes (control 26.9)', entrada.length === 0, entrada.join(', '));
@@ -169,7 +169,7 @@ console.log('\n══ Mood Manager, bloque A: identidad, entrada y operaciones (
   const r3 = await escribir(db, actor('lautaro'), op, { cuerpo: { v: 'dos' } });
   check('5 Otro cuerpo con el mismo id: 409 OPERACION_CAMBIADA, sin efecto, con el operacionId', r3.status === 409 && r3.cuerpo.codigo === 'OPERACION_CAMBIADA' && r3.cuerpo.operacionId === op && await efectos(db, op) === 1);
   const r3b = await escribir(db, actor('lautaro'), op, { cuerpo: { v: 'uno' }, negocio: 'parfum' });
-  check('5 Mismo cuerpo con otro negocio (o ruta): también es otro pedido → OPERACION_CAMBIADA', r3b.cuerpo.codigo === 'OPERACION_CAMBIADA' || r3b.cuerpo.codigo === 'NO_AUTORIZADO', JSON.stringify(r3b));
+  check('5 Mismo cuerpo con otro negocio (o ruta): también es otro pedido → OPERACION_CAMBIADA', r3b.cuerpo.codigo === 'OPERACION_CAMBIADA' || r3b.cuerpo.codigo === 'OPERACION_AJENA', JSON.stringify(r3b));
   check('5 Reconciliar una operación hecha: hecha', (await reconciliar(db, actor('lautaro'), op)).cuerpo.estado === 'hecha');
   // El mismo id de OTRA persona es otra operación (la clave es por actor).
   const r4 = await escribir(db, actor('angel'), op, { cuerpo: { v: 'otra persona' } });
@@ -236,20 +236,67 @@ console.log('\n══ Mood Manager, bloque A: identidad, entrada y operaciones (
   await escribir(db, actor('lautaro'), opL);
   await envejecer(db, opL); await db.query(`SELECT public.mm_operaciones_depurar()`);
   await db.query(`UPDATE public.comercial_usuarios SET marcas = ARRAY['parfum'], actualizado_por = 'prueba' WHERE mm_usuario_id = $1`, [ACTORES.lautaro.mm]);
-  const rm = await escribir(db, actor('lautaro'), opM), cm = await reconciliar(db, actor('lautaro'), opM);
-  check('6 Revocada la marca: repetir NO devuelve el resultado guardado (403 NO_AUTORIZADO) ni reconciliar lo revela', rm.status === 403 && rm.cuerpo.codigo === 'NO_AUTORIZADO' && !('efecto' in rm.cuerpo)
-    && cm.status === 403 && cm.cuerpo.codigo === 'NO_AUTORIZADO', JSON.stringify([rm, cm]));
-  check('6 … tampoco sobre una lápida (revocar la marca después de depurar)', (await reconciliar(db, actor('lautaro'), opL)).cuerpo.codigo === 'NO_AUTORIZADO'
-    && (await escribir(db, actor('lautaro'), opL)).cuerpo.codigo === 'NO_AUTORIZADO');
+  const rm = await escribir(db, actor('lautaro'), opM), cm = await reconciliar(db, actor('lautaro'), opM), cp = await reconciliar(db, actor('lautaro'), opM, SECRETO_MM, 'parfum');
+  check('6 Revocada la marca: repetir NO devuelve el resultado guardado (404 OPERACION_AJENA); reconciliar desde la marca revocada: MARCA_INCORRECTA; desde la otra: OPERACION_AJENA',
+    rm.status === 404 && rm.cuerpo.codigo === 'OPERACION_AJENA' && !('efecto' in rm.cuerpo) && cm.status === 403 && cm.cuerpo.codigo === 'MARCA_INCORRECTA'
+    && cp.status === 404 && cp.cuerpo.codigo === 'OPERACION_AJENA' && !('estado' in cp.cuerpo), JSON.stringify([rm, cm, cp]));
+  check('6 … tampoco sobre una lápida (revocar la marca después de depurar)', (await reconciliar(db, actor('lautaro'), opL, SECRETO_MM, 'parfum')).cuerpo.codigo === 'OPERACION_AJENA'
+    && (await escribir(db, actor('lautaro'), opL)).cuerpo.codigo === 'OPERACION_AJENA');
   // Un admin que resolvió algo y después pasa a vendedor: ya no ve ese resultado.
   const opA = uuid();
   await escribir(db, actor('franco'), opA, { tipo: 'autorizacion_resolver' });
   await db.query(`UPDATE public.comercial_usuarios SET rol = 'vendedor', actualizado_por = 'prueba' WHERE mm_usuario_id = $1`, [ACTORES.franco.mm]);
-  check('6 Un admin que pasó a vendedor no recibe el resultado guardado de una resolución (rol vigente)', (await escribir(db, actor('franco'), opA, { tipo: 'autorizacion_resolver' })).cuerpo.codigo === 'NO_AUTORIZADO'
-    && (await reconciliar(db, actor('franco'), opA)).cuerpo.codigo === 'NO_AUTORIZADO');
+  check('6 Un admin que pasó a vendedor no recibe el resultado guardado de una resolución (rol vigente)', (await escribir(db, actor('franco'), opA, { tipo: 'autorizacion_resolver' })).cuerpo.codigo === 'OPERACION_AJENA'
+    && (await reconciliar(db, actor('franco'), opA)).cuerpo.codigo === 'OPERACION_AJENA');
   // Un usuario desactivado no reconcilia nada.
   await db.query(`UPDATE public.comercial_usuarios SET activo = false, actualizado_por = 'prueba' WHERE mm_usuario_id = $1`, [ACTORES.angel.mm]);
   check('6 Un usuario desactivado no puede reconciliar ni repetir (NO_AUTORIZADO antes de mirar la operación)', codigo(await falla(() => reconciliar(db, actor('angel'), uuid()))) === 'NO_AUTORIZADO');
+}
+
+// ── 6b · Reconciliación dentro de la marca declarada (revisión de Codex, ronda 16) ──
+{
+  const db = await base();
+  const filas = async (op) => (await db.query(`SELECT count(*)::int n FROM public.mm_operaciones WHERE operacion_id = $1`, [op])).rows[0].n;
+  const op = uuid();
+  await escribir(db, actor('angel'), op);                         // Angel tiene las dos marcas; la operación es de iPhone Mood
+  const desdeParfum = await reconciliar(db, actor('angel'), op, SECRETO_MM, 'parfum');
+  check('6b Una operación de iPhone Mood consultada desde iM Parfum (actor con las dos marcas): 404 OPERACION_AJENA, sin estado',
+    desdeParfum.status === 404 && desdeParfum.cuerpo.codigo === 'OPERACION_AJENA' && !('estado' in desdeParfum.cuerpo), JSON.stringify(desdeParfum));
+  check('6b … y desde iPhone Mood: hecha', (await reconciliar(db, actor('angel'), op)).cuerpo.estado === 'hecha');
+  const nueva = uuid();
+  const sinMarca = await reconciliar(db, actor('lautaro'), nueva, SECRETO_MM, 'parfum');
+  check('6b Un id nuevo en una marca que el actor NO tiene: 403 MARCA_INCORRECTA y NO se registra ningún descarte', sinMarca.status === 403 && sinMarca.cuerpo.codigo === 'MARCA_INCORRECTA' && await filas(nueva) === 0);
+  const raro = await reconciliar(db, actor('lautaro'), uuid(), SECRETO_MM, 'otra');
+  check('6b Un negocio que no existe: 400 DATOS_INVALIDOS', raro.status === 400 && raro.cuerpo.codigo === 'DATOS_INVALIDOS');
+  const opD = uuid();
+  await reconciliar(db, actor('angel'), opD, SECRETO_MM, 'parfum');
+  const d = (await db.query(`SELECT estado, marca FROM public.mm_operaciones WHERE operacion_id = $1`, [opD])).rows[0];
+  check('6b El descarte queda con su marca, y consultarlo desde la otra marca no dice nada', d.estado === 'descartada' && d.marca === 'parfum'
+    && (await reconciliar(db, actor('angel'), opD)).cuerpo.codigo === 'OPERACION_AJENA');
+  check('6b La función vieja (sin marca) ya no existe', (await db.query(`SELECT to_regprocedure('public.mm_operacion_reconciliar(text, jsonb, uuid)') AS f`)).rows[0].f === null);
+}
+
+// ── 6c · Vínculo con el CRM web por el id de la cuenta, y rotación del secreto (ronda 16) ──
+{
+  const db = await base();
+  const guardar = (email, sub, mm = 'U-3000000000000005', vincular = null) => comoRol(db, 'authenticated', email, async () =>
+    (await db.query(`SELECT public.comercial_usuario_guardar($1, 'Nuevo', 'vendedor', ARRAY['im'], true, $2) AS r`, [mm, vincular])).rows[0].r, sub);
+  await db.query(`INSERT INTO public.usuarios_autorizados (email, activo) VALUES ('franco@prueba.invalid', true), ('empleado@prueba.invalid', true) ON CONFLICT DO NOTHING`);
+  check('6c Franco (admin, su cuenta) da de alta', typeof (await guardar('franco@prueba.invalid')) !== 'undefined');
+  const reemplazada = await falla(() => guardar('franco@prueba.invalid', '00000000-0000-4000-8000-000000000099'));
+  check('6c Una cuenta REEMPLAZADA con el mismo correo (otro id) no hereda el permiso: NO_AUTORIZADO', codigo(reemplazada) === 'NO_AUTORIZADO', reemplazada);
+  check('6c Sin id de cuenta en el JWT: NO_AUTORIZADO', codigo(await falla(() => guardar('franco@prueba.invalid', null))) === 'NO_AUTORIZADO');
+  const vinc = await guardar('franco@prueba.invalid', undefined, 'U-3000000000000006', 'Empleado@Prueba.invalid');
+  const fila = (await db.query(`SELECT auth_user_id, auth_email FROM public.comercial_usuarios WHERE id = $1`, [vinc])).rows[0];
+  check('6c Vincular una cuenta del CRM web guarda su id (y el correo solo para mostrar)', fila.auth_user_id === subDe('empleado@prueba.invalid') && fila.auth_email === 'empleado@prueba.invalid', JSON.stringify(fila));
+  check('6c Vincular un correo que no tiene cuenta: CUENTA_WEB_INEXISTENTE', codigo(await falla(() => guardar('franco@prueba.invalid', undefined, 'U-3000000000000007', 'nadie@prueba.invalid'))) === 'CUENTA_WEB_INEXISTENTE');
+  // Rotación: terminar con la vigente ausente la crea; sin rotación en curso, frena.
+  await db.query(`DELETE FROM public.mm_config WHERE clave = 'rpc_secret_sha256'`);
+  const s2 = (await db.query(`SELECT public.mm_generar_secreto(true) AS s`)).rows[0].s;
+  await db.query(`SELECT public.mm_rotacion_terminar()`);
+  const cfg = (await db.query(`SELECT clave, valor FROM public.mm_config ORDER BY clave`)).rows;
+  check('6c Terminar una rotación sin secreto vigente lo crea con el siguiente (no queda la base sin secreto)', cfg.length === 1 && cfg[0].clave === 'rpc_secret_sha256' && cfg[0].valor === hashMm(s2), JSON.stringify(cfg));
+  check('6c Terminar sin rotación en curso: frena', /rotación/.test(await falla(() => db.query(`SELECT public.mm_rotacion_terminar()`)) || ''));
 }
 
 // ── 7 · Conversaciones atadas a una marca ─────────────────────────────────────

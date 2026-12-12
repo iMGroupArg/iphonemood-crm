@@ -44,7 +44,8 @@ const RUTAS = [
   { metodo: 'GET', patron: /^configuracion-canje$/, fn: 'mm_configuracion_canje', escritura: false, nombre: 'configuracion-canje', args: (m, b, q) => ({ p_negocio: texto(q.negocio) }) },
   {
     metodo: 'POST', patron: /^canjes$/, fn: 'mm_canje_registrar', escritura: true, nombre: 'canjes',
-    args: (m, b) => escritura(b), operacion: (m, b) => operacionDe(b),
+    // ?soloRepetir=1: volver a preguntar por un alta ya hecha (sal anterior del chat); si el id nunca se usó, no crea nada.
+    args: (m, b, q) => ({ ...escritura(b), p_solo_repetir: q.soloRepetir === '1' }), operacion: (m, b) => operacionDe(b),
   },
   {
     metodo: 'PUT', patron: /^canjes\/([^/]+)$/, fn: 'mm_canje_revalorar', escritura: true, nombre: 'canjes/:id',

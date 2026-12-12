@@ -437,6 +437,28 @@ try {
     check('12 Un usuario del CRM web que no es admin, con el perfil de destino bloqueado: NO_AUTORIZADO sin esperar el bloqueo',
       !espero && !fin.ok && /NO_AUTORIZADO/.test(fin.e), JSON.stringify([espero, fin]));
   }
+  {
+    // g) Un admin pasa el control previo y espera su turno; mientras espera, se confirma su baja general. Al tocarle el
+    //    turno contesta NO_AUTORIZADO SIN tomar ni esperar el perfil de destino (que otra transacción tiene bloqueado). Ronda 19.
+    const x = await nueva(), z = await nueva();
+    await x.query('BEGIN'); await x.query(`SELECT pg_advisory_xact_lock(hashtext('mm.comercial_usuario_guardar'))`);
+    await z.query('BEGIN'); await z.query(`SELECT 1 FROM public.comercial_usuarios WHERE mm_usuario_id = 'U-1000000000000003' FOR UPDATE`);
+    const intento = sinError((async () => {
+      await a.query('BEGIN');
+      await a.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ email: 'franco@prueba.invalid', sub: subDe('franco@prueba.invalid') })]);
+      await a.query('SET LOCAL ROLE authenticated');
+      try { return (await a.query(`SELECT public.comercial_usuario_guardar('U-1000000000000003', 'Lautaro', 'vendedor', ARRAY['im'], true, NULL) AS r`)).rows[0].r; } finally { await a.query('ROLLBACK').catch(() => {}); }
+    })());
+    const esperaTurno = await esperaBloqueo(admin, a.pid);
+    await admin.query(`UPDATE public.usuarios_autorizados SET activo = false WHERE email = 'franco@prueba.invalid'`);
+    await x.query('ROLLBACK');
+    const r = await Promise.race([intento, dormir(1500).then(() => 'esperando')]);
+    await z.query('ROLLBACK');
+    const fin = await intento;
+    await admin.query(`UPDATE public.usuarios_autorizados SET activo = true WHERE email = 'franco@prueba.invalid'`);
+    check('12 Baja general confirmada mientras el admin espera su turno: NO_AUTORIZADO sin tomar ni esperar el perfil de destino',
+      esperaTurno && r !== 'esperando' && !fin.ok && /NO_AUTORIZADO/.test(fin.e), JSON.stringify([esperaTurno, r === 'esperando', fin]));
+  }
 
   console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`);
   clearTimeout(reloj);

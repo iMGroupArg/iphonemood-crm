@@ -272,6 +272,22 @@ console.log('\n══ Mood Manager: Plan Canje manual (Postgres en WebAssembly) 
     && (await listar(ctx, 'lautaro', ref('L'), 'im', ref('L'))).cuerpo.codigo === 'DATOS_INVALIDOS');
 }
 
+// ── 9b · "Solo repetir" (ronda 19): nunca crea nada ni reclama la clave ───────────
+{
+  const ctx = await base();
+  const op = uuid();
+  const r = await comoAnon(ctx.db, async () => val(await ctx.db.query(`SELECT public.mm_canje_registrar($1, $2::jsonb, $3::uuid, 'im', $4::jsonb, true) AS r`, [SECRETO_MM, actor('lautaro'), op, JSON.stringify(cuerpoAlta(ctx))])));
+  const filas = (await ctx.db.query(`SELECT count(*)::int n FROM public.mm_operaciones WHERE operacion_id = $1`, [op])).rows[0].n;
+  const canjes = (await ctx.db.query(`SELECT count(*)::int n FROM public.canjes`)).rows[0].n;
+  check('9b Solo repetir con un id que nunca se usó: 409 OPERACION_CAMBIADA, sin reclamar la clave ni crear un canje', r.status === 409 && r.cuerpo.codigo === 'OPERACION_CAMBIADA' && r.cuerpo.operacionId === op && filas === 0 && canjes === 0, JSON.stringify(r));
+  const op2 = uuid(), cuerpo = cuerpoAlta(ctx);
+  const hecho = await registrar(ctx, 'lautaro', op2, cuerpo);
+  const rep = await comoAnon(ctx.db, async () => val(await ctx.db.query(`SELECT public.mm_canje_registrar($1, $2::jsonb, $3::uuid, 'im', $4::jsonb, true) AS r`, [SECRETO_MM, actor('lautaro'), op2, JSON.stringify(cuerpo)])));
+  const otro = await comoAnon(ctx.db, async () => val(await ctx.db.query(`SELECT public.mm_canje_registrar($1, $2::jsonb, $3::uuid, 'im', $4::jsonb, true) AS r`, [SECRETO_MM, actor('angel'), op2, JSON.stringify(cuerpo)])));
+  check('9b Solo repetir un alta hecha devuelve lo guardado; otro actor con ese id no la ve (no tiene fila propia)',
+    rep.status === 200 && rep.cuerpo.canje.id === hecho.cuerpo.canje.id && otro.status === 409 && (await ctx.db.query(`SELECT count(*)::int n FROM public.canjes`)).rows[0].n === 1, JSON.stringify([rep.status, otro]));
+}
+
 // ── 10 · Configuración: lectura, cambio solo de admins, historial, revalidación ──
 {
   const ctx = await base();

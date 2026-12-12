@@ -255,11 +255,14 @@ DECLARE
   v_id BIGINT;
 BEGIN
   -- 1) Control previo sin bloqueos: quien no es admin se va sin tocar ninguna fila (ronda 18).
-  -- 2) Orden FIJO de bloqueos (ronda 17): las dos filas en juego (quien edita y a quien edita), por id.
-  -- 3) El control de admin otra vez, ya bloqueado: una baja o un cambio de rol confirmado mientras tanto frena acá.
+  -- 2) Un turno a la vez para esta pantalla (bloqueo de transacción, no de filas): dos admins nunca se cruzan (ronda 17).
+  -- 3) El control de admin otra vez, YA con su autorización general y su perfil bloqueados: una baja confirmada mientras
+  --    esperaba el turno frena acá, antes de tocar el perfil de destino (ronda 19).
+  -- 4) Recién entonces, el perfil de destino.
   PERFORM public.mm__admin_web_previo();
-  PERFORM 1 FROM public.comercial_usuarios WHERE auth_user_id = v_sub::uuid OR mm_usuario_id = p_mm_usuario_id ORDER BY id FOR UPDATE;
+  PERFORM pg_advisory_xact_lock(hashtext('mm.comercial_usuario_guardar'));
   yo := public.mm__admin_web(NULL);
+  PERFORM 1 FROM public.comercial_usuarios WHERE mm_usuario_id = p_mm_usuario_id FOR UPDATE;
   v_por := COALESCE(yo.auth_email, yo.mm_usuario_id);
   IF v_email IS NOT NULL THEN
     SELECT count(*), min(id::text)::uuid INTO v_n, v_auth FROM auth.users WHERE lower(email) = v_email;

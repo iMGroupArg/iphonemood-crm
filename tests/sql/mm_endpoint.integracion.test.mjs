@@ -87,6 +87,17 @@ try {
   check('Cambio por la entrada real: versión 2', rev.code === 200 && rev.body.canje.version === 2, JSON.stringify(rev.body));
   const lista = await pedir('GET', 'canjes', { cuerpo: undefined, query: { negocio: 'im', ref: chat } });
   check('Lista del chat por la entrada real: el canje en su versión vigente', lista.code === 200 && lista.body.canjes.length === 1 && lista.body.canjes[0].version === 2 && lista.body.canjes[0].valor === 360, JSON.stringify(lista.body));
+  // Ruta exclusiva de repetición (ronda 20): nunca crea; repite lo guardado del mismo actor.
+  const opNueva = crypto.randomUUID(), antes = (await db.query('SELECT count(*)::int n FROM public.canjes')).rows[0].n;
+  const repLibre = await pedir('POST', 'canjes/repetir', { cuerpo: { ...alta, operacionId: opNueva } });
+  check('canjes/repetir con un id que nunca se usó: 409 OPERACION_CAMBIADA, sin canje nuevo ni clave reclamada',
+    repLibre.code === 409 && repLibre.body.codigo === 'OPERACION_CAMBIADA' && repLibre.body.operacionId === opNueva
+    && (await db.query('SELECT count(*)::int n FROM public.canjes')).rows[0].n === antes
+    && (await db.query('SELECT count(*)::int n FROM public.mm_operaciones WHERE operacion_id = $1', [opNueva])).rows[0].n === 0, JSON.stringify(repLibre.body));
+  const repHecha = await pedir('POST', 'canjes/repetir', { cuerpo: alta });
+  check('canjes/repetir de un alta hecha: devuelve lo guardado (el mismo canje)', repHecha.code === 200 && repHecha.body.canje.id === a1.body.canje.id, JSON.stringify(repHecha.body));
+  const putRep = await pedir('PUT', 'canjes/repetir', { cuerpo: alta });
+  check('PUT canjes/repetir no es un cambio de canje: 404 NO_EXISTE, sin llamar a la base', putRep.code === 404 && putRep.body.codigo === 'NO_EXISTE', JSON.stringify(putRep.body));
   const rec = await pedir('POST', `operaciones/${opA}/reconciliar`);
   check('Reconciliar el alta: hecha', rec.code === 200 && rec.body.estado === 'hecha');
   const recAngel = await pedir('POST', `operaciones/${opA}/reconciliar`, { actor: ACTORES.angel.mm, cuerpo: { negocio: 'parfum' } });

@@ -44,7 +44,9 @@ const RUTAS = [
   { metodo: 'GET', patron: /^configuracion-canje$/, fn: 'mm_configuracion_canje', escritura: false, nombre: 'configuracion-canje', args: (m, b, q) => ({ p_negocio: texto(q.negocio) }) },
   {
     metodo: 'POST', patron: /^canjes$/, fn: 'mm_canje_registrar', escritura: true, nombre: 'canjes',
-    args: (m, b) => escritura(b), operacion: (m, b) => operacionDe(b),
+    // La marca ?soloRepetir (cualquier valor) la mandaba el Mood Manager de la ronda 20 al repetir: se sigue respetando como
+    // repetición (nunca un alta), así ningún orden de despliegue convierte un reintento en un canje (revisión de Codex, ronda 21).
+    args: (m, b, q) => ({ ...escritura(b), p_solo_repetir: q.soloRepetir !== undefined }), operacion: (m, b) => operacionDe(b),
   },
   {
     // Volver a preguntar por un alta ya hecha (sal anterior del chat): si ese actor nunca usó el id, no crea nada.

@@ -96,6 +96,16 @@ try {
     && (await db.query('SELECT count(*)::int n FROM public.mm_operaciones WHERE operacion_id = $1', [opNueva])).rows[0].n === 0, JSON.stringify(repLibre.body));
   const repHecha = await pedir('POST', 'canjes/repetir', { cuerpo: alta });
   check('canjes/repetir de un alta hecha: devuelve lo guardado (el mismo canje)', repHecha.code === 200 && repHecha.body.canje.id === a1.body.canje.id, JSON.stringify(repHecha.body));
+  // Orden inverso de despliegue (ronda 21): el cliente de la ronda 20 repetía con POST canjes?soloRepetir=1.
+  const opR20 = crypto.randomUUID();
+  const r20 = await pedir('POST', 'canjes', { cuerpo: { ...alta, operacionId: opR20 }, query: { soloRepetir: '1' } });
+  const r20b = await pedir('POST', 'canjes', { cuerpo: { ...alta, operacionId: opR20 }, query: { soloRepetir: '' } });
+  check('El reintento del Mood Manager de la ronda 20 (POST canjes?soloRepetir) contra este CRM, con el id libre: 409, sin canje ni clave',
+    r20.code === 409 && r20.body.codigo === 'OPERACION_CAMBIADA' && r20b.code === 409
+    && (await db.query('SELECT count(*)::int n FROM public.canjes')).rows[0].n === antes
+    && (await db.query('SELECT count(*)::int n FROM public.mm_operaciones WHERE operacion_id = $1', [opR20])).rows[0].n === 0, JSON.stringify([r20.body, r20b.body]));
+  const r20h = await pedir('POST', 'canjes', { cuerpo: alta, query: { soloRepetir: '1' } });
+  check('… y con un alta hecha devuelve lo guardado', r20h.code === 200 && r20h.body.canje.id === a1.body.canje.id, JSON.stringify(r20h.body));
   const putRep = await pedir('PUT', 'canjes/repetir', { cuerpo: alta });
   check('PUT canjes/repetir no es un cambio de canje: 404 NO_EXISTE, sin llamar a la base', putRep.code === 404 && putRep.body.codigo === 'NO_EXISTE', JSON.stringify(putRep.body));
   const rec = await pedir('POST', `operaciones/${opA}/reconciliar`);

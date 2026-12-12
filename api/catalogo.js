@@ -79,6 +79,8 @@ module.exports = async function handler(req, res) {
   // propia clave (BOT_PRESUPUESTO_KEY, distinta de la del catálogo), su propio límite y sus propios métodos.
   const _f = (req.query && req.query._f) || (() => { try { return new URL(req.url || '/', 'http://x').searchParams.get('_f'); } catch { return null; } })();
   if (_f === 'presupuesto') return require('./_presupuesto_bot.js')(req, res);
+  // /api/mm/* (reescritura en vercel.json): la entrada del servidor de Mood Manager. Tiene su propia clave, su propio límite y sus métodos.
+  if (_f === 'mm') return require('./_mm.js')(req, res);
 
   // El rate limit va PRIMERO, antes de mirar la clave: si fuera al revés, un
   // atacante podría probar claves sin límite.

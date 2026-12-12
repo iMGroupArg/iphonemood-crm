@@ -38,6 +38,10 @@
       "destination": "/api/catalogo?_f=presupuesto"
     },
     {
+      "source": "/api/mm/:ruta*",
+      "destination": "/api/catalogo?_f=mm&ruta=:ruta*"
+    },
+    {
       "source": "/sitemap.xml",
       "destination": "/api/sitemap"
     },

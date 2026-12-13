@@ -1657,7 +1657,7 @@ const entornoVenta = (extra = {}, cfg = {}) => {
 
 // 33. TRADE-IN: el equipo que entra con la venta tiene que llegar al stock, o decir POR QUÉ no
 {
-  const tradeIn = { cat: 'iphone', modelo: 'iPhone 16 Pro Max', storage: '256GB', color: 'Dorado', valor: 800, imei: '351234567890123', bateriaPct: 90, estadoProducto: '', grado: 'Sin grado', notas: '', custodio: '', revisar: false };
+  const tradeIn = { cat: 'iphone', modelo: 'iPhone 16 Pro Max', storage: '256GB', color: 'Dorado', valor: 800, imei: '351234567890123', bateriaPct: 90, estadoProducto: 'Excelente', estadoFuncional: 'Funciona todo', grado: 'Sin grado', notas: '', custodio: '', revisar: false };
   const armar = (guardar) => {
     const llamadas = [];
     const e = entornoVenta({ async guardarProductoStock(obj) { llamadas.push(JSON.parse(JSON.stringify(obj))); return guardar(obj, llamadas.length); },

@@ -1202,7 +1202,16 @@ const Ventas = {
             ${ESTADO.map(e=>`<option ${ti.estadoProducto===e?'selected':''}>${e}</option>`).join('')}
           </select>
         </div>
-      </div>` : ''}
+      </div>
+      ${cat === 'iphone' ? `
+      <!-- 0.3.0 (decisión 2.4): el iPhone usado del canje entra con su estado funcional. -->
+      <div style="margin-bottom:12px">
+        <label style="${LABEL_ST}">Estado funcional (obligatorio en un iPhone usado)</label>
+        <select id="vf-ti-funcional" style="${INPUT_ST}">
+          <option value="">Seleccionar</option>
+          ${State.ESTADO_FUNCIONAL_OPCIONES.map(e=>`<option ${ti.estadoFuncional===e?'selected':''}>${e}</option>`).join('')}
+        </select>
+      </div>` : ''}` : ''}
 
       <!-- Grado -->
       <div style="margin-bottom:12px">
@@ -1285,8 +1294,9 @@ const Ventas = {
         const v = document.getElementById('vf-ti-color')?.value || '';
         return v === 'Otro' ? ((document.getElementById('vf-ti-color-otro')?.value || '').trim() || 'Otro') : v;
       })(),
-      bateriaPct: parseFloat(document.getElementById('vf-ti-bateria')?.value) || null,
+      bateriaPct: parseInt(document.getElementById('vf-ti-bateria')?.value, 10) || null,
       estadoProducto: document.getElementById('vf-ti-estado')?.value || '',
+      estadoFuncional: cat === 'iphone' ? (document.getElementById('vf-ti-funcional')?.value || null) : null,
       grado: document.getElementById('vf-ti-grado')?.value || 'Sin grado',
       valor: parseFloat(document.getElementById('vf-ti-valor')?.value) || 0,
       notas: document.getElementById('vf-ti-notas')?.value.trim() || '',
@@ -1981,6 +1991,9 @@ const Ventas = {
       if (this.step === 1 && document.getElementById('vf-ti-active')) {
         this.draft.tradeIn = this._leerTradeIn();
         if (this.draft.tradeIn) this._tiCat = this.draft.tradeIn.cat;
+        // 0.3.0 (decisión 2.4): el iPhone del canje entra al stock: sin su estado completo no se sigue.
+        const faltaTI = this.draft.tradeIn ? State.faltaEstadoUsado(this.draft.tradeIn) : '';
+        if (faltaTI) { toast(`Del equipo que entrega el cliente falta ${faltaTI}.`); return; }
       }
       if (this.step === 0) {
         this.draft.cliente = document.getElementById('vf-cliente').value.trim() || 'Consumidor final';
@@ -2944,6 +2957,7 @@ const Ventas = {
         estadoInventario: ti.revisar ? 'en_reparacion' : 'disponible', grado: ti.grado || 'Sin grado',
         modelo: ti.modelo, storage: ti.storage || '', color: ti.color || '',
         bateriaPct: ti.bateriaPct || null, estadoProducto: ti.estadoProducto || '',
+        estadoFuncional: (ti.cat || 'iphone') === 'iphone' ? (ti.estadoFuncional || null) : null,
       },
     };
   },
@@ -2979,6 +2993,9 @@ const Ventas = {
     const v = State.ventas.find(x => x.id === id);
     if (!v?.tradeIn?.modelo || !(v.tradeIn.valor > 0)) { toast('Esta venta no tiene un trade-in para ingresar.'); return; }
     if (this._tradeInEnStock(v)) { toast('El equipo de este trade-in ya figura en el stock.'); return; }
+    // Una venta anterior a 0.3.0 puede tener el canje sin estado funcional: no se inventa (decisión 2.4).
+    const faltaTI = State.faltaEstadoUsado({ cat: 'iphone', ...v.tradeIn });
+    if (faltaTI) { toast(`Del equipo de este trade-in falta ${faltaTI}: cargalo a mano desde Stock con el equipo a la vista.`); return; }
     if (!confirm(`¿Ingresar al stock el equipo del trade-in de la venta #${id} (${v.tradeIn.modelo})?\n\nSe crea un equipo NUEVO. Antes mirá en Stock que no esté ya cargado.`)) return;
     const alta = await this._altaTradeIn(v.tradeIn, v.cliente);
     if (!alta.id) {

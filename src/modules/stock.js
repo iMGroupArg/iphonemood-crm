@@ -1538,9 +1538,18 @@ const Stock = {
                   </select>
                 </div>
 
+                <!-- 0.3.0 (decisión 2.4): un iPhone usado entra con estado funcional y batería (1 a 100). -->
+                <div id="f-funcional-wrap" style="display:${(p.cat||'iphone')==='iphone'?'block':'none'};margin-bottom:12px">
+                  <label style="font-size:11px;color:var(--text-secondary);font-weight:600;display:block;margin-bottom:4px">Estado funcional <span style="font-weight:400">(obligatorio si es usado)</span></label>
+                  <select id="f-funcional" style="width:100%;font-size:12px;padding:7px 10px;border:1px solid var(--border-strong);border-radius:8px">
+                    <option value="">Seleccionar</option>
+                    ${State.ESTADO_FUNCIONAL_OPCIONES.map(e=>`<option ${p.estadoFuncional===e?'selected':''}>${State.esc(e)}</option>`).join('')}
+                  </select>
+                </div>
+
                 <div id="f-bateria-wrap" style="display:${['iphone','android','ipad'].includes(p.cat)?'block':'none'};margin-bottom:12px">
                   <label style="font-size:11px;color:var(--text-secondary);font-weight:600;display:block;margin-bottom:4px">Batería %</label>
-                  <input type="number" id="f-bateria" value="${p.bateriaPct??''}" placeholder="85" min="0" max="100" style="width:100%;font-size:12px;padding:7px 10px;border:1px solid var(--border-strong);border-radius:8px">
+                  <input type="number" id="f-bateria" value="${p.bateriaPct??''}" placeholder="85" min="1" max="100" step="1" style="width:100%;font-size:12px;padding:7px 10px;border:1px solid var(--border-strong);border-radius:8px">
                 </div>
 
                 <div id="f-mac-extra-wrap" style="display:${p.cat==='mac'?'block':'none'};margin-bottom:12px">
@@ -2129,6 +2138,7 @@ const Stock = {
     set('f-modelo-repuesto-wrap', cat === 'repuesto' ? 'block' : 'none');
     set('f-specs-grid', tieneStorageColor ? 'grid' : 'none');
     set('f-bateria-wrap', tieneBateria ? 'block' : 'none');
+    set('f-funcional-wrap', cat === 'iphone' ? 'block' : 'none');
     set('f-mac-extra-wrap', esMac ? 'block' : 'none');
     set('f-caracteristicas-wrap', esIMEI ? 'block' : 'none');
     const enPesos = this.esPrecioEnPesos(cat);
@@ -2216,6 +2226,7 @@ const Stock = {
     const ciclosBateria = document.getElementById('f-ciclos')?.value ? parseInt(document.getElementById('f-ciclos').value, 10) : null;
     const ram = document.getElementById('f-ram')?.value || '';
     const estadoProducto = document.getElementById('f-estado')?.value || '';
+    const estadoFuncional = cat === 'iphone' ? (document.getElementById('f-funcional')?.value || null) : null;
     const grado = document.getElementById('f-grado')?.value || 'Sin grado';
     const estadoInventario = document.getElementById('f-estado-inventario')?.value || 'disponible';
     const esim = document.getElementById('f-esim')?.checked || false;
@@ -2233,12 +2244,19 @@ const Stock = {
       notas: document.getElementById('f-notas').value,
       precioReventa, precioMayorista, costoReparacion,
       cantidad: cantidadNueva, cantidadDeclarada: cantidadNueva,
-      modelo, storage, color, bateriaPct, ciclosBateria, ram, estadoProducto, grado,
+      modelo, storage, color, bateriaPct, ciclosBateria, ram, estadoProducto, estadoFuncional, grado,
       esim, tieneCaja, numeroSerie, destacado: !!this._destacado, estadoInventario,
       imagenUrl: document.getElementById('f-imagen-url')?.value.trim() || '',
       // Solo tiene sentido en combos; en el resto se guarda vacío.
       comboItems: cat === 'combo' ? (document.getElementById('f-combo-items')?.value.trim() || '') : ''
     };
+    // 0.3.0 (decisión 2.4): un iPhone usado necesita estado estético, funcional y batería.
+    // Al editar uno cargado antes de la regla, solo se exige si ya estaba completo o si se
+    // tocó alguno de esos datos (la base, script 48, hace lo mismo). Nada se guarda a medias.
+    if (State.exigeEstadoUsadoAlEditar(existing, obj)) {
+      const falta = State.faltaEstadoUsado(obj);
+      if (falta) { toast(`Para un iPhone ${State.esUsadoControlado(obj) ? 'usado ' : ''}falta ${falta}.`); restoreBtn(); return; }
+    }
     // Un color o una capacidad escritos a mano para un modelo del catálogo se
     // suman al catálogo de ESE modelo, así la próxima vez ya están en la lista.
     // Solo se aprende de lo que se escribió a propósito: los valores sueltos que
@@ -2392,6 +2410,9 @@ const Stock = {
     if (!p) return;
     const cant = this.stockReal(p);
     if (cant < 2) return toast('Este producto ya tiene una sola unidad.');
+    // Cada unidad nueva es un alta: un iPhone usado necesita su estado completo (decisión 2.4).
+    const faltaLote = State.faltaEstadoUsado(p);
+    if (faltaLote) return toast(`Antes de separar, editá el lote y cargá ${faltaLote}.`);
 
     const confirmar = confirm(
       `¿Separar "${p.nombre}" en ${cant} unidades individuales?\n\n` +

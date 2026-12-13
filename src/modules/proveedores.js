@@ -1516,6 +1516,8 @@ const Proveedores = {
       <datalist id="ud-lista-colores">${opts(specs.c)}</datalist>
       <datalist id="ud-lista-storages">${opts(specs.s)}</datalist>`;
     const inputEst = 'width:100%;font-size:12px;padding:6px 8px;background:var(--bg);border:1px solid var(--border-strong);border-radius:6px;color:var(--text)';
+    // 0.3.0 (decisión 2.4): en un iPhone usado cada unidad lleva su estado funcional y su batería.
+    const usadoIphone = State.esUsadoControlado({ cat: item.cat || 'iphone', estadoProducto: item.estadoProducto || 'Nuevo / Sellado' });
     const rows = listas + Array.from({ length: item.cantidad }, (_, k) => {
       const u = unids[k] || {};
       return `<div style="background:var(--bg-secondary);border-radius:8px;padding:10px;margin-bottom:8px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;align-items:end">
@@ -1534,8 +1536,12 @@ const Proveedores = {
         </div>
         <div>
           <label style="font-size:10px;color:var(--text-secondary);display:block;margin-bottom:3px">Batería %</label>
-          <input class="ud-bateria" data-idx="${k}" type="number" min="0" max="100" value="${u.bateriaPct ?? ''}" placeholder="—" style="${inputEst}">
+          <input class="ud-bateria" data-idx="${k}" type="number" min="1" max="100" step="1" value="${u.bateriaPct ?? ''}" placeholder="—" style="${inputEst}">
         </div>
+        ${usadoIphone ? `<div style="grid-column:1/-1">
+          <label style="font-size:10px;color:var(--text-secondary);display:block;margin-bottom:3px">Estado funcional (obligatorio en un iPhone usado)</label>
+          <select class="ud-funcional" data-idx="${k}" style="${inputEst}"><option value="">Seleccionar</option>${State.ESTADO_FUNCIONAL_OPCIONES.map(e => `<option ${u.estadoFuncional === e ? 'selected' : ''}>${esc(e)}</option>`).join('')}</select>
+        </div>` : ''}
       </div>`;
     }).join('');
 
@@ -1562,11 +1568,13 @@ const Proveedores = {
     const colors = [...document.querySelectorAll('.ud-color')];
     const storages = [...document.querySelectorAll('.ud-storage')];
     const baterias = [...document.querySelectorAll('.ud-bateria')];
+    const funcionales = [...document.querySelectorAll('.ud-funcional')];
     const unidades = imeis.map((el, k) => ({
       imei: el.value.trim(),
       color: colors[k]?.value.trim() || '',
       storage: storages[k]?.value.trim() || '',
       bateriaPct: baterias[k]?.value ? parseInt(baterias[k].value, 10) : null,
+      estadoFuncional: funcionales[k]?.value || null,
     }));
     await DB.actualizarUnidadesItem(itemId, unidades);
     document.getElementById('prov-unid-overlay')?.remove();
@@ -1679,6 +1687,23 @@ const Proveedores = {
     catch(e) { toast('Error al confirmar: ' + e.message, 'error'); console.error(e); if (btn) { btn.disabled = false; btn.innerHTML = '📦 Confirmar e ingresar al stock'; } }
   },
 
+  // Los ítems de iPhone usado que no se pueden recibir todavía (faltan datos por unidad).
+  // Sin datos por unidad, la entrada es grupal y sin batería: un iPhone usado no puede entrar así.
+  recepcionIncompleta(items) {
+    return (items || []).filter((item) => {
+      const cat = item.cat || 'iphone';
+      const estadoProducto = item.estadoProducto || 'Nuevo / Sellado';
+      if (!State.esUsadoControlado({ cat, estadoProducto })) return false;
+      const unidades = Array.isArray(item.unidades) ? item.unidades : [];
+      if (!unidades.length) return true;
+      for (let k = 0; k < item.cantidad; k++) {
+        const ud = unidades[k] || {};
+        if (State.faltaEstadoUsado({ cat, estadoProducto, estadoFuncional: ud.estadoFuncional, bateriaPct: ud.bateriaPct })) return true;
+      }
+      return false;
+    }).map((item) => item.nombre);
+  },
+
   async __confirmarRecepcionInterno(loteId) {
     const fecha = document.getElementById('recep-fecha')?.value || new Date().toISOString().slice(0, 10);
     const custodio = document.getElementById('recep-custodio')?.value || '';
@@ -1692,6 +1717,13 @@ const Proveedores = {
     const totalUds = items.reduce((s, i) => s + i.cantidad, 0);
     const logPorUnidad = totalUds > 0 ? (comision + envio) / totalUds : 0;
 
+    // 0.3.0 (decisión 2.4): un iPhone usado no entra sin estado estético, funcional y batería
+    // por unidad. Se revisa todo ANTES de dar de alta nada, así no queda una recepción a medias.
+    const incompletos = this.recepcionIncompleta(items);
+    if (incompletos.length) {
+      toast(`Antes de recibir, cargá los datos por unidad (estado funcional y batería de 1 a 100) de: ${incompletos.join(', ')}.`);
+      return;
+    }
     let errores = 0;
     const CATS_IMEI = ['iphone','android','mac','ipad'];
     for (const item of items) {
@@ -1733,6 +1765,7 @@ const Proveedores = {
             // El estado sale de lo que se cargó en la orden: no todo lo que se le
             // compra a un proveedor entra nuevo/sellado.
             estadoProducto: item.estadoProducto || 'Nuevo / Sellado',
+            estadoFuncional: (item.cat || 'iphone') === 'iphone' ? (ud.estadoFuncional || null) : null,
           };
           const { id: newId, error } = await DB.guardarProductoStock(obj, null);
           if (error || !newId) { errores++; } else {
@@ -1741,7 +1774,7 @@ const Proveedores = {
               cotiz: obj.cotiz, proveedor: obj.proveedor, custodio, notas: obj.notas,
               estadoInventario: estadoIngreso, grado: obj.grado, estadoProducto: obj.estadoProducto,
               cantidad: 1, cantidadDeclarada: 1, imeis: esIMEI ? (ud.imei ? [ud.imei] : []) : undefined,
-              bateriaPct: ud.bateriaPct ?? null, ciclosBateria: null });
+              bateriaPct: ud.bateriaPct ?? null, ciclosBateria: null, estadoFuncional: obj.estadoFuncional });
             // Registrar el alta deja el ingreso del lote en el historial de stock,
             // igual que cuando se carga un producto a mano.
             await DB.registrarMovimientoStock(newId, 'alta',

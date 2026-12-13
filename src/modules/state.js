@@ -659,6 +659,37 @@ const State = {
   // incluidas las extra como 'ARS Mercado Pago'; si todavía no se cargaron sus cajas, los 5
   // de siempre. `monedas` = lista de monedas permitidas (['ARS'], ['USD','USDT']…) o null
   // para todas. Sin persona no se filtra por persona.
+  // ── Estado del usado (0.3.0, decisión 2.4) ──
+  // Un iPhone entra al stock con su estado estético; si es usado, además con el
+  // funcional y la batería (de 1 a 100). La base aplica la misma regla (script 48):
+  // esto solo avisa antes y con un texto claro, sin perder lo cargado.
+  // Las listas son las de la base (estado_usado_estetico / estado_usado_funcional, script 45).
+  ESTADO_ESTETICO_OPCIONES: ['Nuevo / Sellado', 'Excelente', 'Muy bueno', 'Bueno', 'Con detalles'],
+  ESTADO_FUNCIONAL_OPCIONES: ['Funciona todo', 'Con fallas'],
+  esUsadoControlado(o) {
+    return (o?.cat || 'iphone') === 'iphone' && String(o?.estadoProducto || '').trim() !== 'Nuevo / Sellado';
+  },
+  // '' si está completo; si no, qué falta (para un toast). Solo iPhone: el resto de los rubros no cambia.
+  faltaEstadoUsado(o) {
+    if ((o?.cat || 'iphone') !== 'iphone') return '';
+    const e = String(o?.estadoProducto || '').trim();
+    if (!this.ESTADO_ESTETICO_OPCIONES.includes(e)) return 'el estado del producto';
+    if (e === 'Nuevo / Sellado') return '';
+    const faltan = [];
+    if (!this.ESTADO_FUNCIONAL_OPCIONES.includes(o?.estadoFuncional)) faltan.push('el estado funcional');
+    const b = o?.bateriaPct;
+    if (!(Number.isInteger(b) && b >= 1 && b <= 100)) faltan.push('la batería (de 1 a 100 %)');
+    return faltan.join(' y ');
+  },
+  // Al editar: los usados cargados antes de esta regla pueden estar incompletos. Se exige
+  // completar solo si ya estaba completo o si se tocó alguno de los tres datos (igual que la base).
+  exigeEstadoUsadoAlEditar(antes, despues) {
+    if (!antes) return true;
+    const igual = antes.cat === despues.cat && String(antes.estadoProducto || '') === String(despues.estadoProducto || '')
+      && (antes.estadoFuncional || null) === (despues.estadoFuncional || null) && (antes.bateriaPct ?? null) === (despues.bateriaPct ?? null);
+    return !igual || !this.faltaEstadoUsado(antes);
+  },
+
   bolsillosPara(monedas, persona) {
     const ok = b => !monedas || monedas.includes(this.monedaDeBolsillo(b));
     const suyas = persona ? ((this.cajas || {})[persona] || {}) : null;

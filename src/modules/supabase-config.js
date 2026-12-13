@@ -84,7 +84,7 @@ const DB = {
         costoReparacion: Number(s.costo_reparacion) || 0,
         modelo: s.modelo || '', storage: s.storage || '', color: s.color || '',
         bateriaPct: s.bateria_pct ?? null, ciclosBateria: s.ciclos_bateria ?? null, ram: s.ram || '',
-        estadoProducto: s.estado_producto || '', grado: s.grado || 'Sin grado',
+        estadoProducto: s.estado_producto || '', estadoFuncional: s.estado_funcional || null, grado: s.grado || 'Sin grado',
         esim: !!s.esim, tieneCaja: !!s.tiene_caja, numeroSerie: s.numero_serie || '',
         destacado: !!s.destacado, estadoInventario: s.estado_inventario || 'disponible',
         imagenUrl: s.imagen_url || '', comboItems: s.combo_items || ''
@@ -843,6 +843,9 @@ const DB = {
       modelo: obj.modelo || null, storage: obj.storage || null, color: obj.color || null,
       bateria_pct: obj.bateriaPct || null, ciclos_bateria: obj.ciclosBateria || null, ram: obj.ram || null,
       estado_producto: obj.estadoProducto || null, grado: obj.grado || 'Sin grado',
+      // 0.3.0 (decisión 2.4): el estado funcional del usado. La columna llega con el script 45;
+      // si todavía no está, el paracaídas de abajo la saca y lo avisa.
+      estado_funcional: obj.estadoFuncional || null,
       esim: !!obj.esim, tiene_caja: !!obj.tieneCaja, numero_serie: obj.numeroSerie || null,
       destacado: !!obj.destacado, estado_inventario: obj.estadoInventario || 'disponible',
       imagen_url: obj.imagenUrl || null, combo_items: obj.comboItems || null

@@ -463,7 +463,7 @@ console.log('\n══ Mood Manager: bloque B (rubros, cotización, financiación
   const g = (await db.query(`SELECT public.mm__precios(999999, 999999999.999999, $1::jsonb) AS r`, [JSON.stringify(pag(1, 1, COEF9))])).rows[0].r;
   const wg = web(999999, 999999999.999999, 1, 1, COEF9);
   check('9.1 999.999 USD con una cotización de 999.999.999,999999: contado, lista y cuotas iguales a la web, al último dígito',
-    g.precioContado === wg.contado && g.precioLista === wg.lista && g.cuotas.bancarizadas.every((q) => { const e = wg.cuotas[`${q.cuotas}|${q.coef}`]; return e && q.monto === e[0] && q.total === e[1]; }),
+    g.precioContado === wg.contado && g.precioLista === wg.lista && g.cuotas.bancarizadas.length === COEF9.length && g.cuotas.bancarizadas.every((q) => { const e = wg.cuotas[`${q.cuotas}|${q.coef}`]; return e && q.monto === e[0] && q.total === e[1]; }),
     JSON.stringify([g, wg]));
   const enorme = (await db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, color, estado_producto, precio_ars, cotizacion, costo_usd, cantidad, estado_inventario)
       VALUES ('iPhone 14', 'iphone', 'iPhone 14', '128GB', 'Verde', 'Nuevo / Sellado', 1000001 * 1200, 1200, 500, 1, 'disponible') RETURNING id`)).rows[0].id;
@@ -481,9 +481,11 @@ console.log('\n══ Mood Manager: bloque B (rubros, cotización, financiación
   // 9.3 Alta de un rubro: toma el candado del rubro antes de leer (dos altas a la vez se hacen de a una).
   await db.query('BEGIN');
   await comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.rubro_marca_guardar('rubro_nuevo_9', 'im', false)`));
-  const candados = (await db.query(`SELECT count(*)::int n FROM pg_locks WHERE locktype = 'advisory' AND granted`)).rows[0].n;
+  // El candado de ESE rubro (la clave de 64 bits se guarda partida en classid y objid).
+  const candados = (await db.query(`SELECT count(*)::int n FROM pg_locks WHERE locktype = 'advisory' AND granted
+      AND ((classid::bigint << 32) | objid::bigint) = hashtextextended('rubros_marca:rubro_nuevo_9', 0)`)).rows[0].n;
   await db.query('ROLLBACK');
-  check('9.3 rubro_marca_guardar toma un candado por rubro durante la transacción', candados >= 1, String(candados));
+  check('9.3 rubro_marca_guardar toma el candado de ESE rubro durante la transacción', candados === 1, String(candados));
   // 9.4 Un concepto incluido en un cargo que quedó "falta" también es "falta" (su monto no se descontó).
   await guardarConcepto(db, F, 'im', 'comision_vendedor', 'contado', null, 'fijo_usd', 20, '{}', '');
   await guardarConcepto(db, F, 'im', 'comision_bancaria', 'contado', null, 'porcentaje', 1, '{}', '');

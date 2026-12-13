@@ -1072,6 +1072,24 @@ const Stock = {
     `;
   },
 
+  // 0.3.0 (decisión 2.1): el historial de precios lo escribe la base (script 49) en cada cambio,
+  // venga de donde venga. Acá solo se muestra. Sin el script corrido, se dice y no se inventa nada.
+  async renderPreciosProducto(stockId) {
+    const host = document.getElementById('precios-producto-host');
+    if (!host) return;
+    host.innerHTML = '<div class="hint" style="font-size:11.5px;color:var(--text-secondary);padding:8px 0">Cargando...</div>';
+    const r = await DB.historialPreciosStock(stockId);
+    if (r.error) { host.innerHTML = `<div class="hint" style="font-size:11.5px;color:var(--text-secondary);padding:8px 0">${State.esc(r.error)}</div>`; return; }
+    if (!r.cambios.length) { host.innerHTML = '<div class="hint" style="font-size:11.5px;color:var(--text-secondary);padding:8px 0">Sin cambios de precio registrados todavía.</div>'; return; }
+    const usd = (v) => (v == null ? '—' : `USD ${Number(v).toLocaleString('es-AR', { maximumFractionDigits: 2 })}`);
+    const ars = (v) => (v == null ? '' : ` · $ ${Math.round(Number(v)).toLocaleString('es-AR')}`);
+    host.innerHTML = r.cambios.map((c) => `
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid var(--border);font-size:11.5px">
+        <div>${c.anterior?.usd == null && c.anterior?.ars == null ? '<span class="badge b-gray">Alta</span> ' : `${State.esc(usd(c.anterior.usd))}<span style="color:var(--text-secondary)">${State.esc(ars(c.anterior.ars))}</span> → `}<strong>${State.esc(usd(c.nuevo?.usd))}</strong><span style="color:var(--text-secondary)">${State.esc(ars(c.nuevo?.ars))}</span></div>
+        <div style="text-align:right;color:var(--text-secondary)"><div>${this.fmtFechaHora(c.en)}</div><div>${State.esc(c.usuario || '')}</div></div>
+      </div>`).join('');
+  },
+
   async renderHistorialProducto(stockId) {
     const host = document.getElementById('historial-producto-host');
     if (!host) return;
@@ -1655,6 +1673,11 @@ const Stock = {
                 <div class="card-title" style="margin-bottom:8px"><i class="ti ti-history"></i> Historial de este producto</div>
                 <div id="historial-producto-host" style="max-height:180px;overflow-y:auto"></div>
               </div>
+              <!-- 0.3.0 (decisión 2.1): cada cambio de precio queda anotado (producto, antes, después, quién y cuándo). -->
+              <div style="margin-top:10px">
+                <div class="card-title" style="margin-bottom:8px"><i class="ti ti-currency-dollar"></i> Cambios de precio</div>
+                <div id="precios-producto-host" style="max-height:160px;overflow-y:auto"></div>
+              </div>
             ` : ''}
 
           </div>
@@ -1677,7 +1700,7 @@ const Stock = {
         this._actualizarSpecsDropdowns(p.modelo, p.storage || '', p.color || '');
       }
     }, 0);
-    if (mode === 'edit') this.renderHistorialProducto(id);
+    if (mode === 'edit') { this.renderHistorialProducto(id); this.renderPreciosProducto(id); }
   },
 
   // Modelo del formulario: el del desplegable o, con "Otro (escribir)", el que

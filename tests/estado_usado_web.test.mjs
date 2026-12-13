@@ -142,4 +142,23 @@ await caso('Ventas: el trade-in de un iPhone usado sin estado funcional no deja 
   assert.ok(avanzo === false || Ventas.step === 1);
 });
 
+
+await caso('Stock (decisión 2.1): el cajón de un producto muestra sus cambios de precio (antes → después, quién y cuándo); sin el script 49, lo dice', async () => {
+  const { DB, Stock, ctx } = entorno();
+  let pedido = null;
+  const host = { innerHTML: '' };
+  ctx.document.getElementById = (id) => (id === 'precios-producto-host' ? host : { style: {}, classList: { add() {}, remove() {} } });
+  DB.historialPreciosStock = async (id) => { pedido = id; return { cambios: [
+    { producto: 'iPhone 15', anterior: { usd: 1000, ars: 1200000 }, nuevo: { usd: 1150, ars: 1380000 }, usuario: 'empleado@prueba.invalid', en: '2026-12-13T12:00:00Z' },
+    { producto: 'iPhone 15', anterior: { usd: null, ars: null }, nuevo: { usd: 1000, ars: 1200000 }, usuario: 'franco@prueba.invalid', en: '2026-12-01T12:00:00Z' }] }; };
+  await Stock.renderPreciosProducto('s-1');
+  assert.strictEqual(pedido, 's-1');
+  assert.match(host.innerHTML, /USD 1\.000.*→.*USD 1\.150/s);
+  assert.match(host.innerHTML, /empleado@prueba\.invalid/);
+  assert.match(host.innerHTML, /Alta/);
+  DB.historialPreciosStock = async () => ({ cambios: [], error: 'El historial de precios llega con el script 49 (todavía no está corrido).' });
+  await Stock.renderPreciosProducto('s-1');
+  assert.match(host.innerHTML, /script 49/);
+});
+
 console.log(`\n${n} casos bien`);

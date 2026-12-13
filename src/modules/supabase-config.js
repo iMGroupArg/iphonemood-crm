@@ -916,6 +916,17 @@ const DB = {
     });
   },
 
+  // 0.3.0 (decisión 2.1): los cambios de precio de un producto, del más nuevo al más viejo (máx. 200).
+  //   → { cambios: [...] } o { cambios: [], error: 'texto para mostrar' }
+  async historialPreciosStock(stockId) {
+    const { data, error } = await supa.rpc('stock_precios_historial_listar', { p_stock_id: stockId });
+    if (error) {
+      const falta = /could not find|does not exist|PGRST202/i.test(`${error.code || ''} ${error.message || ''}`);
+      return { cambios: [], error: falta ? 'El historial de precios llega con el script 49 (todavía no está corrido).' : 'No se pudo leer el historial de precios.' };
+    }
+    return { cambios: Array.isArray(data) ? data : [] };
+  },
+
   async listarMovimientosStock(stockId) {
     let query = supa.from('stock_movimientos').select('*').order('creado_en', { ascending: false });
     if (stockId) query = query.eq('stock_id', stockId);

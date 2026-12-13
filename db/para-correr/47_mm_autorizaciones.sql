@@ -14,9 +14,17 @@
 --      cambia la referencia. Desvincular el renglón del stock (o borrar el equipo, si la base lo pone en NULL) y volver a
 --      vincular ESE MISMO equipo conservan la foto; vincularlo a OTRO equipo es una corrección y toma una foto nueva (con el
 --      precio de ese momento). La referencia del Plan Canje se calcula SOLO con esa foto.
---      Ventas que ya existían: se les toma la foto UNA vez, al correr este script, con lo que el stock tiene cargado en ese
---      momento (vendido_foto_origen = 'migracion'). Lo que falta queda vacío: no se inventa nada (sin estado → la
---      referencia dice "estado_sin_registrar"). Un renglón sin equipo de stock queda sin foto y nunca es referencia.
+--      SOLO INFORMACIÓN VERIFICABLE (decisión de Angel, 13/12): es referencia válida únicamente la foto tomada en el ALTA
+--      del renglón y dentro de las 24 h de registrada la venta (vendido_referencia_motivo NULL). Cualquier otra queda
+--      guardada con el MOTIVO por el que no vale y nunca es referencia:
+--        · 'venta_anterior_a_la_foto': ventas que ya existían al correr este script. NO se les toma foto: el stock de hoy
+--          no prueba cómo estaba el equipo al venderse (no se inventan estados, batería ni precio).
+--        · 'foto_posterior_a_la_venta': la foto se tomó al vincular el renglón después (o al darlo de alta más de 24 h
+--          después de registrada la venta): muestra el stock de ese momento, no el de la venta.
+--        · 'foto_del_stock_actual': foto que tomó una versión anterior de este script con el stock del día (solo puede
+--          existir en una base de pruebas): se conserva pero no vale.
+--        · 'sin_equipo_de_stock' / 'equipo_no_encontrado': no hay equipo del que tomar la foto.
+--      Una referencia con foto pero sin estado completo tampoco se usa (la referencia dice "estado_sin_registrar").
 --    · C7 — autorizaciones: resolver (aprobar o rechazar) un canje que superó el umbral. Solo un admin comercial con esa
 --      marca, desde Mood Manager (mm_autorizacion_resolver, con el registro de operaciones del 44) o desde el CRM web
 --      (autorizacion_resolver_web). Atada a la versión del canje y a la huella de sus condiciones: con una versión, una
@@ -53,7 +61,8 @@ ALTER TABLE public.venta_items
   ADD COLUMN IF NOT EXISTS vendido_bateria     INTEGER,
   ADD COLUMN IF NOT EXISTS vendido_precio_usd  NUMERIC,
   ADD COLUMN IF NOT EXISTS vendido_foto_en     TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS vendido_foto_origen TEXT;
+  ADD COLUMN IF NOT EXISTS vendido_foto_origen TEXT,
+  ADD COLUMN IF NOT EXISTS vendido_referencia_motivo TEXT;
 -- El equipo fotografiado (mismo tipo que stock_id): volver a vincular ESE equipo conserva la foto; otro equipo la renueva.
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'venta_items' AND column_name = 'vendido_stock_id') THEN
@@ -74,6 +83,13 @@ DO $$ BEGIN
       CHECK (vendido_foto_origen IS NULL OR vendido_foto_origen IN ('alta', 'vinculo', 'migracion'));
   END IF;
 END $$;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'venta_items_referencia_motivo_ck') THEN
+    ALTER TABLE public.venta_items ADD CONSTRAINT venta_items_referencia_motivo_ck
+      CHECK (vendido_referencia_motivo IS NULL OR vendido_referencia_motivo IN
+             ('venta_anterior_a_la_foto', 'foto_posterior_a_la_venta', 'foto_del_stock_actual', 'sin_equipo_de_stock', 'equipo_no_encontrado'));
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS venta_items_foto_modelo_idx ON public.venta_items (vendido_modelo, vendido_capacidad) WHERE vendido_foto_en IS NOT NULL;
 
 -- La batería del stock como entero de 1 a 100, o vacía (un valor raro no se convierte en otro).
@@ -84,24 +100,27 @@ $$;
 
 -- La foto la pone SIEMPRE la base: en el alta del renglón, o cuando se le cambia el equipo de stock por OTRO (vincular un
 -- renglón cargado a mano, corregir el equipo). Cualquier otro cambio del renglón (IMEI, precio, garantía) conserva la foto
--- tal cual, y también sacarle el equipo (stock_id a NULL, a mano o por el borrado del equipo): la venta sigue siendo lo que
--- fue. Lo que mande quien escribe en esas columnas se descarta.
+-- y su motivo tal cual, y también sacarle el equipo (stock_id a NULL, a mano o por el borrado del equipo): la venta sigue
+-- siendo lo que fue. Lo que mande quien escribe en esas columnas se descarta. Solo vale como referencia la foto del alta
+-- tomada dentro de las 24 h de registrada la venta; las demás llevan su motivo.
 CREATE OR REPLACE FUNCTION public.venta_items__foto() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
-DECLARE s RECORD;
+DECLARE s RECORD; v_venta TIMESTAMPTZ;
 BEGIN
-  IF TG_OP = 'UPDATE' AND (NEW.stock_id IS NOT DISTINCT FROM OLD.stock_id
-                           OR (OLD.vendido_foto_en IS NOT NULL AND (NEW.stock_id IS NULL OR NEW.stock_id = OLD.vendido_stock_id))) THEN
+  IF TG_OP = 'UPDATE' AND (NEW.stock_id IS NOT DISTINCT FROM OLD.stock_id OR NEW.stock_id IS NULL
+                           OR (OLD.vendido_foto_en IS NOT NULL AND NEW.stock_id = OLD.vendido_stock_id)) THEN
     NEW.vendido_categoria := OLD.vendido_categoria; NEW.vendido_modelo := OLD.vendido_modelo; NEW.vendido_capacidad := OLD.vendido_capacidad;
     NEW.vendido_estetico := OLD.vendido_estetico; NEW.vendido_funcional := OLD.vendido_funcional; NEW.vendido_bateria := OLD.vendido_bateria;
     NEW.vendido_precio_usd := OLD.vendido_precio_usd; NEW.vendido_stock_id := OLD.vendido_stock_id;
     NEW.vendido_foto_en := OLD.vendido_foto_en; NEW.vendido_foto_origen := OLD.vendido_foto_origen;
+    NEW.vendido_referencia_motivo := OLD.vendido_referencia_motivo;
     RETURN NEW;
   END IF;
   NEW.vendido_categoria := NULL; NEW.vendido_modelo := NULL; NEW.vendido_capacidad := NULL; NEW.vendido_estetico := NULL;
   NEW.vendido_funcional := NULL; NEW.vendido_bateria := NULL; NEW.vendido_precio_usd := NULL; NEW.vendido_stock_id := NULL;
-  NEW.vendido_foto_en := NULL; NEW.vendido_foto_origen := NULL;
+  NEW.vendido_foto_en := NULL; NEW.vendido_foto_origen := NULL; NEW.vendido_referencia_motivo := 'sin_equipo_de_stock';
   IF NEW.stock_id IS NOT NULL THEN
+    NEW.vendido_referencia_motivo := 'equipo_no_encontrado';
     SELECT st.categoria, st.modelo, st.storage, st.estado_producto, st.estado_funcional, st.bateria_pct INTO s
       FROM public.stock st WHERE st.id = NEW.stock_id;
     IF FOUND THEN
@@ -115,29 +134,36 @@ BEGIN
       NEW.vendido_stock_id := NEW.stock_id;
       NEW.vendido_foto_en := now();
       NEW.vendido_foto_origen := CASE TG_OP WHEN 'INSERT' THEN 'alta' ELSE 'vinculo' END;
+      SELECT v.creado_en INTO v_venta FROM public.ventas v WHERE v.id = NEW.venta_id;
+      NEW.vendido_referencia_motivo := CASE WHEN TG_OP = 'INSERT' AND v_venta IS NOT NULL AND now() <= v_venta + interval '24 hours'
+                                            THEN NULL ELSE 'foto_posterior_a_la_venta' END;
     END IF;
   END IF;
   RETURN NEW;
 END $$;
 
--- Ventas que ya existían: la foto se toma UNA vez acá, ANTES de prender el disparador (después, solo la toma él).
+-- Ventas que ya existían: NO se les toma foto (el stock de hoy no prueba cómo estaba el equipo al venderse). Solo se
+-- anota el motivo, ANTES de prender el disparador. Una foto 'migracion' de una versión anterior de este script (tomada con
+-- el stock del día) se conserva pero queda marcada: nunca es referencia. Volver a correrlo no cambia nada (el disparador
+-- siempre deja foto o motivo, así que solo quedan sin ninguno los renglones de antes del script).
 DROP TRIGGER IF EXISTS venta_items_foto_tg ON public.venta_items;
-UPDATE public.venta_items vi
-   SET vendido_categoria = NULLIF(btrim(st.categoria), ''), vendido_modelo = NULLIF(btrim(st.modelo), ''),
-       vendido_capacidad = NULLIF(btrim(st.storage), ''), vendido_estetico = NULLIF(btrim(st.estado_producto), ''),
-       vendido_funcional = NULLIF(btrim(st.estado_funcional), ''), vendido_bateria = public.mm__bateria_foto(st.bateria_pct::NUMERIC),
-       vendido_precio_usd = vi.precio_usd, vendido_stock_id = vi.stock_id, vendido_foto_en = now(), vendido_foto_origen = 'migracion'
-  FROM public.stock st
- WHERE st.id = vi.stock_id AND vi.vendido_foto_en IS NULL;
+UPDATE public.venta_items
+   SET vendido_referencia_motivo = CASE WHEN vendido_foto_origen = 'migracion' THEN 'foto_del_stock_actual' ELSE 'venta_anterior_a_la_foto' END
+ WHERE vendido_referencia_motivo IS NULL AND (vendido_foto_en IS NULL OR vendido_foto_origen = 'migracion');
 CREATE TRIGGER venta_items_foto_tg BEFORE INSERT OR UPDATE ON public.venta_items
   FOR EACH ROW EXECUTE FUNCTION public.venta_items__foto();
 
 -- La referencia del Plan Canje, SOLO con la foto (reemplaza la del 45, que leía el stock en vivo). Mismo criterio de
--- ventas que cuentan; un renglón sin foto no cuenta (nunca se adivina el equipo).
+-- ventas que cuentan; un renglón sin foto no cuenta (nunca se adivina el equipo). Una foto sin respaldo histórico
+-- (vendido_referencia_motivo no vacío) sale SIN estado: nunca coincide con un pedido y, si son las únicas de ese modelo y
+-- capacidad, la referencia dice "estado_sin_registrar".
 CREATE OR REPLACE FUNCTION public.mm__ventas_usadas(p_modelo TEXT, p_capacidad TEXT)
 RETURNS TABLE (precio_cent BIGINT, fecha DATE, cargada TIMESTAMPTZ, venta_id BIGINT, item_id BIGINT, estetico TEXT, funcional TEXT, bateria INTEGER)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
-  SELECT round(vi.vendido_precio_usd * 100)::BIGINT, v.fecha_venta, v.creado_en, v.id, vi.id, vi.vendido_estetico, vi.vendido_funcional, vi.vendido_bateria
+  SELECT round(vi.vendido_precio_usd * 100)::BIGINT, v.fecha_venta, v.creado_en, v.id, vi.id,
+         CASE WHEN vi.vendido_referencia_motivo IS NULL THEN vi.vendido_estetico END,
+         CASE WHEN vi.vendido_referencia_motivo IS NULL THEN vi.vendido_funcional END,
+         CASE WHEN vi.vendido_referencia_motivo IS NULL THEN vi.vendido_bateria END
     FROM public.venta_items vi
     JOIN public.ventas v ON v.id = vi.venta_id
    WHERE vi.vendido_foto_en IS NOT NULL
@@ -369,11 +395,13 @@ COMMIT;
 -- ── Verificación (✅ / ❌) ────────────────────────────────────────────────────
 SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
   SELECT '47.1' AS id, 'venta_items tiene las columnas de la foto y el disparador que la toma está prendido' AS control,
-         (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'venta_items' AND column_name LIKE 'vendido\_%') = 10
+         (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'venta_items' AND column_name LIKE 'vendido\_%') = 11
          AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.venta_items'::regclass AND tgname = 'venta_items_foto_tg' AND tgenabled IN ('O', 'A')) AS ok
-  UNION ALL SELECT '47.2', 'Cada renglón con equipo de stock existente tiene su foto, y toda foto tiene su precio (las ventas viejas, tomada al correr este script)',
-         NOT EXISTS (SELECT 1 FROM public.venta_items vi JOIN public.stock st ON st.id = vi.stock_id WHERE vi.vendido_foto_en IS NULL)
+  UNION ALL SELECT '47.2', 'Cada renglón tiene foto válida o el motivo por el que no vale; las ventas viejas, sin foto (no se reconstruyen con el stock de hoy)',
+         NOT EXISTS (SELECT 1 FROM public.venta_items WHERE vendido_foto_en IS NULL AND vendido_referencia_motivo IS NULL)
          AND NOT EXISTS (SELECT 1 FROM public.venta_items WHERE vendido_foto_en IS NOT NULL AND vendido_stock_id IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM public.venta_items WHERE vendido_foto_origen IN ('migracion', 'vinculo') AND vendido_referencia_motivo IS NULL)
+         AND (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) LIKE '%vendido_referencia_motivo IS NULL%'
   UNION ALL SELECT '47.3', 'La referencia del Plan Canje usa la foto (equipo y precio), no el stock en vivo',
          (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) LIKE '%vendido_modelo%'
          AND (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) LIKE '%vendido_precio_usd%'

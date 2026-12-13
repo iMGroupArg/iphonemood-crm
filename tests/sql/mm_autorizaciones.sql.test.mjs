@@ -4,8 +4,8 @@
 //   cd tests/sql && node mm_autorizaciones.sql.test.mjs
 //
 // Aceptación (contrato 1.2 §3, §6, §6.2): la referencia sale de la foto tomada al vender, y un cambio posterior del stock
-// (o su borrado) no la toca; nadie escribe la foto a mano; las ventas viejas quedan con la foto de la migración y lo que
-// falta no se inventa. Resolver: solo admin de la marca; versión, huella o configuración viejas → AUTORIZACION_DESACTUALIZADA;
+// (o su borrado) no la toca; nadie escribe la foto a mano; las ventas viejas NO se reconstruyen con el stock de hoy: quedan
+// sin foto y con el motivo (decisión de Angel, 13/12); una foto tomada después de la venta se guarda pero no es referencia. Resolver: solo admin de la marca; versión, huella o configuración viejas → AUTORIZACION_DESACTUALIZADA;
 // dos admins → uno resuelve y el otro YA_RESUELTA; repetir la misma operación devuelve lo mismo; vendedor → 403.
 import { PGlite } from '@electric-sql/pglite';
 import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto';
@@ -98,13 +98,20 @@ console.log('\n══ Mood Manager: foto de lo vendido (C16) y autorizaciones (C
 {
   const ctx = await base({ ventasAntes: [{ precio: 610, dias: 5 }, { precio: 700, dias: 3, funcional: null, modelo: 'iPhone 13', cap: '128GB' }] });
   const { db } = ctx;
-  const migradas = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e, vendido_funcional f, vendido_bateria b, vendido_modelo m FROM public.venta_items ORDER BY id`)).rows;
-  check('2 Ventas que ya existían: foto tomada al correr el 47 ("migracion"); lo que el stock no tenía queda vacío (no se inventa)',
-    migradas.length === 2 && migradas.every((x) => x.o === 'migracion') && migradas[0].e === 'Excelente' && migradas[0].b === 90 && migradas[1].f === null, JSON.stringify(migradas));
+  const migradas = (await db.query(`SELECT vendido_foto_origen o, vendido_foto_en f, vendido_estetico e, vendido_bateria b, vendido_modelo m, vendido_precio_usd p, vendido_referencia_motivo mot FROM public.venta_items ORDER BY id`)).rows;
+  check('2 Ventas que ya existían: SIN foto (el stock de hoy no prueba cómo estaban) y con el motivo "venta_anterior_a_la_foto"',
+    migradas.length === 2 && migradas.every((x) => x.o === null && x.f === null && x.e === null && x.b === null && x.m === null && x.p === null && x.mot === 'venta_anterior_a_la_foto'), JSON.stringify(migradas));
+  const c0 = await alta(ctx, { valor: 400 });
+  check('2 … y no son referencia (la venta vieja de 610 con el mismo equipo no cuenta: "nunca_vendido")', c0.referencia === null && c0.sinReferencia?.motivo === 'nunca_vendido', JSON.stringify(c0));
+  // Editar una venta vieja (sin cambiar el equipo) conserva su motivo; volver a correr el 47 no le inventa una foto.
+  await db.query(`UPDATE public.venta_items SET imei = '999' WHERE id = (SELECT min(id) FROM public.venta_items)`);
+  await db.exec(SQL('mm_autorizaciones.sql'));
+  const tras = (await db.query(`SELECT vendido_foto_en f, vendido_referencia_motivo mot FROM public.venta_items ORDER BY id LIMIT 1`)).rows[0];
+  check('2 Editar la venta vieja y volver a correr el 47 no le toma foto ni le cambia el motivo', tras.f === null && tras.mot === 'venta_anterior_a_la_foto', JSON.stringify(tras));
 
   const v = await vender(ctx, { precio: 600, dias: 2 });
   const foto = (await db.query(`SELECT * FROM public.venta_items WHERE id = $1`, [v.item])).rows[0];
-  check('2 Una venta nueva toma la foto del stock al darse de alta ("alta")', foto.vendido_foto_origen === 'alta' && foto.vendido_modelo === ctx.modelo
+  check('2 Una venta nueva toma la foto del stock al darse de alta ("alta", válida: sin motivo)', foto.vendido_foto_origen === 'alta' && foto.vendido_referencia_motivo === null && foto.vendido_modelo === ctx.modelo
     && foto.vendido_capacidad === ctx.cap && foto.vendido_estetico === 'Excelente' && foto.vendido_funcional === 'Funciona todo' && foto.vendido_bateria === 90, JSON.stringify(foto));
 
   // El stock cambia DESPUÉS de vender: la referencia no.
@@ -145,21 +152,51 @@ console.log('\n══ Mood Manager: foto de lo vendido (C16) y autorizaciones (C
   // Un renglón cargado a mano (sin stock) no tiene foto; al vincularlo, la toma ("vinculo").
   const manual = await vender(ctx, { sinStock: true, precio: 555 });
   const antes = (await db.query(`SELECT vendido_foto_en FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0].vendido_foto_en;
+  const motAntes = (await db.query(`SELECT vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0].m;
   await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [manual.stock, manual.item]);
-  const vinc = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0];
-  check('2 Sin equipo de stock no hay foto (nunca es referencia); al vincularlo se toma ("vinculo")', antes === null && vinc.o === 'vinculo' && vinc.e === 'Excelente', JSON.stringify([antes, vinc]));
+  const vinc = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e, vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0];
+  check('2 Sin equipo de stock no hay foto ("sin_equipo_de_stock"); al vincularlo se toma ("vinculo") pero NO vale: "foto_posterior_a_la_venta"',
+    antes === null && motAntes === 'sin_equipo_de_stock' && vinc.o === 'vinculo' && vinc.e === 'Excelente' && vinc.m === 'foto_posterior_a_la_venta', JSON.stringify([antes, motAntes, vinc]));
   // Vincularlo a OTRO equipo es una corrección: foto nueva (con el precio de ese momento).
   const otroEq = await vender(ctx, { estetico: 'Muy bueno', bateria: 80 });
   await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [otroEq.stock, manual.item]);
   const corr = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e, vendido_bateria b, vendido_precio_usd::float p FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0];
   check('2 Cambiar el renglón a otro equipo de stock toma una foto nueva ("vinculo")', corr.o === 'vinculo' && corr.e === 'Muy bueno' && corr.b === 80 && corr.p === 555, JSON.stringify(corr));
+  // Una foto posterior a la venta nunca es referencia: un iPhone 13 128GB vendido sin stock y vinculado después.
+  const tarde = await vender(ctx, { sinStock: true, modelo: 'iPhone 13', cap: '128GB', precio: 450 });
+  await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [tarde.stock, tarde.item]);
+  const st = await alta(ctx, { valor: 400, equipo: { modelo: 'iPhone 13', capacidad: '128GB' } });
+  check('2 Foto tomada al vincular después: no es referencia (sus únicas ventas no tienen estado verificable → "estado_sin_registrar")',
+    st.referencia === null && st.sinReferencia?.motivo === 'estado_sin_registrar', JSON.stringify(st));
+  // El alta de un renglón más de 24 h después de registrada la venta tampoco vale.
+  const vieja = (await db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta, creado_en) VALUES ('x','cerrada',current_date - 3, now() - interval '3 days') RETURNING id`)).rows[0].id;
+  const sv = (await db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, estado_producto, estado_funcional, bateria_pct) VALUES ('x','iphone','iPhone 12','128GB','Excelente','Funciona todo',90) RETURNING id`)).rows[0].id;
+  const it = (await db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, precio_usd) VALUES ($1,$2,'x',300) RETURNING vendido_foto_origen o, vendido_referencia_motivo m`, [vieja, sv])).rows[0];
+  const c12 = await alta(ctx, { valor: 100, equipo: { modelo: 'iPhone 12', capacidad: '128GB' } });
+  check('2 Renglón agregado más de 24 h después de registrar la venta: foto guardada con "foto_posterior_a_la_venta", no es referencia',
+    it.o === 'alta' && it.m === 'foto_posterior_a_la_venta' && c12.referencia === null, JSON.stringify([it, c12]));
 
   // Batería rara: vacía, no "corregida".
   const rara = await vender(ctx, { bateria: 0, modelo: 'iPhone 12', cap: '64GB' });
   check('2 Una batería de 0 en el stock queda vacía en la foto', (await db.query(`SELECT vendido_bateria b FROM public.venta_items WHERE id = $1`, [rara.item])).rows[0].b === null);
-  // Una venta vieja sin estado funcional: "estado_sin_registrar" (no se usa como referencia ni se completa).
-  const sr = await alta(ctx, { valor: 400, equipo: { modelo: 'iPhone 13', capacidad: '128GB' } });
-  check('2 Venta vieja sin estado funcional: sin referencia, motivo estado_sin_registrar', sr.referencia === null && sr.sinReferencia?.motivo === 'estado_sin_registrar', JSON.stringify(sr));
+  // Una venta nueva de un equipo sin estado funcional cargado: "estado_sin_registrar" (no se completa).
+  await vender(ctx, { funcional: null, modelo: 'iPhone 11', cap: '64GB' });
+  const sr = await alta(ctx, { valor: 400, equipo: { modelo: 'iPhone 11', capacidad: '64GB' } });
+  check('2 Venta sin estado funcional: sin referencia, motivo estado_sin_registrar', sr.referencia === null && sr.sinReferencia?.motivo === 'estado_sin_registrar', JSON.stringify(sr));
+}
+{
+  // Una foto "migracion" de una versión anterior del 47 (tomada con el stock del día): se conserva pero no vale.
+  const ctx = await base();
+  const { db } = ctx;
+  const v = await vender(ctx, { precio: 610 });
+  await db.query(`ALTER TABLE public.venta_items DISABLE TRIGGER venta_items_foto_tg`);
+  await db.query(`UPDATE public.venta_items SET vendido_foto_origen = 'migracion', vendido_referencia_motivo = NULL WHERE id = $1`, [v.item]);
+  await db.query(`ALTER TABLE public.venta_items ENABLE TRIGGER venta_items_foto_tg`);
+  const ver = (await db.exec(SQL('mm_autorizaciones.sql'))).at(-1).rows;
+  const fila = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e, vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [v.item])).rows[0];
+  const c = await alta(ctx, { valor: 400 });
+  check('2 Una foto "migracion" anterior queda con "foto_del_stock_actual", se conserva y no es referencia; la verificación sigue ✅',
+    fila.o === 'migracion' && fila.e === 'Excelente' && fila.m === 'foto_del_stock_actual' && c.referencia === null && ver.every((r) => r.resultado === '✅'), JSON.stringify([fila, c, ver]));
 }
 
 // ── 3 · C7: resolver desde Mood Manager ────────────────────────────────────────

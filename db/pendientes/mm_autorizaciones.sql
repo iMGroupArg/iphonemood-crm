@@ -201,11 +201,14 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
     'nota', NULLIF(a.nota, ''))
 $$;
 
--- Gancho de C8 (bloque D): qué pasa con los presupuestos que esperaban este canje. Hasta que exista C8, nada.
+-- Gancho de C8 (bloque D): el presupuesto que esperaba este canje queda vigente (aprobado, si todos sus canjes están en
+-- regla) o canje_rechazado. Lo hace el script 49 SOLO si ya existe: el orden de los scripts no importa.
 CREATE OR REPLACE FUNCTION public.mm__canje_al_resolver(p_canje UUID, p_version INTEGER, p_decision TEXT) RETURNS VOID
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
-  RETURN;
+  IF to_regprocedure('public.mm__presupuestos_al_cambiar_canje(uuid, integer, text)') IS NOT NULL THEN
+    PERFORM public.mm__presupuestos_al_cambiar_canje(p_canje, p_version, p_decision);
+  END IF;
 END $$;
 
 -- El núcleo común de las dos entradas. El admin YA está controlado (y su fila bloqueada) por quien llama.
@@ -249,6 +252,13 @@ BEGIN
      OR c.version_actual <> a.objeto_version OR v.estado <> 'pendiente' OR cfg.marca IS NULL
      OR (a.condiciones ->> 'config_version')::INTEGER IS DISTINCT FROM cfg.version THEN
     r := public.mm__error(409, 'AUTORIZACION_DESACTUALIZADA', 'El canje o la configuración cambiaron: esa autorización ya no vale.'); RETURN;
+  END IF;
+  -- Un borrador que venció no se autoriza (contrato §6): su pedido queda anulado (script 49, si existe).
+  IF to_regprocedure('public.mm__presupuesto_de_version_vencido(uuid, integer)') IS NOT NULL THEN
+    IF public.mm__presupuesto_de_version_vencido(c.id, a.objeto_version) THEN
+      UPDATE public.autorizaciones SET estado = 'anulada', anulada_motivo = 'presupuesto vencido' WHERE id = a.id;
+      r := public.mm__error(409, 'AUTORIZACION_DESACTUALIZADA', 'El presupuesto que esperaba este canje venció: esa autorización ya no vale.'); RETURN;
+    END IF;
   END IF;
 
   UPDATE public.autorizaciones SET estado = CASE v_decision WHEN 'aprobar' THEN 'aprobada' ELSE 'rechazada' END,

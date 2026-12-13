@@ -24,6 +24,10 @@
 -- ══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 BEGIN;
 
+-- La clasificación "a pedido" del CRM (script stock_a_pedido): se repite el ADD COLUMN IF NOT EXISTS, como hacen los demás
+-- scripts que la usan, para no depender del orden. Ya corrida, no cambia nada.
+ALTER TABLE public.stock ADD COLUMN IF NOT EXISTS a_pedido BOOLEAN NOT NULL DEFAULT FALSE;
+
 DO $$ BEGIN
   IF to_regprocedure('public.mm__entrada(text, boolean)') IS NULL OR to_regprocedure('public.mm__ref_blue()') IS NULL THEN
     RAISE EXCEPTION 'Antes de este script hay que correr el 44 (mm_base) y el 45 (mm_canje).';
@@ -313,7 +317,8 @@ BEGIN
 END $$;
 
 -- Las unidades que Mood Manager puede presupuestar para una marca (0.3.0: iphone), disponibles y con precio. UN solo criterio
--- para el catálogo, la rentabilidad y (en el bloque D) el presupuesto.
+-- para el catálogo, la rentabilidad y el presupuesto (bloque D). Con existencias, o EXPRESAMENTE a pedido (stock.a_pedido,
+-- la clasificación que ya tiene el CRM; decisión de Angel 2.2): un agotado sin a_pedido no se presupuesta.
 CREATE OR REPLACE FUNCTION public.mm__unidades_presupuestables(p_marca TEXT)
 RETURNS SETOF public.stock
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
@@ -321,7 +326,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
     JOIN public.rubros_marca r ON r.rubro = lower(btrim(COALESCE(s.categoria, ''))) AND r.marca = p_marca AND r.presupuestable_mm
    WHERE s.estado_inventario = 'disponible' AND COALESCE(s.precio_ars, 0) > 0 AND COALESCE(s.cotizacion, 0) > 0
      AND round(s.precio_ars::NUMERIC / s.cotizacion::NUMERIC) BETWEEN 1 AND 1000000            -- de 1 a 1.000.000 USD (límite técnico: cada paso del precio entra en 2^53)
-     AND GREATEST(COALESCE(array_length(s.imeis, 1), 0), COALESCE(s.cantidad, 0)) > 0          -- con existencias (lo mismo que informa "unidades")
+     AND (COALESCE(s.a_pedido, false)                                                            -- a pedido: sin stock físico, a propósito
+          OR GREATEST(COALESCE(array_length(s.imeis, 1), 0), COALESCE(s.cantidad, 0)) > 0)       -- con existencias (lo mismo que informa "unidades")
 $$;
 
 CREATE OR REPLACE FUNCTION public.mm__unidad(s public.stock, p_cot NUMERIC, p_pag JSONB) RETURNS JSONB
@@ -331,7 +337,8 @@ LANGUAGE sql STABLE SET search_path = public, pg_temp AS $$
     'color', s.color, 'estado', s.estado_producto,
     'tipo', CASE WHEN lower(COALESCE(s.estado_producto, '')) LIKE '%sellado%' OR lower(COALESCE(s.estado_producto, '')) LIKE '%nuevo%' THEN 'nuevo' ELSE 'usado' END,
     'bateria', s.bateria_pct,
-    'unidades', GREATEST(COALESCE(array_length(s.imeis, 1), 0), COALESCE(s.cantidad, 0))
+    'unidades', GREATEST(COALESCE(array_length(s.imeis, 1), 0), COALESCE(s.cantidad, 0)),
+    'disponibilidad', CASE WHEN COALESCE(s.a_pedido, false) THEN 'a_pedido' ELSE 'inmediata' END
   ) || public.mm__precios(round(s.precio_ars::NUMERIC / s.cotizacion::NUMERIC)::INTEGER, p_cot, p_pag)
 $$;
 

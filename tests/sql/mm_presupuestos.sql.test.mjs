@@ -1,0 +1,536 @@
+// Banco de pruebas de db/pendientes/mm_presupuestos.sql (script 49: presupuestos C8, proyección pública C12, historial C13,
+// envío C9 e historial de precios del stock) contra un Postgres REAL (pglite), sobre los scripts 44–47, con los privilegios
+// de Supabase.
+//
+//   cd tests/sql && node mm_presupuestos.sql.test.mjs
+//
+// Aceptación (contrato §5, §6, §7.4, §8; decisiones de Angel 2.1 y 2.2 del 13/12): los importes los calcula la base con los
+// pasos de la web; crear exige la huella de lo que se vio (precio, dólar, financiación o canje cambiados → PRECIO_CAMBIO);
+// canje igual al precio sí, mayor no; un presupuesto no toca el stock; cada versión de canje en un solo presupuesto; aprobar,
+// rechazar, revalorar y cambiar la configuración mueven el estado; el envío consume un permiso de un solo uso, nunca se
+// reintenta solo y un incierto queda incierto; lo público no lleva nada interno; el historial pagina sin repetir ni saltear.
+// Las esperas entre conexiones (dos creaciones o dos envíos a la vez) van en mm_presupuestos.concurrencia.test.mjs.
+import { PGlite } from '@electric-sql/pglite';
+import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto';
+import crypto from 'node:crypto';
+import { SQL, ESQUEMA_MINIMO, SECRETO_MM, hashMm, actor, cargarActores, comoWeb } from './lib/base_mm.mjs';
+
+let ok = 0, fail = 0;
+const check = (n, cond, det = '') => { cond ? ok++ : fail++; console.log(`${cond ? '  ok  ' : ' FALLA'} │ ${n}${cond ? '' : '  → ' + String(det).slice(0, 700)}`); };
+const falla = async (fn) => { try { await fn(); return null; } catch (e) { return String(e.message || e).slice(0, 300); } };
+const uuid = () => crypto.randomUUID();
+const ref = (n) => 'c1_' + crypto.createHash('sha256').update(String(n)).digest('hex');
+const comoAnon = async (db, fn) => { await db.query('SET ROLE anon'); try { return await fn(); } finally { await db.query('RESET ROLE'); } };
+const val = (x) => x.rows[0].r;
+const PAGOS = {
+  contado_factor: 1, lista_factor: 1.45,
+  otros: { cuotas: [{ n: 3, coef: 0.9, mostrar: true }, { n: 6, coef: 1, mostrar: true }, { n: 9, coef: 1.05, mostrar: false }, { n: 12, coef: 1.1, mostrar: true }] },
+  promo: { titulo: 'Promo Macro', cuotas: [{ n: 6, coef: 0.85, mostrar: true }] },
+};
+const DOLAR = 1500;
+
+async function base({ sin49 = false } = {}) {
+  const db = new PGlite({ extensions: { pgcrypto } });
+  await db.exec(ESQUEMA_MINIMO);
+  await db.exec('CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA extensions');
+  await db.exec(SQL('catalogo_modelos_publico.sql'));
+  await db.exec(SQL('mm_base.sql'));
+  await db.query(`INSERT INTO public.mm_config (clave, valor) VALUES ('rpc_secret_sha256', $1)`, [hashMm(SECRETO_MM)]);
+  await cargarActores((s, p) => db.query(s, p));
+  await db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', $1), ('pagos_config', $2)`, [String(DOLAR), JSON.stringify(PAGOS)]);
+  await db.exec(SQL('mm_canje.sql'));
+  await db.query(`INSERT INTO public.usuarios_autorizados (email, activo) VALUES ('angel@prueba.invalid', true), ('franco@prueba.invalid', true), ('empleado@prueba.invalid', true)`);
+  await db.exec(SQL('mm_comercial.sql'));
+  await comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`UPDATE public.configuracion SET valor = $1 WHERE clave = 'ref_blue'`, [String(DOLAR)]));
+  await db.exec(SQL('mm_autorizaciones.sql'));
+  const { rows: [m] } = await db.query(`SELECT modelo, capacidades[1] AS cap FROM public.catalogo_modelos_publico WHERE array_length(capacidades,1) > 0 ORDER BY orden, modelo LIMIT 1`);
+  const ctx = { db, modelo: m.modelo, cap: m.cap };
+  if (!sin49) ctx.verificacion = (await db.exec(SQL('mm_presupuestos.sql'))).at(-1).rows;
+  // Costos cargados para contado (para que la rentabilidad sea completa).
+  for (const k of ['comision_vendedor', 'comision_bancaria', 'gastos_directos']) {
+    await comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.mm_costo_concepto_guardar('im', $1, 'contado', NULL, $2, $3, '{}'::text[], '')`,
+      [k, k === 'gastos_directos' ? 'fijo_usd' : 'porcentaje', k === 'gastos_directos' ? 10 : 2]));
+  }
+  return ctx;
+}
+
+// Un equipo del stock (por defecto un iPhone nuevo de 1000 USD con costo 700, 1 unidad).
+async function equipo(ctx, o = {}) {
+  const { rows: [s] } = await ctx.db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, color, estado_producto, estado_funcional, bateria_pct, precio_ars, cotizacion, costo_usd, cantidad, estado_inventario, a_pedido)
+      VALUES ($1,'iphone',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'disponible',$12) RETURNING id`,
+    [o.nombre ?? 'iPhone 15 128GB Negro', o.modelo ?? 'iPhone 15', o.storage ?? '128GB', o.color ?? 'Negro', o.estado ?? 'Nuevo / Sellado', o.funcional ?? null, o.bateria ?? null,
+     (o.usd ?? 1000) * 1200, 1200, o.costo ?? 700, o.cantidad ?? 1, o.aPedido ?? false]);
+  return s.id;
+}
+const rpcAnon = (db, sql, params) => comoAnon(db, async () => val(await db.query(sql, params)));
+const conv = (n = 1, canal = 'whatsapp') => ({ ref: ref(n), canal });
+const simular = (ctx, cuerpo, quien = 'lautaro', negocio = 'im') =>
+  rpcAnon(ctx.db, `SELECT public.mm_presupuesto_simular($1, $2::jsonb, $3, $4::jsonb) AS r`, [SECRETO_MM, actor(quien), negocio, JSON.stringify(cuerpo)]);
+const crearCon = (ctx, cuerpo, op = uuid(), quien = 'lautaro', negocio = 'im') =>
+  rpcAnon(ctx.db, `SELECT public.mm_presupuesto_crear($1, $2::jsonb, $3::uuid, $4, $5::jsonb) AS r`, [SECRETO_MM, actor(quien), op, negocio, JSON.stringify(cuerpo)]);
+// Simular y crear con la huella que devolvió la simulación (lo que hace la app al confirmar).
+async function presupuesto(ctx, cuerpo, quien = 'lautaro') {
+  const s = await simular(ctx, cuerpo, quien);
+  if (s.status !== 200) return { s };
+  const op = uuid();
+  const c = await crearCon(ctx, { ...cuerpo, huella: s.cuerpo.resumen.huella }, op, quien);
+  return { s, c, op, p: c.cuerpo?.presupuesto };
+}
+const leer = (ctx, id, quien = 'lautaro', negocio = 'im') =>
+  rpcAnon(ctx.db, `SELECT public.mm_presupuesto_leer($1, $2::jsonb, $3, $4::uuid) AS r`, [SECRETO_MM, actor(quien), negocio, id]);
+const listar = (ctx, o = {}, quien = 'lautaro', negocio = 'im') =>
+  rpcAnon(ctx.db, `SELECT public.mm_presupuestos_listar($1, $2::jsonb, $3, $4, $5, NULL, NULL, $6::timestamptz, $7::uuid) AS r`,
+    [SECRETO_MM, actor(quien), negocio, o.ref ?? null, o.estado ?? null, o.antesEn ?? null, o.antesId ?? null]);
+const preparar = (ctx, id, cuerpo = { reenviar: false }, op = uuid(), quien = 'lautaro', negocio = 'im') =>
+  rpcAnon(ctx.db, `SELECT public.mm_presupuesto_preparar_envio($1, $2::jsonb, $3::uuid, $4, $5::uuid, $6::jsonb) AS r`, [SECRETO_MM, actor(quien), op, negocio, id, JSON.stringify(cuerpo)]);
+const consumir = (ctx, d, quien = 'lautaro', token = d.token) =>
+  rpcAnon(ctx.db, `SELECT public.mm_presupuesto_consumir_despacho($1, $2::jsonb, $3::uuid, $4) AS r`, [SECRETO_MM, actor(quien), d.id, token]);
+const marcar = (ctx, d, resultado, mref = null, quien = 'lautaro') =>
+  rpcAnon(ctx.db, `SELECT public.mm_presupuesto_marcar_envio($1, $2::jsonb, $3::uuid, $4, $5, $6, NULL) AS r`, [SECRETO_MM, actor(quien), d.id, d.token, resultado, mref]);
+const recuperar = (ctx) => rpcAnon(ctx.db, `SELECT public.mm_envios_recuperar($1) AS r`, [SECRETO_MM]);
+const reconciliar = (ctx, op, quien = 'lautaro', negocio = 'im') =>
+  rpcAnon(ctx.db, `SELECT public.mm_operacion_reconciliar($1, $2::jsonb, $3::uuid, $4) AS r`, [SECRETO_MM, actor(quien), op, negocio]);
+const canje = async (ctx, o = {}, quien = 'lautaro') => (await rpcAnon(ctx.db, `SELECT public.mm_canje_registrar($1, $2::jsonb, $3::uuid, 'im', $4::jsonb) AS r`,
+  [SECRETO_MM, actor(quien), uuid(), JSON.stringify({ conversacion: conv(o.chat ?? 1), valor: o.valor ?? 300, moneda: o.moneda ?? 'USD',
+    equipo: { modelo: ctx.modelo, capacidad: ctx.cap, estadoEstetico: 'Excelente', estadoFuncional: 'Funciona todo', bateria: 90, ...(o.equipo || {}) } })])).cuerpo.canje;
+const resolver = async (ctx, canjeId, decision, quien = 'angel') => {
+  const a = (await ctx.db.query(`SELECT * FROM public.autorizaciones WHERE objeto_id = $1 ORDER BY pedida_en DESC LIMIT 1`, [canjeId])).rows[0];
+  return rpcAnon(ctx.db, `SELECT public.mm_autorizacion_resolver($1, $2::jsonb, $3::uuid, 'im', $4::uuid, $5::jsonb) AS r`,
+    [SECRETO_MM, actor(quien), uuid(), a.id, JSON.stringify({ objetoVersion: a.objeto_version, huellaCondiciones: a.huella, decision })]);
+};
+// Una venta de referencia (usado igual, 600 USD) para que un canje tenga referencia.
+async function ventaReferencia(ctx, precio = 600) {
+  const { rows: [s] } = await ctx.db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, estado_producto, estado_funcional, bateria_pct, costo_usd, cantidad, estado_inventario)
+      VALUES ('x','iphone',$1,$2,'Excelente','Funciona todo',90,400,0,'vendido') RETURNING id`, [ctx.modelo, ctx.cap]);
+  const { rows: [v] } = await ctx.db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('Cliente Secreto','cerrada', current_date - 2) RETURNING id`);
+  await ctx.db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, costo_usd, precio_usd, es_regalo) VALUES ($1,$2,'x',400,$3,false)`, [v.id, s.id, precio]);
+}
+const sinTrigger = async (db, tabla, fn) => { await db.query(`ALTER TABLE public.${tabla} DISABLE TRIGGER USER`); try { await fn(); } finally { await db.query(`ALTER TABLE public.${tabla} ENABLE TRIGGER USER`); } };
+const codigo = (r) => r?.cuerpo?.codigo;
+// Math.round de JavaScript (para comprobar a mano los pasos de la web).
+const R = (x) => Math.round(x);
+
+console.log('\n══ Mood Manager: presupuestos, proyección pública, historial y envío (script 49) ══\n');
+
+// ── 1 · Corre limpio, dos veces; sin los enganches del 45/47, frena ───────────────
+{
+  const ctx = await base();
+  check('1 La verificación 49.1–49.5 da todo ✅', ctx.verificacion.length === 5 && ctx.verificacion.every((r) => r.resultado === '✅'), JSON.stringify(ctx.verificacion));
+  const e2 = await falla(() => ctx.db.exec(SQL('mm_presupuestos.sql')));
+  check('1 Corre otra vez sin romper (idempotente)', e2 === null, e2);
+  const e45 = await falla(async () => { await ctx.db.exec(SQL('mm_canje.sql')); await ctx.db.exec(SQL('mm_autorizaciones.sql')); });
+  const v49 = Object.fromEntries((await ctx.db.exec(SQL('mm_presupuestos.sql').split('COMMIT;')[1])).at(-1).rows.map((r) => [r.id, r.resultado]));
+  check('1 Volver a correr el 45 y el 47 después del 49 no rompe los enganches (49.4 sigue ✅)', e45 === null && v49['49.4'] === '✅', JSON.stringify([e45, v49]));
+}
+{
+  const ctx = await base({ sin49: true });
+  const viejo = SQL('mm_canje.sql').replace(/  IF to_regprocedure\('public\.mm__presupuestos_al_cambiar_canje[\s\S]*?END IF;\n/, '');
+  await ctx.db.exec(viejo);
+  const e = await falla(() => ctx.db.exec(SQL('mm_presupuestos.sql')));
+  if (e) await ctx.db.exec('ROLLBACK').catch(() => {});
+  check('1 Con un 45 sin los enganches de presupuestos, el 49 se frena ("volver a correr los scripts 45 y 47 actualizados")', viejo !== SQL('mm_canje.sql') && /45 y 47 actualizados/.test(e || ''), e);
+}
+
+// ── 2 · C8: un iPhone nuevo, un usado, varios; importes con los pasos de la web; no toca el stock ──
+{
+  const ctx = await base();
+  const { db } = ctx;
+  const n1 = await equipo(ctx);
+  const u1 = await equipo(ctx, { nombre: 'iPhone 13 128GB Azul', modelo: 'iPhone 13', estado: 'Excelente', funcional: 'Funciona todo', bateria: 88, usd: 450, costo: 300 });
+  const s1 = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null });
+  const r1 = s1.cuerpo?.resumen;
+  const contado = R(1000 * DOLAR);
+  check('2 Simular un iPhone nuevo: precio de contado = Math.round(1000 × 1500), total = subtotal, huella y quedará vigente',
+    s1.status === 200 && r1.items[0].precioContado === contado && r1.subtotalContado === contado && r1.totalAPagar === contado && r1.pago.metodo === 'contado'
+    && r1.pago.total === contado && /^[0-9a-f]{64}$/.test(r1.huella) && r1.quedara === 'vigente' && r1.cotizacion.fuente === 'ref_blue' && r1.items[0].tipo === 'nuevo'
+    && r1.items[0].disponibilidad === 'inmediata', JSON.stringify(s1));
+  const opc3 = r1.opcionesPago.find((o) => o.metodo === 'bancarizada' && o.cuotas === 3);
+  const lista = R(R(1000 * DOLAR) * 1.45), tot3 = R(lista * 0.9), cuota3 = R(tot3 / 3);
+  check('2 Cuotas sobre el saldo con los pasos de la web: lista, total del plan, cuota; total = 3 × cuota; las ocultas no aparecen',
+    opc3 && opc3.monto === cuota3 && opc3.total === cuota3 * 3 && !r1.opcionesPago.some((o) => o.cuotas === 9 && o.metodo === 'bancarizada')
+    && r1.opcionesPago.some((o) => o.metodo === 'macro' && o.cuotas === 6), JSON.stringify(r1.opcionesPago));
+  check('2 La simulación trae la rentabilidad estimada (interna) y no escribe nada', s1.cuerpo.rentabilidad?.tipo === 'estimada'
+    && (await db.query(`SELECT count(*)::int n FROM public.mm_presupuestos`)).rows[0].n === 0 && (await db.query(`SELECT count(*)::int n FROM public.mm_conversaciones`)).rows[0].n === 0,
+    JSON.stringify(s1.cuerpo.rentabilidad));
+  const stockAntes = (await db.query(`SELECT id, cantidad, estado_inventario FROM public.stock ORDER BY id`)).rows;
+  const a = await presupuesto(ctx, { conversacion: conv(), unidades: [n1, u1], canjes: [], pago: { metodo: 'bancarizada', cuotas: 3 } });
+  const stockDesp = (await db.query(`SELECT id, cantidad, estado_inventario FROM public.stock ORDER BY id`)).rows;
+  check('2 Crear con varios equipos (uno nuevo y uno usado): vigente, con número, items, unidades, disponibilidad y la cotización usada',
+    a.c?.status === 200 && a.p.estado === 'vigente' && /^[0-9]+$/.test(a.p.numero) && a.p.items.length === 2 && a.p.unidades[1] === u1 && a.p.disponibilidad.join() === 'inmediata,inmediata'
+    && a.p.cotizacion.valor === DOLAR && a.p.pago.metodo === 'bancarizada' && a.p.pago.cuotas === 3 && a.p.pago.total === a.p.pago.monto * 3 && a.c.cuerpo.operacionId === a.op,
+    JSON.stringify(a.c));
+  check('2 Crear un presupuesto NO toca el stock (ni cantidad ni estado: no reserva ni vende)', JSON.stringify(stockAntes) === JSON.stringify(stockDesp));
+  const fila = (await db.query(`SELECT * FROM public.mm_presupuestos WHERE id = $1`, [a.p.id])).rows[0];
+  check('2 Se guarda en el CRM con el chat por referencia opaca, la marca, el vendedor y la vigencia de 2 días; sin datos del cliente',
+    fila.conversacion_ref === ref(1) && fila.marca === 'im' && fila.canal === 'whatsapp' && Math.abs((new Date(fila.vence_en) - new Date(fila.creado_en)) / 86400000 - 2) < 0.01
+    && !JSON.stringify(fila).includes('Cliente'), JSON.stringify(fila).slice(0, 300));
+  const usado = fila.resumen.items[1];
+  check('2 El usado guarda su batería y tipo; el nuevo no lleva batería', usado.tipo === 'usado' && usado.bateria === 88 && fila.resumen.items[0].bateria === null, JSON.stringify(fila.resumen.items));
+  const rep = await crearCon(ctx, { conversacion: conv(), unidades: [n1, u1], canjes: [], pago: { metodo: 'bancarizada', cuotas: 3 }, huella: a.s.cuerpo.resumen.huella }, a.op);
+  check('2 Repetir la MISMA operación devuelve el mismo presupuesto (no crea otro)', rep.status === 200 && rep.cuerpo.presupuesto.id === a.p.id
+    && (await db.query(`SELECT count(*)::int n FROM public.mm_presupuestos`)).rows[0].n === 1, JSON.stringify(rep));
+  const otro = await crearCon(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null, huella: a.s.cuerpo.resumen.huella }, a.op);
+  check('2 La misma operación con otro pedido: 409 OPERACION_CAMBIADA', otro.status === 409 && codigo(otro) === 'OPERACION_CAMBIADA', JSON.stringify(otro));
+  const rc = await reconciliar(ctx, a.op);
+  check('2 Reconciliar la operación de creación: hecha', rc.cuerpo?.estado === 'hecha', JSON.stringify(rc));
+  const precioMandado = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null, precio: 1 });
+  check('2 Mandar un precio: 400 CAMPO_NO_PERMITIDO (los precios los pone el CRM)', precioMandado.status === 400 && codigo(precioMandado) === 'CAMPO_NO_PERMITIDO', JSON.stringify(precioMandado));
+  const conHuella = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null, huella: 'a'.repeat(64) });
+  check('2 Simular con una huella inventada: 400 CAMPO_NO_PERMITIDO', conHuella.status === 400, JSON.stringify(conHuella));
+  const malaH = await crearCon(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null, huella: 'b'.repeat(64) });
+  check('2 Crear con una huella que no es la de lo calculado: 409 PRECIO_CAMBIO con el resumen nuevo, sin guardar nada',
+    malaH.status === 409 && codigo(malaH) === 'PRECIO_CAMBIO' && malaH.cuerpo.resumen?.totalAPagar === contado
+    && (await db.query(`SELECT count(*)::int n FROM public.mm_presupuestos`)).rows[0].n === 1, JSON.stringify(malaH));
+}
+
+// ── 3 · Disponibilidad: a pedido sí, agotado no (decisión 2.2) ────────────────────
+{
+  const ctx = await base();
+  const { db } = ctx;
+  await db.query(`ALTER TABLE public.stock DROP CONSTRAINT IF EXISTS stock_a_pedido_sin_imei`);   // la propuesta para iPhone (pendiente de Angel)
+  const ap = await equipo(ctx, { nombre: 'iPhone 17 Pro 256GB', modelo: 'iPhone 17 Pro', aPedido: true, cantidad: 0, usd: 1500 });
+  const ag = await equipo(ctx, { nombre: 'iPhone 14 128GB', modelo: 'iPhone 14', cantidad: 0 });
+  const cat = await rpcAnon(db, `SELECT public.mm_catalogo($1, $2::jsonb, 'im') AS r`, [SECRETO_MM, actor('lautaro')]);
+  const enCat = cat.cuerpo.unidades.find((u) => u.id === ap);
+  check('3 El catálogo muestra el equipo a pedido (stock 0) marcado "a_pedido" y no muestra el agotado', enCat?.disponibilidad === 'a_pedido' && enCat.unidades === 0
+    && !cat.cuerpo.unidades.some((u) => u.id === ag), JSON.stringify(cat.cuerpo.unidades));
+  const a = await presupuesto(ctx, { conversacion: conv(), unidades: [ap], canjes: [], pago: null });
+  check('3 Un presupuesto de un equipo a pedido se crea con el precio vigente del CRM y queda marcado a pedido', a.c?.status === 200 && a.p.disponibilidad[0] === 'a_pedido'
+    && a.s.cuerpo.resumen.items[0].precioContado === R(1500 * DOLAR), JSON.stringify(a.c));
+  const pub = (await db.query(`SELECT public.mm__presupuesto_publico(p) AS r FROM public.mm_presupuestos p WHERE id = $1`, [a.p.id])).rows[0].r;
+  check('3 Lo público dice que está sujeto a confirmación de disponibilidad y plazo (nunca entrega inmediata)', pub.aPedido === true && /confirmación de disponibilidad y plazo/.test(pub.avisoAPedido)
+    && pub.equipos[0].disponibilidad === 'a_pedido', JSON.stringify(pub));
+  const ago = await simular(ctx, { conversacion: conv(), unidades: [ag], canjes: [], pago: null });
+  check('3 Un agotado que no está a pedido no se presupuesta: 409 UNIDAD_INVALIDA', ago.status === 409 && codigo(ago) === 'UNIDAD_INVALIDA', JSON.stringify(ago));
+  const vend = await equipo(ctx, { nombre: 'iPhone 12', modelo: 'iPhone 12' });
+  await db.query(`UPDATE public.stock SET estado_inventario = 'vendido' WHERE id = $1`, [vend]);
+  const sv = await simular(ctx, { conversacion: conv(), unidades: [vend], canjes: [], pago: null });
+  check('3 Un equipo vendido tampoco: 409 UNIDAD_INVALIDA', codigo(sv) === 'UNIDAD_INVALIDA', JSON.stringify(sv));
+}
+
+// ── 4 · Historial de precios (decisión 2.1) y cambios durante la creación ─────────
+{
+  const ctx = await base();
+  const { db } = ctx;
+  const n1 = await equipo(ctx);
+  const viejo = await presupuesto(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null });
+  const s = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null });
+  // Un empleado del stock (usuario autorizado del CRM web, no admin comercial) cambia el precio.
+  const e = await falla(() => comoWeb(db, 'authenticated', 'empleado@prueba.invalid', () => db.query(`UPDATE public.stock SET precio_ars = $1 WHERE id = $2`, [1100 * 1200, n1])));
+  const h = (await db.query(`SELECT * FROM public.stock_precios_historial WHERE stock_id = $1 ORDER BY id`, [n1])).rows;
+  check('4 Un empleado del stock cambia el precio y queda registrado: producto, anterior, nuevo, usuario y fecha',
+    e === null && h.length === 2 && h[1].usuario === 'empleado@prueba.invalid' && Number(h[1].precio_usd_anterior) === 1000 && Number(h[1].precio_usd_nuevo) === 1100
+    && h[1].producto === 'iPhone 15 128GB Negro' && h[1].cambiado_en && h[0].precio_ars_anterior === null, JSON.stringify([e, h]));
+  const sinCambio = (await falla(() => db.query(`UPDATE public.stock SET cantidad = 2 WHERE id = $1`, [n1]))) === null
+    && (await db.query(`SELECT count(*)::int n FROM public.stock_precios_historial WHERE stock_id = $1`, [n1])).rows[0].n === 2;
+  check('4 Cambiar otra cosa (cantidad) no deja historial de precio', sinCambio);
+  const borrar = await falla(() => db.query(`DELETE FROM public.stock_precios_historial`));
+  const verAnon = await falla(() => comoAnon(db, () => db.query(`SELECT * FROM public.stock_precios_historial`)));
+  check('4 El historial de precios no se borra, y anon no lo lee', /no se edita ni se borra/.test(borrar || '') && verAnon !== null, JSON.stringify([borrar, verAnon]));
+  const lista = await comoWeb(db, 'authenticated', 'empleado@prueba.invalid', async () => (await db.query(`SELECT public.stock_precios_historial_listar($1) AS r`, [n1])).rows[0].r);
+  check('4 El CRM web lo lista (del más nuevo al más viejo)', lista.length === 2 && lista[0].nuevo.usd === 1100 && lista[0].usuario === 'empleado@prueba.invalid', JSON.stringify(lista));
+  const c = await crearCon(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null, huella: s.cuerpo.resumen.huella });
+  check('4 Cambio de precio entre simular y crear: 409 PRECIO_CAMBIO con el precio nuevo; no se guarda', codigo(c) === 'PRECIO_CAMBIO' && c.cuerpo.resumen.items[0].precioUsd === 1100
+    && (await db.query(`SELECT count(*)::int n FROM public.mm_presupuestos`)).rows[0].n === 1, JSON.stringify(c));
+  const guardado = await leer(ctx, viejo.p.id);
+  check('4 El presupuesto ya guardado conserva su importe original (el cambio de precio no lo toca)', guardado.cuerpo.presupuesto.totalAPagar === R(1000 * DOLAR), JSON.stringify(guardado));
+  const s2 = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null });
+  await comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`UPDATE public.configuracion SET valor = '1600' WHERE clave = 'ref_blue'`));
+  const c2 = await crearCon(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null, huella: s2.cuerpo.resumen.huella });
+  check('4 Cambio de cotización entre simular y crear: PRECIO_CAMBIO con el dólar nuevo', codigo(c2) === 'PRECIO_CAMBIO' && c2.cuerpo.resumen.cotizacion.valor === 1600, JSON.stringify(c2));
+  const s3 = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: { metodo: 'bancarizada', cuotas: 6 } });
+  await db.query(`UPDATE public.configuracion SET valor = $1 WHERE clave = 'pagos_config'`, [JSON.stringify({ ...PAGOS, otros: { cuotas: [{ n: 6, coef: 1.2, mostrar: true }] } })]);
+  const c3 = await crearCon(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: { metodo: 'bancarizada', cuotas: 6 }, huella: s3.cuerpo.resumen.huella });
+  check('4 Financiación cambiada entre simular y crear: PRECIO_CAMBIO', codigo(c3) === 'PRECIO_CAMBIO', JSON.stringify(c3));
+  const p9 = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: { metodo: 'bancarizada', cuotas: 3 } });
+  check('4 Un plan que ya no está visible: 400 PAGO_INVALIDO', p9.status === 400 && codigo(p9) === 'PAGO_INVALIDO', JSON.stringify(p9));
+  const pm = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: { metodo: 'cripto', cuotas: 1 } });
+  check('4 Un método inexistente: 400 PAGO_INVALIDO', codigo(pm) === 'PAGO_INVALIDO', JSON.stringify(pm));
+  await db.query(`UPDATE public.configuracion SET valor = 'roto' WHERE clave = 'pagos_config'`);
+  const pr = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null });
+  check('4 Financiación ilegible en el CRM: 503 NO_DISPONIBLE (nunca se cotiza con un error de carga)', pr.status === 503, JSON.stringify(pr));
+}
+
+// ── 5 · Canjes: sin referencia, dentro, en el límite, sobre el umbral, igual y mayor al precio ──
+{
+  const ctx = await base();
+  const { db } = ctx;
+  await ventaReferencia(ctx, 600);
+  const n1 = await equipo(ctx);
+  const sinRef = await canje(ctx, { valor: 200, equipo: { estadoEstetico: 'Bueno', bateria: 70 } });
+  const dentro = await canje(ctx, { valor: 300 });
+  const limite = await canje(ctx, { valor: 450 });       // 75 % de 600: justo en el límite
+  const sobre = await canje(ctx, { valor: 451 });
+  check('5 Los canjes quedan: sin referencia aceptado, dentro y en el límite aceptados, sobre el umbral pendiente',
+    sinRef.estado === 'aceptada' && sinRef.referencia === null && dentro.estado === 'aceptada' && limite.estado === 'aceptada' && sobre.estado === 'pendiente',
+    JSON.stringify([sinRef.estado, dentro.estado, limite.estado, sobre.estado]));
+  const a = await presupuesto(ctx, { conversacion: conv(), unidades: [n1], canjes: [{ canjeId: sinRef.id, version: 1 }, { canjeId: dentro.id, version: 1 }], pago: null });
+  const r = a.s.cuerpo.resumen;
+  check('5 Con dos canjes aceptados: total = subtotal − canjes (en centavos), vigente, cada canje con su valor en pesos y dólares',
+    a.c.status === 200 && a.p.estado === 'vigente' && r.totalAPagar === R(1000 * DOLAR) - 500 * DOLAR && r.canjes[0].valorPesos === 200 * DOLAR && r.canjes[1].valorUsd === 300,
+    JSON.stringify(r));
+  const rent = a.c.cuerpo.rentabilidad;
+  check('5 Rentabilidad: el canje entra como parte de lo cobrado (precio = dinero + canjes), no como gasto',
+    rent.canjes === 500 && Math.abs(rent.precio - (rent.dinero + 500)) < 0.01 && Math.abs(rent.dinero - 500) < 0.01 && rent.componentes.find((c) => c.concepto === 'costo_producto').monto === 700,
+    JSON.stringify(rent));
+  const reuso = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [{ canjeId: dentro.id, version: 1 }], pago: null });
+  check('5 Una versión de canje ya usada en otro presupuesto: 409 CANJE_EN_OTRO_PRESUPUESTO con el número', codigo(reuso) === 'CANJE_EN_OTRO_PRESUPUESTO' && reuso.cuerpo.error.includes(a.p.numero), JSON.stringify(reuso));
+  const b = await presupuesto(ctx, { conversacion: conv(), unidades: [n1], canjes: [{ canjeId: limite.id, version: 1 }], pago: null });
+  check('5 Canje justo en el límite: vigente', b.p?.estado === 'vigente', JSON.stringify(b.c));
+  const c = await presupuesto(ctx, { conversacion: conv(), unidades: [n1], canjes: [{ canjeId: sobre.id, version: 1 }], pago: null });
+  check('5 Canje sobre el umbral: queda borrador_pendiente y no se puede mandar (CANJE_PENDIENTE)', c.p?.estado === 'borrador_pendiente' && c.s.cuerpo.resumen.quedara === 'borrador_pendiente'
+    && codigo(await preparar(ctx, c.p.id)) === 'CANJE_PENDIENTE', JSON.stringify(c.c));
+  const otraConv = await canje(ctx, { valor: 100, chat: 2 });
+  const oc = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [{ canjeId: otraConv.id, version: 1 }], pago: null });
+  check('5 Un canje de otra conversación: 400 CANJE_INVALIDO', codigo(oc) === 'CANJE_INVALIDO', JSON.stringify(oc));
+  const vieja = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [{ canjeId: otraConv.id, version: 2 }], pago: null });
+  check('5 Pedir una versión que no es la vigente: CANJE_INVALIDO o CANJE_CAMBIADO (nunca se usa)', ['CANJE_INVALIDO', 'CANJE_CAMBIADO'].includes(codigo(vieja)), JSON.stringify(vieja));
+  // Igual al precio: sin diferencia, solo contado. Mayor: rechazado con los dos importes.
+  const barato = await equipo(ctx, { nombre: 'iPhone 11', modelo: 'iPhone 11', usd: 300 });
+  const igual = await canje(ctx, { valor: 300 * 1500 / 100 * 100, moneda: 'ARS', chat: 3, equipo: { estadoEstetico: 'Bueno', bateria: 60 } });
+  const ig = await simular(ctx, { conversacion: conv(3), unidades: [barato], canjes: [{ canjeId: igual.id, version: 1 }], pago: null });
+  check('5 Canje IGUAL al precio: total 0, solo contado (un intercambio sin diferencia)', ig.status === 200 && ig.cuerpo.resumen.totalAPagar === 0 && ig.cuerpo.resumen.opcionesPago.length === 1, JSON.stringify(ig));
+  const ig3 = await simular(ctx, { conversacion: conv(3), unidades: [barato], canjes: [{ canjeId: igual.id, version: 1 }], pago: { metodo: 'bancarizada', cuotas: 3 } });
+  check('5 … y con cuotas: 400 PAGO_INVALIDO (no hay saldo que financiar)', codigo(ig3) === 'PAGO_INVALIDO', JSON.stringify(ig3));
+  const mayor = await canje(ctx, { valor: 301, chat: 4, equipo: { estadoEstetico: 'Bueno', bateria: 60 } });
+  const my = await simular(ctx, { conversacion: conv(4), unidades: [barato], canjes: [{ canjeId: mayor.id, version: 1 }], pago: null });
+  check('5 Canje MAYOR al precio: 409 CANJE_MAYOR_AL_PRECIO con los dos importes', codigo(my) === 'CANJE_MAYOR_AL_PRECIO' && /\$ 451\.500,00/.test(my.cuerpo.error) && /\$ 450\.000,00/.test(my.cuerpo.error), JSON.stringify(my));
+}
+
+// ── 6 · Autorizaciones: aprobar (MM y web), rechazar, revalorar, configuración, vencido ──
+{
+  const ctx = await base();
+  const { db } = ctx;
+  await ventaReferencia(ctx, 600);
+  const n1 = await equipo(ctx), n2 = await equipo(ctx), n3 = await equipo(ctx), n4 = await equipo(ctx), n5 = await equipo(ctx);
+  const nuevoPend = async (chat) => { const c = await canje(ctx, { valor: 500, chat }); return { c, p: (await presupuesto(ctx, { conversacion: conv(chat), unidades: [n1], canjes: [{ canjeId: c.id, version: 1 }], pago: null })).p }; };
+  const A = await nuevoPend(1);
+  const yo = await resolver(ctx, A.c.id, 'aprobar', 'lautaro');
+  check('6 Un vendedor no aprueba (tampoco el suyo): 403 y el presupuesto sigue en borrador', yo.status === 403 && (await leer(ctx, A.p.id)).cuerpo.presupuesto.estado === 'borrador_pendiente', JSON.stringify(yo));
+  const ap = await resolver(ctx, A.c.id, 'aprobar', 'angel');
+  check('6 Angel aprueba desde Mood Manager: el presupuesto pasa a vigente', ap.status === 200 && (await leer(ctx, A.p.id)).cuerpo.presupuesto.estado === 'vigente', JSON.stringify(ap));
+  const B = await nuevoPend(2);
+  const aw = (await db.query(`SELECT * FROM public.autorizaciones WHERE objeto_id = $1`, [B.c.id])).rows[0];
+  const web = await falla(() => comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.autorizacion_resolver_web($1, $2, $3, 'aprobar', NULL)`, [aw.id, aw.objeto_version, aw.huella])));
+  check('6 Franco aprueba desde el CRM web: también pasa a vigente', web === null && (await leer(ctx, B.p.id)).cuerpo.presupuesto.estado === 'vigente', web);
+  const C = await nuevoPend(3);
+  await resolver(ctx, C.c.id, 'rechazar', 'franco');
+  check('6 Rechazo: el presupuesto queda canje_rechazado y no se manda', (await leer(ctx, C.p.id)).cuerpo.presupuesto.estado === 'canje_rechazado' && codigo(await preparar(ctx, C.p.id)) === 'NO_VIGENTE');
+  // Revalorar un canje usado: el presupuesto queda desactualizado (y la autorización vieja no se hereda).
+  const rv = await rpcAnon(db, `SELECT public.mm_canje_revalorar($1, $2::jsonb, $3::uuid, 'im', $4::uuid, $5::jsonb) AS r`, [SECRETO_MM, actor('lautaro'), uuid(), A.c.id,
+    JSON.stringify({ versionBase: 1, valor: 520, moneda: 'USD', motivo: 'otro valor', equipo: { modelo: ctx.modelo, capacidad: ctx.cap, estadoEstetico: 'Excelente', estadoFuncional: 'Funciona todo', bateria: 90 } })]);
+  check('6 Revalorar un canje de un presupuesto vigente: el presupuesto queda desactualizado', rv.status === 200 && (await leer(ctx, A.p.id)).cuerpo.presupuesto.estado === 'desactualizado'
+    && codigo(await preparar(ctx, A.p.id)) === 'NO_VIGENTE', JSON.stringify(rv));
+  // Cambio de configuración con un borrador esperando: desactualizado y su pedido anulado; uno vigente conserva lo suyo.
+  const D = await nuevoPend(4);
+  const cfg = (await db.query(`SELECT version FROM public.canje_configuracion WHERE marca = 'im'`)).rows[0].version;
+  const ec = await falla(() => comoWeb(db, 'authenticated', 'angel@prueba.invalid', () => db.query(`SELECT public.canje_configuracion_cambiar('im', 80, 30, $1)`, [cfg])));
+  const audD = (await db.query(`SELECT estado, anulada_motivo FROM public.autorizaciones WHERE objeto_id = $1`, [D.c.id])).rows[0];
+  check('6 Cambio de configuración: el borrador que esperaba queda desactualizado y su pedido anulado; el vigente (B) sigue vigente',
+    ec === null && (await leer(ctx, D.p.id)).cuerpo.presupuesto.estado === 'desactualizado' && audD.estado === 'anulada' && (await leer(ctx, B.p.id)).cuerpo.presupuesto.estado === 'vigente',
+    JSON.stringify([ec, audD]));
+  const viejoCfg = await canje(ctx, { valor: 100, chat: 5, equipo: { estadoEstetico: 'Bueno', bateria: 50 } });
+  const cfg2 = (await db.query(`SELECT version FROM public.canje_configuracion WHERE marca = 'im'`)).rows[0].version;
+  await comoWeb(db, 'authenticated', 'angel@prueba.invalid', () => db.query(`SELECT public.canje_configuracion_cambiar('im', 70, 30, $1)`, [cfg2]));
+  const dsc = await simular(ctx, { conversacion: conv(5), unidades: [n2], canjes: [{ canjeId: viejoCfg.id, version: 1 }], pago: null });
+  check('6 Un canje evaluado con la configuración anterior: 409 CANJE_DESACTUALIZADO', codigo(dsc) === 'CANJE_DESACTUALIZADO', JSON.stringify(dsc));
+  // Un borrador vencido: su autorización ya no se resuelve (se anula) y la recuperación lo marca vencido.
+  const E = await nuevoPend(6);
+  await sinTrigger(db, 'mm_presupuestos', () => db.query(`UPDATE public.mm_presupuestos SET vence_en = now() - interval '1 minute', creado_en = now() - interval '3 days' WHERE id = $1`, [E.p.id]));
+  const rvenc = await resolver(ctx, E.c.id, 'aprobar', 'angel');
+  const autE = (await db.query(`SELECT estado FROM public.autorizaciones WHERE objeto_id = $1`, [E.c.id])).rows[0];
+  check('6 Aprobar el canje de un borrador vencido: AUTORIZACION_DESACTUALIZADA y el pedido queda anulado', codigo(rvenc) === 'AUTORIZACION_DESACTUALIZADA' && autE.estado === 'anulada', JSON.stringify([rvenc, autE]));
+  const F = await nuevoPend(7);
+  await sinTrigger(db, 'mm_presupuestos', () => db.query(`UPDATE public.mm_presupuestos SET vence_en = now() - interval '1 minute', creado_en = now() - interval '3 days' WHERE id = $1`, [F.p.id]));
+  const rec = await recuperar(ctx);
+  check('6 La recuperación marca vencido el borrador y anula su pedido de autorización', rec.cuerpo.borradores >= 1 && (await leer(ctx, F.p.id)).cuerpo.presupuesto.estado === 'vencido'
+    && (await db.query(`SELECT estado FROM public.autorizaciones WHERE objeto_id = $1`, [F.c.id])).rows[0].estado === 'anulada', JSON.stringify(rec));
+  // Un vigente vencido: se informa vencido y no se manda; su link deja de andar.
+  const G = (await presupuesto(ctx, { conversacion: conv(8), unidades: [n3], canjes: [], pago: null })).p;
+  const tokG = (await db.query(`SELECT token FROM public.mm_presupuestos WHERE id = $1`, [G.id])).rows[0].token;
+  await sinTrigger(db, 'mm_presupuestos', () => db.query(`UPDATE public.mm_presupuestos SET vence_en = now() - interval '1 minute', creado_en = now() - interval '3 days' WHERE id = $1`, [G.id]));
+  const lg = await leer(ctx, G.id);
+  const tg = (await comoAnon(db, () => db.query(`SELECT public.mm_presupuesto_por_token($1) AS r`, [tokG]))).rows[0].r;
+  check('6 Presupuesto vencido: se informa vencido, NO_VIGENTE al mandar, sin token y su link público no devuelve nada',
+    lg.cuerpo.presupuesto.estado === 'vencido' && lg.cuerpo.presupuesto.token === null && codigo(await preparar(ctx, G.id)) === 'NO_VIGENTE' && tg === null, JSON.stringify([lg, tg]));
+}
+
+// ── 7 · Permisos, marca y protección de datos internos ────────────────────────────
+{
+  const ctx = await base();
+  const { db } = ctx;
+  const n1 = await equipo(ctx, { costo: 777.77 });
+  await ventaReferencia(ctx, 600);
+  const cj = await canje(ctx, { valor: 300 });
+  const a = await presupuesto(ctx, { conversacion: conv(), unidades: [n1], canjes: [{ canjeId: cj.id, version: 1 }], pago: null });
+  const deAngel = await presupuesto(ctx, { conversacion: conv(9), unidades: [n1], canjes: [], pago: null }, 'angel');
+  check('7 Un vendedor no lee el presupuesto de otro (404 NO_EXISTE); el admin lee todos los de su marca',
+    codigo(await leer(ctx, deAngel.p.id)) === 'NO_EXISTE' && (await leer(ctx, a.p.id, 'franco')).status === 200);
+  const pf = await leer(ctx, a.p.id, 'parfum', 'parfum');
+  const pfm = await leer(ctx, a.p.id, 'parfum', 'im');
+  check('7 Otra marca: no lo ve (NO_EXISTE con su marca; MARCA_INCORRECTA si pide la ajena)', codigo(pf) === 'NO_EXISTE' && codigo(pfm) === 'MARCA_INCORRECTA', JSON.stringify([pf, pfm]));
+  const otraMarca = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [], pago: null }, 'parfum', 'parfum');
+  check('7 Una vendedora de Parfum no presupuesta un iPhone de iPhone Mood (la conversación es de otra marca o el equipo no es de su marca)',
+    ['MARCA_INCORRECTA', 'UNIDAD_INVALIDA'].includes(codigo(otraMarca)), JSON.stringify(otraMarca));
+  const pub = (await db.query(`SELECT public.mm__presupuesto_publico(p) AS r FROM public.mm_presupuestos p WHERE id = $1`, [a.p.id])).rows[0].r;
+  const tok = (await db.query(`SELECT token FROM public.mm_presupuestos WHERE id = $1`, [a.p.id])).rows[0].token;
+  const porToken = (await comoAnon(db, () => db.query(`SELECT public.mm_presupuesto_por_token($1) AS r`, [tok]))).rows[0].r;
+  const crudo = JSON.stringify([pub, porToken]);
+  check('7 Lo público (y la página por token) no lleva costo (777.77), rentabilidad, referencia (600), umbral, vendedor, ids internos ni chat',
+    !/777|rentab|referencia|umbral|Lautaro|vendedor|conversacion|c1_|canjeId|"id"|token|huella|Cliente Secreto|600/.test(crudo) && porToken?.numero === a.p.numero, crudo);
+  const interno = JSON.stringify(await leer(ctx, a.p.id));
+  check('7 Lo que lee Mood Manager de un presupuesto tampoco trae costos ni rentabilidad (solo la simulación y la creación)', !/777|rentab|costo/.test(interno), interno);
+  const malTok = (await comoAnon(db, () => db.query(`SELECT public.mm_presupuesto_por_token($1) AS r`, ['zz' + tok.slice(2)]))).rows[0].r;
+  check('7 Un token que no existe: nada (sin decir por qué)', malTok === null);
+  const tabla = await falla(() => comoAnon(db, () => db.query(`SELECT * FROM public.mm_presupuestos`)));
+  const tablaW = await falla(() => comoWeb(db, 'authenticated', 'angel@prueba.invalid', () => db.query(`SELECT * FROM public.mm_presupuestos`)));
+  check('7 Las tablas de presupuestos no se leen directo ni con anon ni con authenticated', tabla !== null && tablaW !== null, JSON.stringify([tabla, tablaW]));
+  const edit = await falla(() => db.query(`UPDATE public.mm_presupuestos SET pago = '{}'::jsonb WHERE id = $1`, [a.p.id]));
+  const del = await falla(() => db.query(`DELETE FROM public.mm_presupuestos WHERE id = $1`, [a.p.id]));
+  check('7 Lo guardado de un presupuesto no se edita ni se borra', /no se edita/.test(edit || '') && /no se borran/.test(del || ''), JSON.stringify([edit, del]));
+  await db.query(`UPDATE public.comercial_usuarios SET activo = false WHERE mm_usuario_id = $1`, ['U-1000000000000003']);
+  const rev = await falla(() => leer(ctx, a.p.id));
+  check('7 Un vendedor dado de baja ya no lee ni presupuesta (NO_AUTORIZADO)', /NO_AUTORIZADO/.test(rev || ''), rev);
+}
+
+// ── 8 · C13: historial por chat y general, con cursor; sin otra marca ni repetidos ──
+{
+  const ctx = await base();
+  const { db } = ctx;
+  const n1 = await equipo(ctx);
+  for (let i = 0; i < 55; i++) await presupuesto(ctx, { conversacion: conv(i % 2 ? 1 : 2), unidades: [n1], canjes: [], pago: null });
+  await presupuesto(ctx, { conversacion: conv(1), unidades: [n1], canjes: [], pago: null }, 'angel');
+  const vistos = []; let sig = null; let paginas = 0;
+  do {
+    const r = await listar(ctx, sig ? { antesEn: sig.antesEn, antesId: sig.antesId } : {});
+    vistos.push(...r.cuerpo.presupuestos.map((p) => p.id)); sig = r.cuerpo.siguiente; paginas++;
+    if (paginas === 1) { for (let i = 0; i < 3; i++) await presupuesto(ctx, { conversacion: conv(1), unidades: [n1], canjes: [], pago: null }); }
+  } while (sig && paginas < 10);
+  check('8 Historial general del vendedor: 2 páginas de 50, sin repetidos ni salteados aunque se creen presupuestos en el medio; sin los del admin',
+    paginas === 2 && vistos.length === 55 && new Set(vistos).size === 55, JSON.stringify([paginas, vistos.length]));
+  const porChat = await listar(ctx, { ref: ref(1) });
+  check('8 Por chat: solo los de ese chat (27 + 3 = 30), del más nuevo al más viejo', porChat.cuerpo.presupuestos.every((p) => p.conversacionRef === ref(1))
+    && porChat.cuerpo.presupuestos.length === 30 && porChat.cuerpo.presupuestos[0].creadoEn >= porChat.cuerpo.presupuestos.at(-1).creadoEn, JSON.stringify(porChat.cuerpo.presupuestos.length));
+  const admin = await listar(ctx, { ref: ref(1) }, 'angel');
+  check('8 El admin ve también los de los vendedores', admin.cuerpo.presupuestos.length === 31, JSON.stringify(admin.cuerpo.presupuestos.length));
+  const pf = await listar(ctx, {}, 'parfum', 'parfum');
+  check('8 Otra marca no ve ninguno', pf.status === 200 && pf.cuerpo.presupuestos.length === 0, JSON.stringify(pf));
+  const medio = await listar(ctx, { antesEn: '2026-01-01T00:00:00Z' });
+  check('8 Cursor a medias: 400 DATOS_INVALIDOS', codigo(medio) === 'DATOS_INVALIDOS', JSON.stringify(medio));
+  const est = await listar(ctx, { estado: 'vencido' });
+  check('8 Filtro por estado (el informado)', est.status === 200 && est.cuerpo.presupuestos.length === 0, JSON.stringify(est));
+}
+
+// ── 9 · C9: envío confirmado, fallido, incierto, repeticiones, reenvío y recuperación ──
+{
+  const ctx = await base();
+  const { db } = ctx;
+  await ventaReferencia(ctx, 600);
+  const n1 = await equipo(ctx);
+  const cj = await canje(ctx, { valor: 500 });
+  const a = await presupuesto(ctx, { conversacion: conv(), unidades: [n1], canjes: [{ canjeId: cj.id, version: 1 }], pago: null });
+  await resolver(ctx, cj.id, 'aprobar', 'angel');
+  const op1 = uuid();
+  const pr = await preparar(ctx, a.p.id, { reenviar: false }, op1);
+  const d = pr.cuerpo?.despacho;
+  check('9 Preparar: intento 1, permiso de despacho (solo para el servidor), presupuesto reclamado y lo público para el mensaje',
+    pr.status === 200 && d?.intento === 1 && /^[0-9a-f]{64}$/.test(d.token) && pr.cuerpo.presupuesto.envio === 'reclamado' && pr.cuerpo.publico?.numero === a.p.numero && !('rentabilidad' in pr.cuerpo.publico),
+    JSON.stringify(pr));
+  const guardado = (await db.query(`SELECT token_sha256 FROM public.mm_despachos WHERE id = $1`, [d.id])).rows[0].token_sha256;
+  check('9 El token del permiso no se guarda (solo su huella)', guardado !== d.token && guardado === crypto.createHash('sha256').update(d.token).digest('hex'));
+  const rcEnCurso = await reconciliar(ctx, op1);
+  check('9 Mientras tanto, la operación de la app está en curso', rcEnCurso.cuerpo?.estado === 'en_curso', JSON.stringify(rcEnCurso));
+  const repP = await preparar(ctx, a.p.id, { reenviar: false }, op1);
+  check('9 Repetir el preparar con el mismo id: OPERACION_EN_CURSO (no crea otro intento)', codigo(repP) === 'OPERACION_EN_CURSO'
+    && (await db.query(`SELECT count(*)::int n FROM public.mm_envio_intentos`)).rows[0].n === 1, JSON.stringify(repP));
+  const otroP = await preparar(ctx, a.p.id, { reenviar: false });
+  check('9 Otro envío mientras tanto: ENVIO_EN_CURSO', codigo(otroP) === 'ENVIO_EN_CURSO', JSON.stringify(otroP));
+  const malTok = await consumir(ctx, d, 'lautaro', 'f'.repeat(64));
+  const ajeno = await consumir(ctx, d, 'angel');
+  check('9 Consumir con otro token o desde otro usuario: DESPACHO_INVALIDO, sin cambiar nada', codigo(malTok) === 'DESPACHO_INVALIDO' && codigo(ajeno) === 'DESPACHO_INVALIDO'
+    && (await db.query(`SELECT consumido_en, anulado_en FROM public.mm_despachos WHERE id = $1`, [d.id])).rows[0].consumido_en === null, JSON.stringify([malTok, ajeno]));
+  const cs = await consumir(ctx, d);
+  const autC = (await db.query(`SELECT estado FROM public.autorizaciones WHERE objeto_id = $1`, [cj.id])).rows[0].estado;
+  check('9 Consumir el permiso: ok, con 30 s para iniciar; la autorización del canje queda consumida', cs.status === 200 && cs.cuerpo.iniciarDentroDeSegundos === 30 && autC === 'consumida', JSON.stringify([cs, autC]));
+  const cs2 = await consumir(ctx, d);
+  check('9 Consumirlo otra vez: DESPACHO_INVALIDO (un solo uso), sin anular nada', codigo(cs2) === 'DESPACHO_INVALIDO'
+    && (await db.query(`SELECT anulado_en FROM public.mm_despachos WHERE id = $1`, [d.id])).rows[0].anulado_en === null, JSON.stringify(cs2));
+  const sinRef = await marcar(ctx, d, 'enviado', null);
+  check('9 Anotar "enviado" sin la referencia del mensaje: 400', sinRef.status === 400, JSON.stringify(sinRef));
+  const mk = await marcar(ctx, d, 'enviado', 'wamid.prueba-1');
+  check('9 Anotar enviado: el presupuesto queda enviado, pudo llegar, intento 1; la operación de la app queda hecha con ese resultado',
+    mk.status === 200 && mk.cuerpo.envio.estado === 'enviado' && mk.cuerpo.presupuesto.envio === 'enviado' && mk.cuerpo.presupuesto.pudoLlegar === true && mk.cuerpo.operacionId === op1
+    && (await reconciliar(ctx, op1)).cuerpo.estado === 'hecha', JSON.stringify(mk));
+  const repOp = await preparar(ctx, a.p.id, { reenviar: false }, op1);
+  check('9 Repetir el envío con el mismo id después: devuelve lo guardado (enviado), nunca vuelve a mandar', repOp.status === 200 && repOp.cuerpo.envio?.estado === 'enviado'
+    && (await db.query(`SELECT count(*)::int n FROM public.mm_envio_intentos`)).rows[0].n === 1, JSON.stringify(repOp));
+  const tarde = await marcar(ctx, d, 'fallido');
+  check('9 Una anotación tardía no pisa nada: YA_ANOTADO', codigo(tarde) === 'YA_ANOTADO' && tarde.cuerpo.envio.estado === 'enviado', JSON.stringify(tarde));
+  const ya = await preparar(ctx, a.p.id, { reenviar: false });
+  check('9 Mandarlo otra vez sin "Reenviar": YA_ENVIADO', codigo(ya) === 'YA_ENVIADO', JSON.stringify(ya));
+  const viejoBase = await preparar(ctx, a.p.id, { reenviar: true, intentoBase: 0 });
+  check('9 Reenviar sobre un intento que no es el último: ENVIO_CAMBIADO', codigo(viejoBase) === 'ENVIO_CAMBIADO', JSON.stringify(viejoBase));
+  const pronto = await preparar(ctx, a.p.id, { reenviar: true, intentoBase: 1 });
+  check('9 Reenviar antes de que cierre la ventana del permiso anterior: ENVIO_EN_CURSO', codigo(pronto) === 'ENVIO_EN_CURSO', JSON.stringify(pronto));
+  await db.query(`UPDATE public.mm_despachos SET consumido_en = now() - interval '2 minutes' WHERE id = $1`, [d.id]);
+  const re = await preparar(ctx, a.p.id, { reenviar: true, intentoBase: 1 });
+  check('9 Reenvío a propósito (después de la ventana): intento 2', re.status === 200 && re.cuerpo.despacho.intento === 2, JSON.stringify(re));
+  await consumir(ctx, re.cuerpo.despacho);
+  const fa = await marcar(ctx, re.cuerpo.despacho, 'fallido');
+  check('9 Envío fallido: el presupuesto queda fallido pero pudo llegar sigue (el intento 1 llegó)', fa.cuerpo.presupuesto.envio === 'fallido' && fa.cuerpo.presupuesto.pudoLlegar === true, JSON.stringify(fa));
+  const sinRe = await preparar(ctx, a.p.id, { reenviar: false });
+  check('9 Después de un fallido con un intento anterior que llegó: sin "Reenviar" da ENVIO_INCIERTO', codigo(sinRe) === 'ENVIO_INCIERTO', JSON.stringify(sinRe));
+
+  // Incierto: consumido y sin anotar → a los 10 minutos queda incierto (nunca se reintenta solo).
+  const b = (await presupuesto(ctx, { conversacion: conv(2), unidades: [n1], canjes: [], pago: null })).p;
+  const opB = uuid();
+  const pb = await preparar(ctx, b.id, { reenviar: false }, opB);
+  await consumir(ctx, pb.cuerpo.despacho);
+  await db.query(`UPDATE public.mm_despachos SET consumido_en = now() - interval '11 minutes' WHERE id = $1`, [pb.cuerpo.despacho.id]);
+  const rec = await recuperar(ctx);
+  const lb = await leer(ctx, b.id);
+  check('9 Consumido sin anotar pasados 10 minutos: la recuperación lo deja incierto (pudo llegar) y la operación hecha con incierto',
+    rec.cuerpo.envios === 1 && lb.cuerpo.presupuesto.envio === 'incierto' && lb.cuerpo.presupuesto.pudoLlegar === true && (await reconciliar(ctx, opB)).cuerpo.estado === 'hecha'
+    && (await db.query(`SELECT count(*)::int n FROM public.mm_envio_intentos WHERE presupuesto_id = $1`, [b.id])).rows[0].n === 1, JSON.stringify([rec, lb]));
+  const tardeB = await marcar(ctx, pb.cuerpo.despacho, 'enviado', 'wamid.tarde');
+  check('9 La anotación que llega después de la recuperación no pisa el incierto', codigo(tardeB) === 'YA_ANOTADO' && (await leer(ctx, b.id)).cuerpo.presupuesto.envio === 'incierto', JSON.stringify(tardeB));
+  check('9 Un incierto no se manda sin "Reenviar" (ENVIO_INCIERTO)', codigo(await preparar(ctx, b.id, { reenviar: false })) === 'ENVIO_INCIERTO');
+  // Permiso sin consumir que vence: no salió nada (fallido) y la operación queda hecha.
+  const c = (await presupuesto(ctx, { conversacion: conv(3), unidades: [n1], canjes: [], pago: null })).p;
+  const opC = uuid();
+  const pc = await preparar(ctx, c.id, { reenviar: false }, opC);
+  await db.query(`UPDATE public.mm_despachos SET vence_en = now() - interval '1 second' WHERE id = $1`, [pc.cuerpo.despacho.id]);
+  const csTarde = await consumir(ctx, pc.cuerpo.despacho);
+  const lc = await leer(ctx, c.id);
+  check('9 Consumir un permiso vencido: NO_SALIO; el intento queda no_salio, el presupuesto fallido y la operación hecha con fallido',
+    codigo(csTarde) === 'NO_SALIO' && lc.cuerpo.presupuesto.envio === 'fallido' && lc.cuerpo.presupuesto.pudoLlegar === false && (await reconciliar(ctx, opC)).cuerpo.estado === 'hecha'
+    && (await db.query(`SELECT estado FROM public.mm_envio_intentos WHERE presupuesto_id = $1`, [c.id])).rows[0].estado === 'no_salio', JSON.stringify([csTarde, lc]));
+  const rcC = await preparar(ctx, c.id, { reenviar: false }, opC);
+  check('9 Repetir esa operación devuelve el fallido guardado (la app puede mandar con un id nuevo)', rcC.cuerpo?.envio?.estado === 'fallido', JSON.stringify(rcC));
+  const nuevoC = await preparar(ctx, c.id, { reenviar: false });
+  check('9 … y con un id nuevo se puede mandar (no salió nada antes)', nuevoC.status === 200 && nuevoC.cuerpo.despacho.intento === 2, JSON.stringify(nuevoC));
+  // Sin consumir y vencido: la recuperación lo anula sin que nadie lo consuma.
+  const e = (await presupuesto(ctx, { conversacion: conv(4), unidades: [n1], canjes: [], pago: null })).p;
+  const pe = await preparar(ctx, e.id);
+  await db.query(`UPDATE public.mm_despachos SET vence_en = now() - interval '1 second' WHERE id = $1`, [pe.cuerpo.despacho.id]);
+  await recuperar(ctx);
+  check('9 Permiso vencido sin consumir: la recuperación lo anula (fallido) y ya no se puede consumir', (await leer(ctx, e.id)).cuerpo.presupuesto.envio === 'fallido'
+    && codigo(await consumir(ctx, pe.cuerpo.despacho)) === 'DESPACHO_INVALIDO');
+  // Cambió algo entre preparar y consumir (el canje se revalora): no sale.
+  const cj2 = await canje(ctx, { valor: 100, chat: 5, equipo: { estadoEstetico: 'Bueno', bateria: 55 } });
+  const f = (await presupuesto(ctx, { conversacion: conv(5), unidades: [n1], canjes: [{ canjeId: cj2.id, version: 1 }], pago: null })).p;
+  const pf = await preparar(ctx, f.id);
+  await rpcAnon(db, `SELECT public.mm_canje_revalorar($1, $2::jsonb, $3::uuid, 'im', $4::uuid, $5::jsonb) AS r`, [SECRETO_MM, actor('lautaro'), uuid(), cj2.id,
+    JSON.stringify({ versionBase: 1, valor: 90, moneda: 'USD', motivo: 'ajuste', equipo: { modelo: ctx.modelo, capacidad: ctx.cap, estadoEstetico: 'Bueno', estadoFuncional: 'Funciona todo', bateria: 55 } })]);
+  const cf = await consumir(ctx, pf.cuerpo.despacho);
+  check('9 Revalorar el canje entre preparar y consumir: NO_SALIO (el último control lo frena)', codigo(cf) === 'NO_SALIO' && cf.cuerpo.motivo === 'NO_VIGENTE', JSON.stringify(cf));
+  // Revocar los permisos entre preparar y consumir: no sale.
+  const g = (await presupuesto(ctx, { conversacion: conv(6), unidades: [n1], canjes: [], pago: null })).p;
+  const pg = await preparar(ctx, g.id);
+  await db.query(`UPDATE public.comercial_usuarios SET marcas = '{parfum}' WHERE mm_usuario_id = 'U-1000000000000003'`);
+  const cg = await consumir(ctx, pg.cuerpo.despacho);
+  check('9 Sacarle la marca al vendedor entre preparar y consumir: NO_SALIO', codigo(cg) === 'NO_SALIO' && cg.cuerpo.motivo === 'NO_AUTORIZADO', JSON.stringify(cg));
+}
+
+console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}\n`);
+process.exit(fail ? 1 : 0);

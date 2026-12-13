@@ -421,24 +421,31 @@ $$;
 
 -- Alcance VIGENTE sobre un canje (gancho del script 44, §7.3): de una marca del actor y, para un vendedor, suyo.
 -- Lo usan la repetición de una operación y la reconciliación, también sobre una lápida.
+-- Un presupuesto (bloque D, script 49) lo decide mm__presupuesto_visible, SOLO si ya existe: el orden de los scripts no importa.
 CREATE OR REPLACE FUNCTION public.mm__objeto_visible(u public.comercial_usuarios, p_objeto_tipo TEXT, p_objeto_id TEXT, p_conversacion_ref TEXT)
 RETURNS BOOLEAN
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
-  SELECT CASE
-    WHEN p_objeto_tipo IS NULL THEN true
-    WHEN p_objeto_tipo = 'canje' THEN EXISTS (
-      SELECT 1 FROM public.canjes c
-       WHERE c.id::text = p_objeto_id AND c.marca = ANY (u.marcas) AND (u.rol = 'admin' OR c.vendedor_id = u.id)
-         AND (p_conversacion_ref IS NULL OR c.conversacion_ref = p_conversacion_ref))
-    ELSE false END
-$$;
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+BEGIN
+  IF p_objeto_tipo IS NULL THEN RETURN true; END IF;
+  IF p_objeto_tipo = 'canje' THEN
+    RETURN EXISTS (SELECT 1 FROM public.canjes c
+                    WHERE c.id::text = p_objeto_id AND c.marca = ANY (u.marcas) AND (u.rol = 'admin' OR c.vendedor_id = u.id)
+                      AND (p_conversacion_ref IS NULL OR c.conversacion_ref = p_conversacion_ref));
+  END IF;
+  IF p_objeto_tipo = 'presupuesto' AND to_regprocedure('public.mm__presupuesto_visible(public.comercial_usuarios, text, text)') IS NOT NULL THEN
+    RETURN public.mm__presupuesto_visible(u, p_objeto_id, p_conversacion_ref);
+  END IF;
+  RETURN false;
+END $$;
 
--- Gancho de C8: cuando una versión deja de ser la vigente, los presupuestos que la usaban quedan desactualizados. Hasta que
--- exista C8, no hay presupuestos que tocar.
+-- Gancho de C8: cuando una versión deja de ser la vigente, el presupuesto que la usaba queda desactualizado. Lo hace el
+-- script 49 (mm__presupuestos_al_cambiar_canje), SOLO si ya existe: el orden de los scripts no importa.
 CREATE OR REPLACE FUNCTION public.mm__canje_al_reemplazar(p_canje UUID, p_version INTEGER) RETURNS VOID
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
-  RETURN;
+  IF to_regprocedure('public.mm__presupuestos_al_cambiar_canje(uuid, integer, text)') IS NOT NULL THEN
+    PERFORM public.mm__presupuestos_al_cambiar_canje(p_canje, p_version, 'reemplazada');
+  END IF;
 END $$;
 
 -- ── 5 · Configuración: lectura (Mood Manager) y cambio (admin, CRM web) ───────
@@ -489,6 +496,11 @@ BEGIN
     FROM public.canje_versiones v
    WHERE a.objeto_tipo = 'canje' AND a.objeto_id = v.canje_id AND a.objeto_version = v.version AND a.marca = p_marca
      AND a.estado IN ('pedida', 'aprobada') AND v.presupuesto_id IS NULL;
+  -- Un presupuesto en borrador que esperaba una autorización evaluada con la configuración anterior ya no se puede autorizar:
+  -- queda desactualizado (script 49, si existe). Uno vigente conserva lo suyo (sin retroactividad).
+  IF to_regprocedure('public.mm__presupuestos_al_cambiar_config(text)') IS NOT NULL THEN
+    PERFORM public.mm__presupuestos_al_cambiar_config(p_marca);
+  END IF;
   RETURN v_nueva;
 END $$;
 

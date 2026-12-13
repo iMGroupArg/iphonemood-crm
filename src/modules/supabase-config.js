@@ -600,20 +600,22 @@ const DB = {
     // El formato nuevo reemplaza al viejo: si quedaron las claves viejas,
     // se eliminan para que no convivan dos fuentes de verdad.
     delete nuevo.cuotas_fijas; delete nuevo.promos;
-    await supa.from('configuracion')
+    // Desde el script 46 la financiación solo la cambia un admin comercial: un rechazo de la base no puede pasar como guardado.
+    const { error } = await supa.from('configuracion')
       .upsert({ clave: 'pagos_config', valor: JSON.stringify(nuevo) });
+    if (!error) return null;
+    return /NO_AUTORIZADO/.test(String(error.message || '')) ? 'Solo un admin comercial puede cambiar la financiación.' : 'No se pudo guardar. Probá de nuevo.';
   },
 
   // Devuelve null si se guardaron las dos, o el motivo si alguna no se guardó. Desde el script 46 el dólar (ref_blue) solo
   // lo cambia un admin comercial y queda en un historial: un rechazo de la base ya no puede pasar como "guardado".
+  // Las dos van en UN solo guardado (una sola sentencia en la base): se guardan las dos o ninguna (revisión de Codex, bloque B).
   async guardarCotizacionesDB(blue, usdt) {
-    State._refUsdtCustomizado = true;
-    const [rb, ru] = await Promise.all([
-      supa.from('configuracion').upsert({ clave: 'ref_blue', valor: String(blue) }),
-      supa.from('configuracion').upsert({ clave: 'ref_usdt', valor: String(usdt) }),
+    const { error: err } = await supa.from('configuracion').upsert([
+      { clave: 'ref_blue', valor: String(blue) },
+      { clave: 'ref_usdt', valor: String(usdt) },
     ]);
-    const err = (rb && rb.error) || (ru && ru.error);
-    if (!err) return null;
+    if (!err) { State._refUsdtCustomizado = true; return null; }
     const m = String(err.message || '');
     if (/NO_AUTORIZADO/.test(m)) return 'Solo un admin comercial puede cambiar el dólar.';
     if (/COTIZACION_INVALIDA/.test(m)) return 'El valor del dólar no es válido (tiene que ser un número mayor o igual a 1).';

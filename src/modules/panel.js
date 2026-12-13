@@ -27,6 +27,7 @@ const Panel = {
       ['banner', 'ti ti-photo', 'Banner de ofertas'],
       ['ingresando', 'ti ti-truck-delivery', 'Ingresando'],
       ['financiacion', 'ti ti-percentage', 'Financiación'],
+      ['mood-manager', 'ti ti-device-mobile', 'Mood Manager'],
       ['negocio', 'ti ti-building-store', 'Datos del negocio'],
       ['marca', 'ti ti-palette', 'Logo y tipografía'],
       ['exportar', 'ti ti-file-spreadsheet', 'Exportar todo'],
@@ -51,6 +52,7 @@ const Panel = {
     else if (this.activeTab === 'banner') { body.innerHTML = this.bannerView(); this.cargarBanner(); }
     else if (this.activeTab === 'ingresando') { body.innerHTML = this.ingresandoView(); this.cargarIngresando(); }
     else if (this.activeTab === 'exportar') body.innerHTML = this.exportarView();
+    else if (this.activeTab === 'mood-manager' && window.PanelMM) { body.innerHTML = PanelMM.view(); PanelMM.cargar(); }
     else body.innerHTML = this.negocioView();
   },
 
@@ -971,7 +973,8 @@ const Panel = {
     const d = this._pagos;
     const visibles = [...d.promo.cuotas, ...d.otros.cuotas].filter(c => c.mostrar);
     if (visibles.some(c => !(c.coef > 0))) { toast('Hay cuotas marcadas para mostrar sin coeficiente cargado.'); return; }
-    await DB.guardarPagosConfig({ lista_factor: d.lista_factor, promo: d.promo, otros: d.otros, reserva: d.reserva });
+    const fallo = await DB.guardarPagosConfig({ lista_factor: d.lista_factor, promo: d.promo, otros: d.otros, reserva: d.reserva });
+    if (fallo) { toast(`⚠ No se guardó la financiación: ${fallo}`); return; }
     toast('Financiación guardada. La landing la toma al recargar.');
   },
 
@@ -1024,10 +1027,21 @@ const Panel = {
   },
 
   async guardarCotizaciones() {
-    const blue = parseFloat(document.getElementById('cf-blue').value) || State.refBlue;
-    const usdt = parseFloat(document.getElementById('cf-usdt').value) || State.refUsdt;
+    // Un campo vacío, cero o con texto NO se reemplaza por el valor anterior: guardarlo así sería "confirmar" un dólar viejo con
+    // fecha nueva en el historial (revisión de Codex, bloque B). Se avisa y no se guarda nada.
+    const leer = (id) => { const t = String(document.getElementById(id)?.value ?? '').trim().replace(',', '.'); return /^[0-9]{1,9}(\.[0-9]{1,8})?$/.test(t) ? Number(t) : NaN; };
+    const blue = leer('cf-blue');
+    const usdt = leer('cf-usdt');
+    if (!(blue >= 1) || !(usdt > 0)) { toast('⚠ Revisá los valores: el dólar blue tiene que ser un número mayor o igual a 1 y el USDT, mayor que 0. No se guardó nada.'); return; }
     const fallo = await DB.guardarCotizacionesDB(blue, usdt);
-    if (fallo) { toast(`⚠ No se guardaron las cotizaciones: ${fallo}`); return; }
+    if (fallo) {
+      // La pantalla vuelve a mostrar lo que está guardado (no el valor rechazado).
+      const b = document.getElementById('cf-blue'), u = document.getElementById('cf-usdt');
+      if (b) b.value = State.refBlue;
+      if (u) u.value = State.refUsdt;
+      toast(`⚠ No se guardaron las cotizaciones: ${fallo}`);
+      return;
+    }
     State.refBlue = blue;
     State.refUsdt = usdt;
     const topbarBlue = document.getElementById('topbar-blue');

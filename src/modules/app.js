@@ -13,6 +13,7 @@ import './cueva.js';
 import './cajas.js';
 import './cashflow.js';
 import './panel.js';
+import './mm-panel.js';
 import './capital.js';
 import './clientes.js';
 import './proveedores.js';

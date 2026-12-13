@@ -5,6 +5,7 @@
 // no calcula nada: solo muestra y manda lo que se carga.
 const PanelMM = {
   marca: 'im',
+  _pedidoCostos: 0, // solo vale la respuesta del último pedido (revisión de Codex: una respuesta tardía no vuelve a pintar otra marca)
   CONCEPTOS: {
     comision_vendedor: 'Comisión del vendedor', comision_bancaria: 'Comisión bancaria', comision_tarjeta: 'Comisión de la tarjeta',
     costo_financiacion: 'Costo de financiación', gastos_directos: 'Gastos directos',
@@ -38,7 +39,7 @@ const PanelMM = {
         <div id="mm-rubros"><div class="empty-state"><i class="ti ti-loader-2"></i>Cargando…</div></div>
       </div>
       <div class="card">
-        <div class="card-title" style="margin-bottom:10px;display:flex;align-items:center;gap:10px"><i class="ti ti-receipt-2"></i> Costos de cada operación ${sel('mm-costos-marca', this.MARCAS, this.marca).replace('<select', '<select onchange="PanelMM.marca=this.value;PanelMM.cargarCostos()"')}</div>
+        <div class="card-title" style="margin-bottom:10px;display:flex;align-items:center;gap:10px"><i class="ti ti-receipt-2"></i> Costos de cada operación ${sel('mm-costos-marca', this.MARCAS, this.marca).replace('<select', '<select onchange="PanelMM.cambiarMarca(this.value)"')}</div>
         <div id="mm-costos" style="margin-bottom:12px"><div class="empty-state"><i class="ti ti-loader-2"></i>Cargando…</div></div>
         <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:8px">
           <label style="font-size:11px;color:var(--text-secondary);font-weight:600">Concepto<br>${sel('mm-c-concepto', this.CONCEPTOS, 'comision_vendedor')}</label>
@@ -80,10 +81,21 @@ const PanelMM = {
     this.cargarRubros();
   },
 
+  cambiarMarca(marca) {
+    if (!this.MARCAS[marca]) return;
+    this.marca = marca;
+    // La tabla de la marca anterior se saca YA: mientras carga la nueva no queda ningún botón que actúe sobre la otra.
+    const host = document.getElementById('mm-costos');
+    if (host) host.innerHTML = '<div class="empty-state"><i class="ti ti-loader-2"></i>Cargando…</div>';
+    this.cargarCostos();
+  },
+
   async cargarCostos() {
     const host = document.getElementById('mm-costos');
     if (!host) return;
-    const { data, error } = await supa.rpc('mm_costos_conceptos_listar', { p_marca: this.marca });
+    const marca = this.marca, n = ++this._pedidoCostos;
+    const { data, error } = await supa.rpc('mm_costos_conceptos_listar', { p_marca: marca });
+    if (n !== this._pedidoCostos || marca !== this.marca) return;   // llegó tarde: ya se pidió otra cosa
     if (error) { host.innerHTML = `<div class="empty-state"><i class="ti ti-lock"></i>${this._e(this._motivo(error))}</div>`; return; }
     if (!data || !data.length) { host.innerHTML = '<div class="empty-state"><i class="ti ti-receipt-off"></i>Todavía no hay costos cargados: la rentabilidad sale incompleta (nunca se inventan).</div>'; return; }
     const valor = (c) => (c.tipo === 'porcentaje' ? `${c.valor} %` : c.tipo === 'fijo_usd' ? `USD ${c.valor}` : 'No corresponde');
@@ -94,7 +106,7 @@ const PanelMM = {
         <td>${c.cuotas == null ? 'Cualquiera' : this._e(c.cuotas)}</td><td>${this._e(valor(c))}</td>
         <td>${this._e((c.incluye || []).map((k) => this.CONCEPTOS[k] || k).join(', ') || '—')}</td>
         <td>${this._e(c.actualizadoPor)}</td>
-        <td style="text-align:right"><button class="btn btn-sm" style="color:var(--red)" onclick="PanelMM.borrarCosto('${this._e(c.concepto)}','${this._e(c.metodo)}',${c.cuotas == null ? 'null' : Number(c.cuotas)})">Quitar</button></td>
+        <td style="text-align:right"><button class="btn btn-sm" style="color:var(--red)" onclick="PanelMM.borrarCosto('${this._e(marca)}','${this._e(c.concepto)}','${this._e(c.metodo)}',${c.cuotas == null ? 'null' : Number(c.cuotas)})">Quitar</button></td>
       </tr>`).join('')}</table>`;
   },
 
@@ -115,10 +127,12 @@ const PanelMM = {
     this.cargarCostos();
   },
 
-  async borrarCosto(concepto, metodo, cuotas) {
+  async borrarCosto(marca, concepto, metodo, cuotas) {
+    // La marca viaja con la fila (revisión de Codex): nunca se toma la que esté elegida en ese momento.
+    if (!this.MARCAS[marca]) return;
     if (!confirm('¿Quitar este concepto? La rentabilidad lo va a mostrar como "falta" hasta que se cargue de nuevo. Queda en el historial.')) return;
     const { error } = await supa.rpc('mm_costo_concepto_guardar', {
-      p_marca: this.marca, p_concepto: concepto, p_metodo: metodo, p_cuotas: cuotas, p_tipo: null, p_valor: null, p_incluye: [], p_detalle: '',
+      p_marca: marca, p_concepto: concepto, p_metodo: metodo, p_cuotas: cuotas, p_tipo: null, p_valor: null, p_incluye: [], p_detalle: '',
     });
     if (error) { toast(`⚠ No se quitó: ${this._motivo(error)}`); return; }
     this.cargarCostos();

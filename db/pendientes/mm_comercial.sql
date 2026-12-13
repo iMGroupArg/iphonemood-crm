@@ -79,6 +79,9 @@ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS 
 DECLARE yo public.comercial_usuarios; v_rubro TEXT := lower(btrim(COALESCE(p_rubro, ''))); v_antes TEXT; v_ahora TEXT;
 BEGIN
   PERFORM public.mm__admin_web_previo();
+  -- Candado por rubro ANTES de leer su marca (revisión de Codex, bloque B, vuelta 2): FOR UPDATE no bloquea una fila que
+  -- todavía no existe, así que dos altas a la vez del mismo rubro podían pisarse. Con el candado se hacen de a una.
+  PERFORM pg_advisory_xact_lock(hashtextextended('rubros_marca:' || v_rubro, 0));
   -- Quien toca un rubro tiene que ser admin de la marca que el rubro tiene HOY y de la que le queda (revisión de Codex,
   -- bloque B): un admin de una marca no puede llevarse ni dejar sin marca un rubro de la otra.
   SELECT marca INTO v_antes FROM public.rubros_marca WHERE rubro = v_rubro;
@@ -131,16 +134,23 @@ BEGIN
   RAISE EXCEPTION 'NO_AUTORIZADO';
 END $$;
 
--- ANTES de escribir: valor válido (≥ 1) y quién. Un borrado o un cambio de clave de ref_blue, solo desde el SQL Editor.
+-- Lo que solo se puede hacer desde el SQL Editor (Franco): borrar o renombrar una clave comercial.
+CREATE OR REPLACE FUNCTION public.mm__solo_sql() RETURNS VOID
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+BEGIN
+  IF COALESCE(NULLIF(current_setting('role', true), ''), 'none') <> 'none' OR session_user NOT IN ('postgres', 'supabase_admin') THEN
+    RAISE EXCEPTION 'NO_AUTORIZADO';
+  END IF;
+END $$;
+
+-- ANTES de escribir: valor válido (≥ 1) y quién. Un borrado o un cambio de clave (DESDE o HACIA ref_blue), solo desde el SQL Editor.
 CREATE OR REPLACE FUNCTION public.configuracion__ref_blue() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE v_txt TEXT;
 BEGIN
-  IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND OLD.clave = 'ref_blue' AND NEW.clave IS DISTINCT FROM 'ref_blue') THEN
-    IF COALESCE(NULLIF(current_setting('role', true), ''), 'none') <> 'none' OR session_user NOT IN ('postgres', 'supabase_admin') THEN
-      RAISE EXCEPTION 'NO_AUTORIZADO';
-    END IF;
-    RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+  IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND OLD.clave IS DISTINCT FROM NEW.clave) THEN
+    PERFORM public.mm__solo_sql();
+    IF TG_OP = 'DELETE' OR NEW.clave IS DISTINCT FROM 'ref_blue' THEN RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END; END IF;
   END IF;
   v_txt := btrim(COALESCE(NEW.valor, ''));
   IF v_txt !~ '^[0-9]{1,9}(\.[0-9]{1,8})?$' OR v_txt::NUMERIC < 1 THEN RAISE EXCEPTION 'COTIZACION_INVALIDA'; END IF;
@@ -179,13 +189,20 @@ CREATE TRIGGER configuracion_ref_blue_historial_tg AFTER INSERT OR UPDATE ON pub
 CREATE OR REPLACE FUNCTION public.configuracion__pagos_config() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
-  PERFORM public.mm__config_comercial_quien();
+  -- Borrarla o cambiarle la clave (DESDE o HACIA pagos_config), solo desde el SQL Editor (revisión de Codex, bloque B, vuelta 2).
+  IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND OLD.clave IS DISTINCT FROM NEW.clave) THEN PERFORM public.mm__solo_sql();
+  ELSE PERFORM public.mm__config_comercial_quien();
+  END IF;
   RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
 END $$;
 DROP TRIGGER IF EXISTS configuracion_pagos_config_tg ON public.configuracion;
+DROP TRIGGER IF EXISTS configuracion_pagos_config_alta_tg ON public.configuracion;
+DROP TRIGGER IF EXISTS configuracion_pagos_config_cambio_tg ON public.configuracion;
 DROP TRIGGER IF EXISTS configuracion_pagos_config_baja_tg ON public.configuracion;
-CREATE TRIGGER configuracion_pagos_config_tg BEFORE INSERT OR UPDATE ON public.configuracion
+CREATE TRIGGER configuracion_pagos_config_alta_tg BEFORE INSERT ON public.configuracion
   FOR EACH ROW WHEN (NEW.clave = 'pagos_config') EXECUTE FUNCTION public.configuracion__pagos_config();
+CREATE TRIGGER configuracion_pagos_config_cambio_tg BEFORE UPDATE ON public.configuracion
+  FOR EACH ROW WHEN (NEW.clave = 'pagos_config' OR OLD.clave = 'pagos_config') EXECUTE FUNCTION public.configuracion__pagos_config();
 CREATE TRIGGER configuracion_pagos_config_baja_tg BEFORE DELETE ON public.configuracion
   FOR EACH ROW WHEN (OLD.clave = 'pagos_config') EXECUTE FUNCTION public.configuracion__pagos_config();
 
@@ -229,6 +246,8 @@ BEGIN
     IF j ? b AND jsonb_typeof(j -> b) = 'object' AND jsonb_typeof(j -> b -> 'cuotas') = 'array' THEN
       FOR c IN SELECT * FROM jsonb_array_elements(j -> b -> 'cuotas') LOOP
         IF jsonb_typeof(c) <> 'object' THEN RETURN NULL; END IF;
+        -- Igual que la web pública (precios.js: mostrar !== false && coef != null && coef > 0): una cuota sin coeficiente o
+        -- con uno no positivo no se ofrece, aunque diga mostrar. Mood Manager muestra lo mismo que la web, a propósito.
         CONTINUE WHEN (c -> 'mostrar') = 'false'::jsonb OR NOT (c ? 'coef') OR jsonb_typeof(c -> 'coef') = 'null';
         IF jsonb_typeof(c -> 'coef') IS DISTINCT FROM 'number' THEN RETURN NULL; END IF;
         v_coef := (c ->> 'coef')::NUMERIC;
@@ -252,9 +271,12 @@ END $$;
 -- Math.round de JavaScript sobre un número de doble precisión (la web calcula así: precios.js, basesDePago y cuotasDe).
 -- Con NUMERIC exacto, un producto como 100.005 × 2,3 redondea distinto que en la web (revisión de Codex, bloque B).
 -- Math.round(x) = el entero más cercano, y en la mitad hacia arriba; x − floor(x) es exacto en doble precisión.
+-- El paso a NUMERIC va por BIGINT (exacto para un entero de doble precisión); directo, PostgreSQL lo cortaría a 15 cifras
+-- (revisión de Codex, bloque B, vuelta 2). Más allá de 2^53 JavaScript ya no representa cada entero: ahí no hay precio
+-- (NULL); mm__unidades_presupuestables deja afuera esos montos (límite técnico de 1.000.000 USD por unidad).
 CREATE OR REPLACE FUNCTION public.mm__redondeo_web(x DOUBLE PRECISION) RETURNS NUMERIC
 LANGUAGE sql IMMUTABLE STRICT SET search_path = public, pg_temp AS $$
-  SELECT (CASE WHEN x - floor(x) >= 0.5 THEN floor(x) + 1 ELSE floor(x) END)::NUMERIC
+  SELECT CASE WHEN abs(x) < 9007199254740992 THEN (CASE WHEN x - floor(x) >= 0.5 THEN floor(x) + 1 ELSE floor(x) END)::BIGINT::NUMERIC END
 $$;
 
 CREATE OR REPLACE FUNCTION public.mm__precios(p_precio_usd INTEGER, p_cot NUMERIC, p_pag JSONB) RETURNS JSONB
@@ -298,7 +320,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
   SELECT s.* FROM public.stock s
     JOIN public.rubros_marca r ON r.rubro = lower(btrim(COALESCE(s.categoria, ''))) AND r.marca = p_marca AND r.presupuestable_mm
    WHERE s.estado_inventario = 'disponible' AND COALESCE(s.precio_ars, 0) > 0 AND COALESCE(s.cotizacion, 0) > 0
-     AND round(s.precio_ars::NUMERIC / s.cotizacion::NUMERIC) >= 1                            -- precio en USD de al menos 1
+     AND round(s.precio_ars::NUMERIC / s.cotizacion::NUMERIC) BETWEEN 1 AND 1000000            -- de 1 a 1.000.000 USD (límite técnico: cada paso del precio entra en 2^53)
      AND GREATEST(COALESCE(array_length(s.imeis, 1), 0), COALESCE(s.cantidad, 0)) > 0          -- con existencias (lo mismo que informa "unidades")
 $$;
 
@@ -386,9 +408,11 @@ CREATE TABLE IF NOT EXISTS public.mm_costos_conceptos (
 );
 -- Una base donde ya corrió una versión anterior de este script: el control nuevo del valor (un vacío nunca pasa).
 ALTER TABLE public.mm_costos_conceptos DROP CONSTRAINT IF EXISTS mm_costos_valor_ck;
+-- NOT VALID: una fila vieja que no cumpla no frena el script (revisión de Codex, vuelta 2); las altas y cambios nuevos sí
+-- se controlan, el cálculo ya trata un valor vacío como "falta" y la verificación 46.8 avisa si quedó alguna para corregir.
 ALTER TABLE public.mm_costos_conceptos ADD CONSTRAINT mm_costos_valor_ck CHECK (COALESCE((tipo = 'no_corresponde' AND valor IS NULL)
     OR (tipo = 'porcentaje' AND valor IS NOT NULL AND valor >= 0 AND valor <= 100)
-    OR (tipo = 'fijo_usd' AND valor IS NOT NULL AND valor >= 0 AND valor <= 100000), false));
+    OR (tipo = 'fijo_usd' AND valor IS NOT NULL AND valor >= 0 AND valor <= 100000), false)) NOT VALID;
 CREATE UNIQUE INDEX IF NOT EXISTS mm_costos_conceptos_clave ON public.mm_costos_conceptos (marca, concepto, metodo, COALESCE(cuotas, 0));
 CREATE TABLE IF NOT EXISTS public.mm_costos_conceptos_historial (
   id BIGSERIAL PRIMARY KEY, marca TEXT NOT NULL, concepto TEXT NOT NULL, metodo TEXT NOT NULL, cuotas INTEGER,
@@ -499,7 +523,8 @@ BEGIN
   END LOOP;
   FOREACH k IN ARRAY ARRAY['comision_vendedor', 'comision_bancaria', 'comision_tarjeta', 'costo_financiacion', 'gastos_directos'] LOOP
     v_duenos := ARRAY(SELECT d FROM unnest(v_cobra) d WHERE k = ANY (ARRAY(SELECT jsonb_array_elements_text(v_filas -> d -> 'incluye'))));
-    IF k = ANY (v_malos) THEN
+    IF k = ANY (v_malos) OR (cardinality(v_duenos) = 1 AND v_duenos[1] = ANY (v_malos)) THEN
+      -- También si va dentro de un cargo que quedó "falta" (revisión de Codex, vuelta 2): ese monto no se descontó.
       v_comp := v_comp || jsonb_build_object('concepto', k, 'estado', 'falta', 'monto', NULL, 'motivo', 'inclusion_invalida');
       v_faltan := v_faltan || k;
     ELSIF cardinality(v_duenos) = 1 THEN
@@ -566,6 +591,7 @@ REVOKE ALL ON FUNCTION public.rubro_marca_guardar(TEXT, TEXT, BOOLEAN, BOOLEAN) 
 REVOKE ALL ON FUNCTION public.configuracion__ref_blue()                                  FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.configuracion__ref_blue_historial()                        FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.configuracion__pagos_config()                              FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.mm__solo_sql()                                             FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__config_comercial_quien()                                       FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__redondeo_web(DOUBLE PRECISION)                         FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__cotizacion()                                           FROM PUBLIC, anon, authenticated;
@@ -618,11 +644,15 @@ SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
          AND NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace, unnest(ARRAY['anon', 'authenticated']) r
                           WHERE n.nspname = 'public' AND (p.proname LIKE 'mm\_\_%' OR p.proname LIKE 'configuracion\_\_%') AND has_function_privilege(r, p.oid, 'EXECUTE'))
   UNION ALL SELECT '46.4', 'Los 4 disparadores de ref_blue (alta, cambio, borrado e historial) están instalados y prendidos',
-         (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.configuracion'::regclass AND tgenabled <> 'D'
+         (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.configuracion'::regclass AND tgenabled IN ('O', 'A')
             AND tgname IN ('configuracion_ref_blue_alta_tg', 'configuracion_ref_blue_cambio_tg', 'configuracion_ref_blue_baja_tg', 'configuracion_ref_blue_historial_tg')) = 4
   UNION ALL SELECT '46.7', 'pagos_config solo lo cambian los admins comerciales (disparadores prendidos)',
-         (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.configuracion'::regclass AND tgenabled <> 'D'
-            AND tgname IN ('configuracion_pagos_config_tg', 'configuracion_pagos_config_baja_tg')) = 2
+         (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.configuracion'::regclass AND tgenabled IN ('O', 'A')
+            AND tgname IN ('configuracion_pagos_config_alta_tg', 'configuracion_pagos_config_cambio_tg', 'configuracion_pagos_config_baja_tg')) = 3
+  UNION ALL SELECT '46.8', 'Todos los costos cargados tienen un valor válido (si sale ❌: corregirlos en Panel → Mood Manager)',
+         NOT EXISTS (SELECT 1 FROM public.mm_costos_conceptos WHERE NOT COALESCE((tipo = 'no_corresponde' AND valor IS NULL)
+            OR (tipo = 'porcentaje' AND valor IS NOT NULL AND valor >= 0 AND valor <= 100)
+            OR (tipo = 'fijo_usd' AND valor IS NOT NULL AND valor >= 0 AND valor <= 100000), false))
   UNION ALL SELECT '46.5', 'La financiación de pagos_config se puede usar (si sale ❌: revisar Panel → Financiación con tarjeta)', public.mm__pagos() IS NOT NULL
   UNION ALL SELECT '46.6', 'La cotización tiene fecha (si sale ❌: es lo esperado recién corrido; un admin actualiza ref_blue una vez desde el CRM web)', public.mm__cotizacion() IS NOT NULL
 ) c ORDER BY id;

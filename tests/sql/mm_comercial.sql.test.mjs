@@ -456,6 +456,59 @@ console.log('\n══ Mood Manager: bloque B (rubros, cotización, financiación
   const rr = (await rentabilidad(db, [sinStock, cero])).cuerpo.unidades;
   check('8.7 Una unidad disponible sin existencias o con precio de 0 USD no aparece en el catálogo ni en la rentabilidad',
     !ids.includes(sinStock) && !ids.includes(cero) && rr.length === 0, JSON.stringify([ids.length, rr.length]));
+
+  // ===== 9. Revisión de Codex, bloque B, vuelta 2 =====
+  // 9.1 Montos grandes: sin el corte a 15 cifras de float8 → numeric; más de 1.000.000 USD por unidad, afuera.
+  const COEF9 = [[3, 2.95], [12, 1]];
+  const g = (await db.query(`SELECT public.mm__precios(999999, 999999999.999999, $1::jsonb) AS r`, [JSON.stringify(pag(1, 1, COEF9))])).rows[0].r;
+  const wg = web(999999, 999999999.999999, 1, 1, COEF9);
+  check('9.1 999.999 USD con una cotización de 999.999.999,999999: contado, lista y cuotas iguales a la web, al último dígito',
+    g.precioContado === wg.contado && g.precioLista === wg.lista && g.cuotas.bancarizadas.every((q) => { const e = wg.cuotas[`${q.cuotas}|${q.coef}`]; return e && q.monto === e[0] && q.total === e[1]; }),
+    JSON.stringify([g, wg]));
+  const enorme = (await db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, color, estado_producto, precio_ars, cotizacion, costo_usd, cantidad, estado_inventario)
+      VALUES ('iPhone 14', 'iphone', 'iPhone 14', '128GB', 'Verde', 'Nuevo / Sellado', 1000001 * 1200, 1200, 500, 1, 'disponible') RETURNING id`)).rows[0].id;
+  check('9.1 Una unidad de más de 1.000.000 USD (límite técnico) no se ofrece', !(await catalogo(db)).cuerpo.unidades.some((u) => u.id === enorme));
+  // 9.2 Renombres hacia o desde las claves comerciales, solo por SQL.
+  await db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('otra_clave', '1700'), ('otra_clave_2', '{}') ON CONFLICT (clave) DO NOTHING`);
+  const web9 = (sql) => falla(() => comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(sql)));
+  const haciaRef = await web9(`UPDATE public.configuracion SET clave = 'ref_blue' WHERE clave = 'otra_clave'`);
+  const desdePc = await web9(`UPDATE public.configuracion SET clave = 'pagos_vieja' WHERE clave = 'pagos_config'`);
+  const haciaPc = await web9(`UPDATE public.configuracion SET clave = 'pagos_config' WHERE clave = 'otra_clave_2'`);
+  const borraPc = await web9(`DELETE FROM public.configuracion WHERE clave = 'pagos_config'`);
+  check('9.2 Un admin del CRM web no renombra otra clave a ref_blue ni a pagos_config, ni le saca la clave a pagos_config, ni la borra',
+    [haciaRef, desdePc, haciaPc, borraPc].every((e) => /NO_AUTORIZADO/.test(e || '')) && (await db.query('SELECT public.mm__pagos() AS r')).rows[0].r !== null,
+    JSON.stringify([haciaRef, desdePc, haciaPc, borraPc]));
+  // 9.3 Alta de un rubro: toma el candado del rubro antes de leer (dos altas a la vez se hacen de a una).
+  await db.query('BEGIN');
+  await comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.rubro_marca_guardar('rubro_nuevo_9', 'im', false)`));
+  const candados = (await db.query(`SELECT count(*)::int n FROM pg_locks WHERE locktype = 'advisory' AND granted`)).rows[0].n;
+  await db.query('ROLLBACK');
+  check('9.3 rubro_marca_guardar toma un candado por rubro durante la transacción', candados >= 1, String(candados));
+  // 9.4 Un concepto incluido en un cargo que quedó "falta" también es "falta" (su monto no se descontó).
+  await guardarConcepto(db, F, 'im', 'comision_vendedor', 'contado', null, 'fijo_usd', 20, '{}', '');
+  await guardarConcepto(db, F, 'im', 'comision_bancaria', 'contado', null, 'porcentaje', 1, '{}', '');
+  await guardarConcepto(db, F, 'im', 'gastos_directos', 'contado', null, 'fijo_usd', 5, '{comision_bancaria}', 'dueño contenido');
+  await guardarConcepto(db, F, 'im', 'comision_vendedor', 'contado', null, 'fijo_usd', 20, '{gastos_directos}', 'contiene al dueño');
+  await guardarConcepto(db, F, 'im', 'comision_bancaria', 'contado', null, 'porcentaje', 1, '{}', '');
+  const cadena = (await rentabilidad(db, [id])).cuerpo.unidades[0];
+  check('9.4 Vendedor incluye gastos y gastos incluye bancaria (cadena): gastos "falta" y la bancaria también, nunca "incluida en" un cargo sin descontar',
+    montoDe(cadena, 'gastos_directos').estado === 'falta' && montoDe(cadena, 'comision_bancaria').estado === 'falta' && !montoDe(cadena, 'comision_bancaria').incluidoEn && cadena.completa === false,
+    JSON.stringify(cadena.componentes));
+  // 9.5 Volver a correr el script con una fila vieja inválida: no aborta, y la verificación lo señala; disparadores en modo réplica = ❌.
+  await db.query('ALTER TABLE public.mm_costos_conceptos DROP CONSTRAINT mm_costos_valor_ck');
+  await db.query(`INSERT INTO public.mm_costos_conceptos (marca, concepto, metodo, cuotas, tipo, valor, actualizado_por) VALUES ('parfum', 'gastos_directos', 'macro', 3, 'porcentaje', NULL, 'viejo')`);
+  let rerun = null, v9 = {};
+  try { const s = await db.exec(SQL('mm_comercial.sql')); v9 = Object.fromEntries(s.at(-1).rows.map((f) => [f.id, f.resultado])); } catch (e) { rerun = e.message; }
+  await db.query(`DELETE FROM public.mm_costos_conceptos WHERE actualizado_por = 'viejo'`);
+  await db.query('ALTER TABLE public.configuracion ENABLE REPLICA TRIGGER configuracion_ref_blue_cambio_tg');
+  await db.query('ALTER TABLE public.configuracion ENABLE REPLICA TRIGGER configuracion_pagos_config_cambio_tg');
+  const textoVerif = SQL('mm_comercial.sql'), desde = textoVerif.indexOf("SELECT id, control, CASE WHEN ok THEN");
+  const vr = Object.fromEntries((await db.query(textoVerif.slice(desde).split(') c ORDER BY id;')[0] + ') c ORDER BY id').catch((e) => ({ rows: [{ id: 'error', resultado: e.message }] }))).rows.map((f) => [f.id, f.resultado]));
+  await db.query('ALTER TABLE public.configuracion ENABLE TRIGGER configuracion_ref_blue_cambio_tg');
+  await db.query('ALTER TABLE public.configuracion ENABLE TRIGGER configuracion_pagos_config_cambio_tg');
+  check('9.5 Con una fila vieja sin valor, el script corre igual y 46.8 da ❌; 46.7 da ✅ con los 3 disparadores de pagos_config',
+    rerun === null && v9['46.8'] === '❌' && v9['46.7'] === '✅' && v9['46.4'] === '✅', JSON.stringify([rerun, v9]));
+  check('9.5 Disparadores en modo réplica (no corren en las escrituras del CRM): 46.4 y 46.7 dan ❌', vr['46.4'] === '❌' && vr['46.7'] === '❌', JSON.stringify(vr));
 }
 
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`);

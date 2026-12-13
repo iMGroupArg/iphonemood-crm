@@ -167,11 +167,16 @@ console.log('\n══ Mood Manager: foto de lo vendido (C16) y autorizaciones (C
   const vinc = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e, vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0];
   check('2 Sin equipo de stock no hay foto ("sin_equipo_de_stock"); al vincularlo se toma ("vinculo") pero NO vale: "foto_posterior_a_la_venta"',
     antes === null && motAntes === 'sin_equipo_de_stock' && vinc.o === 'vinculo' && vinc.e === 'Excelente' && vinc.m === 'foto_posterior_a_la_venta', JSON.stringify([antes, motAntes, vinc]));
-  // Vincularlo a OTRO equipo es una corrección: foto nueva (con el precio de ese momento).
+  // Cambiarlo a OTRO equipo no pisa la foto (es inalterable): queda la original y no vale.
   const otroEq = await vender(ctx, { estetico: 'Muy bueno', bateria: 80 });
   await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [otroEq.stock, manual.item]);
-  const corr = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e, vendido_bateria b, vendido_precio_usd::float p FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0];
-  check('2 Cambiar el renglón a otro equipo de stock toma una foto nueva ("vinculo")', corr.o === 'vinculo' && corr.e === 'Muy bueno' && corr.b === 80 && corr.p === 555, JSON.stringify(corr));
+  const corr = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e, vendido_bateria b, vendido_stock_id s, vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0];
+  check('2 Cambiar el renglón a otro equipo de stock conserva la foto original (no la pisa)', corr.o === 'vinculo' && corr.e === 'Excelente' && corr.s === manual.stock && corr.m === 'foto_posterior_a_la_venta', JSON.stringify(corr));
+  const valida = await vender(ctx, { modelo: 'iPhone 14', cap: '128GB', dias: 0 });
+  await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [otroEq.stock, valida.item]);
+  const cv = (await db.query(`SELECT vendido_modelo mo, vendido_stock_id s, vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [valida.item])).rows[0];
+  check('2 Una foto válida a la que se le cambia el equipo: queda la original con motivo equipo_cambiado (deja de ser referencia)',
+    cv.mo === 'iPhone 14' && cv.s === valida.stock && cv.m === 'equipo_cambiado', JSON.stringify(cv));
   // Una foto posterior a la venta nunca es referencia: un iPhone 13 128GB vendido sin stock y vinculado después.
   const tarde = await vender(ctx, { sinStock: true, modelo: 'iPhone 13', cap: '128GB', precio: 450 });
   await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [tarde.stock, tarde.item]);

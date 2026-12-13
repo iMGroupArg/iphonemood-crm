@@ -235,6 +235,31 @@ try {
     check('5 Revalorar mientras se consume: o sale con lo que había (y después queda desactualizado) o no sale; nunca a medias', coherente, JSON.stringify([rc, rr, est.estado]));
   }
 
+  // ── 5 bis · Dos canjes del mismo presupuesto a la vez: rechazar uno mientras se revalora el otro (sin ciclo) ──
+  {
+    const cA = await canje(7, 460), cB = await canje(7, 470);           // los dos piden autorización (más del 75 % de 600) y suman menos que el equipo
+    const p = await nuevoPresupuesto(7, [{ canjeId: cA.id, version: 1 }, { canjeId: cB.id, version: 1 }]);
+    await admin.query('BEGIN');
+    await admin.query(`SELECT 1 FROM public.mm_presupuestos WHERE id = $1 FOR UPDATE`, [p.id]);
+    const pr = sinError(resolver(a, cA.id, 'rechazar', 'franco'));
+    await esperaBloqueo(admin, a.pid);
+    const pv = sinError(comoAnon(b, `SELECT public.mm_canje_revalorar($1, $2::jsonb, $3::uuid, 'im', $4::uuid, $5::jsonb) AS r`, [SECRETO_MM, actor('lautaro'), uuid(), cB.id,
+      JSON.stringify({ versionBase: 1, valor: 480, moneda: 'USD', motivo: 'ajuste', equipo: { modelo: mod.modelo, capacidad: mod.cap, estadoEstetico: 'Excelente', estadoFuncional: 'Funciona todo', bateria: 90 } })]));
+    await esperaBloqueo(admin, b.pid);
+    await admin.query('COMMIT');
+    // Si quedaran trabadas (ciclo de bloqueos), a los 20 s cuenta como falla y se cancelan las dos consultas.
+    const trabado = await Promise.race([Promise.all([pr, pv]).then(() => false), dormir(20000).then(() => true)]);
+    if (trabado) {
+      await admin.query(`SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = ANY($1::int[])`, [[a.pid, b.pid]]);
+      check('5 bis Rechazar un canje mientras se revalora otro del mismo presupuesto: los dos terminan (sin ciclo de bloqueos)', false, 'quedaron trabadas más de 20 s');
+    }
+    const [rr, rv] = await Promise.all([pr, pv]);
+    const est = (await leer(a, p.id)).cuerpo.presupuesto.estado;
+    const sinCiclo = !trabado && ![rr, rv].some((x) => !x.ok && /deadlock/i.test(String(x.error || x.e || JSON.stringify(x))));
+    check('5 bis Rechazar un canje mientras se revalora otro del mismo presupuesto: los dos terminan (sin ciclo de bloqueos) y el presupuesto queda invalidado',
+      sinCiclo && rr.ok && rr.r.status === 200 && rv.ok && rv.r.status === 200 && ['canje_rechazado', 'desactualizado'].includes(est), JSON.stringify([rr, rv, est]));
+  }
+
   // ── 6 · Reinicio del servidor con un envío consumido sin anotar y una creación repetida ─
   {
     const cuerpo = { conversacion: conv(6), unidades: [eq.id], canjes: [], pago: null };

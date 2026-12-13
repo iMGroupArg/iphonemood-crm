@@ -163,6 +163,14 @@ await caso('Ventas: el trade-in de un iPhone usado sin estado funcional no deja 
   await Ventas.ingresarTradeInAlStock(8);
   assert.strictEqual(insertados.length, antes + 2);
   assert.deepEqual([insertados.at(-1).estado_producto, insertados.at(-1).estado_funcional, insertados.at(-1).bateria_pct], ['Muy bueno', 'Funciona todo', 85]);
+  // Un canje viejo de otro rubro entra como siempre, sin preguntas.
+  State.ventas.push({ id: 9, cliente: 'Cliente Ficticio', tradeIn: { cat: 'android', modelo: 'Galaxy S21', valor: 100 } });
+  const preguntasAntes = respuestas.length;
+  respuestas.push('NO-DEBE-USARSE');
+  await Ventas.ingresarTradeInAlStock(9);
+  assert.strictEqual(insertados.length, antes + 3);
+  assert.strictEqual(respuestas.length, preguntasAntes + 1, 'no se preguntó nada');
+  respuestas.length = 0;
   assert.ok(avanzo === false || Ventas.step === 1);
 });
 

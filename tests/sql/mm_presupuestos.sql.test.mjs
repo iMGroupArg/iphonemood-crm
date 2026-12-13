@@ -388,7 +388,7 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
   const crudo = JSON.stringify([pub, porToken]).replace(/"\d{4}-\d\d-\d\dT[^"]*"/g, '""');
   check('7 Lo público (y la página por token) no lleva costo (777.77), rentabilidad, referencia (600), umbral, vendedor, ids internos ni chat',
     !/777|rentab|referencia|umbral|Lautaro|vendedor|conversacion|c1_|canjeId|"id"|token|huella|Cliente Secreto|600/.test(crudo) && porToken?.numero === a.p.numero, crudo);
-  const interno = JSON.stringify(await leer(ctx, a.p.id));
+  const interno = JSON.stringify(await leer(ctx, a.p.id)).replace(/"\d{4}-\d\d-\d\dT[^"]*"/g, '""');   // sin las fechas (sus milisegundos)
   check('7 Lo que lee Mood Manager de un presupuesto tampoco trae costos ni rentabilidad (solo la simulación y la creación)', !/777|rentab|costo/.test(interno), interno);
   const malTok = (await comoAnon(db, () => db.query(`SELECT public.mm_presupuesto_por_token($1) AS r`, ['zz' + tok.slice(2)]))).rows[0].r;
   check('7 Un token que no existe: nada (sin decir por qué)', malTok === null);
@@ -585,8 +585,8 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
   const c300 = await canje(ctx, { valor: 300, chat: 25 });
   const P5 = (await presupuesto(ctx, { conversacion: conv(25), unidades: [n5], canjes: [{ canjeId: c300.id, version: 1 }], pago: null })).p;
   const pub5 = (await db.query(`SELECT public.mm__presupuesto_publico(p) AS r FROM public.mm_presupuestos p WHERE id = $1`, [P5.id])).rows[0].r;
-  check('10 M6 Lo público del canje: modelo y capacidad del equipo del cliente y el importe; sin estado ni batería',
-    pub5.canjes.length === 1 && !/Excelente|bater|Funciona/i.test(JSON.stringify(pub5.canjes)) && pub5.canjes[0].equipo.startsWith(ctx.modelo) && pub5.canjes[0].valorPesos > 0, JSON.stringify(pub5.canjes));
+  check('10 M6 Lo público del canje: solo el importe (sin modelo, capacidad, estado ni batería del equipo del cliente)',
+    pub5.canjes.length === 1 && JSON.stringify(Object.keys(pub5.canjes[0])) === '["valorPesos"]' && pub5.canjes[0].valorPesos > 0, JSON.stringify(pub5.canjes));
   // M1: cambiar los días de validez entre la simulación y la creación obliga a revisar el resumen.
   const n6 = await equipo(ctx);
   const s6 = await simular(ctx, { conversacion: conv(26), unidades: [n6], canjes: [], pago: null });
@@ -628,6 +628,14 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
   check('10 M5 Usuario sin la marca al anotar: el envío queda anotado como enviado, pero recibe 403 sin el presupuesto (también al repetir)',
     cs8.status === 200 && m8.status === 403 && m8.cuerpo.anotado === true && !('presupuesto' in m8.cuerpo) && m8b.status === 403 && !('presupuesto' in m8b.cuerpo)
     && reg8.a === true && reg8.envio === 'enviado', JSON.stringify([m8, m8b, reg8]));
+  // M5 (vuelta 2): sin acceso y con el permiso SIN consumir, no dice "anotado" (no hay desenlace registrado).
+  const n10 = await equipo(ctx);
+  const P10 = (await presupuesto(ctx, { conversacion: conv(30), unidades: [n10], canjes: [], pago: null })).p;
+  const d10 = (await preparar(ctx, P10.id)).cuerpo.despacho;
+  await db.query(`UPDATE public.comercial_usuarios SET marcas = '{parfum}' WHERE nombre = 'Lautaro'`);
+  const m10 = await marcar(ctx, d10, 'enviado', 'wamid.prueba10');
+  await db.query(`UPDATE public.comercial_usuarios SET marcas = '{im}' WHERE nombre = 'Lautaro'`);
+  check('10 M5 Sin acceso y con el permiso sin consumir: 403 con anotado false (no se registró nada)', m10.status === 403 && m10.cuerpo.anotado === false, JSON.stringify(m10));
   // H3: el plazo del permiso y del presupuesto se miran con la hora efectiva (clock_timestamp), después de los bloqueos.
   const src = (await db.query(`SELECT prosrc FROM pg_proc WHERE proname = 'mm_presupuesto_consumir_despacho'`)).rows[0].prosrc;
   check('10 H3 Consumir mira el vencimiento con clock_timestamp() (no con la hora de inicio de la transacción)', /d\.vence_en <= clock_timestamp\(\)/.test(src) && /p\.vence_en <= clock_timestamp\(\)/.test(src));
@@ -639,8 +647,15 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
   check('10 H3 Un permiso vencido no se consume: NO_SALIO y nada sale', codigo(cs9) === 'NO_SALIO', JSON.stringify(cs9));
   // M4: la recuperación toma los bloqueos del lote en el orden común antes de empezar.
   const srcR = (await db.query(`SELECT prosrc FROM pg_proc WHERE proname = 'mm_envios_recuperar'`)).rows[0].prosrc;
-  check('10 M4 La recuperación bloquea todos los canjes del lote por id y después la configuración, antes de recorrerlo',
-    srcR.indexOf('ORDER BY id FOR UPDATE') > 0 && srcR.indexOf('ORDER BY id FOR UPDATE') < srcR.indexOf('FOREACH v_id IN ARRAY v_envios'));
+  check('10 M4 La recuperación bloquea todos los canjes del lote por id y después la configuración (solo de las marcas del lote), antes de recorrerlo',
+    srcR.indexOf('ORDER BY id FOR UPDATE') > 0 && srcR.indexOf('ORDER BY id FOR UPDATE') < srcR.indexOf('FOREACH v_id IN ARRAY v_envios')
+    && /canje_configuracion WHERE marca IN \(SELECT marca FROM public\.mm_presupuestos WHERE id = ANY/.test(srcR));
+  // Orden común: revalorar (45) y resolver (47) bloquean el presupuesto antes de las autorizaciones.
+  const srcRes = (await db.query(`SELECT prosrc FROM pg_proc WHERE proname = 'mm__autorizacion_resolver_nucleo'`)).rows[0].prosrc;
+  const srcRev = (await db.query(`SELECT prosrc FROM pg_proc WHERE proname = 'mm_canje_revalorar'`)).rows[0].prosrc;
+  check('10 Bloqueos: resolver y revalorar toman el presupuesto ANTES que las autorizaciones',
+    srcRes.indexOf('mm__presupuesto_de_version_bloquear') > 0 && srcRes.indexOf('mm__presupuesto_de_version_bloquear') < srcRes.indexOf('FROM public.autorizaciones WHERE id = p_autorizacion_id FOR UPDATE')
+    && srcRev.indexOf('mm__presupuesto_de_version_bloquear') > 0 && srcRev.indexOf('mm__presupuesto_de_version_bloquear') < srcRev.indexOf('UPDATE public.autorizaciones'));
 }
 
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}\n`);

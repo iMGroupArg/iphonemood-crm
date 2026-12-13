@@ -604,6 +604,10 @@ BEGIN
     RETURN public.mm__canje_terminar(u, p_operacion_id, c, public.mm__error(503, 'NO_DISPONIBLE', 'Falta la cotización del dólar en el CRM: no se guardó nada. Volvé a confirmar cuando esté cargada.'));
   END IF;
 
+  -- Orden común (script 49, si existe): el presupuesto que usa esta versión se bloquea ANTES que las autorizaciones.
+  IF to_regprocedure('public.mm__presupuesto_de_version_bloquear(uuid, integer)') IS NOT NULL THEN
+    PERFORM public.mm__presupuesto_de_version_bloquear(c.id, c.version_actual);
+  END IF;
   -- La versión anterior pierde su autorización (pedida o aprobada) y los presupuestos que la usaban quedan desactualizados.
   UPDATE public.autorizaciones SET estado = 'anulada', anulada_motivo = 'versión nueva del canje'
    WHERE objeto_tipo = 'canje' AND objeto_id = c.id AND objeto_version = c.version_actual AND estado IN ('pedida', 'aprobada');

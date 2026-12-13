@@ -12,8 +12,9 @@
 --      se vinculó al stock). La toma la base (nadie la manda ni la edita) y un cambio posterior del stock NO la toca.
 --      También el PRECIO (vendido_precio_usd) y el equipo fotografiado (vendido_stock_id): editar precio_usd después no
 --      cambia la referencia. Desvincular el renglón del stock (o borrar el equipo, si la base lo pone en NULL) y volver a
---      vincular ESE MISMO equipo conservan la foto; vincularlo a OTRO equipo es una corrección y toma una foto nueva (con el
---      precio de ese momento). La referencia del Plan Canje se calcula SOLO con esa foto.
+--      vincular ESE MISMO equipo conservan la foto. Vincularlo a OTRO equipo tampoco la pisa (la foto es inalterable): queda
+--      la original con el motivo 'equipo_cambiado' y deja de ser referencia. Un renglón que nunca tuvo foto la toma al
+--      vincularse (motivo 'foto_posterior_a_la_venta'). La referencia del Plan Canje se calcula SOLO con esa foto.
 --      SOLO INFORMACIÓN VERIFICABLE (decisión de Angel, 13/12): es referencia válida únicamente la foto tomada en el ALTA
 --      del renglón y dentro de las 24 h de registrada la venta (vendido_referencia_motivo NULL). Cualquier otra queda
 --      guardada con el MOTIVO por el que no vale y nunca es referencia:
@@ -28,6 +29,8 @@
 --          del día en que se cargó, no el del día en que se vendió. (También se controla al leer: si después se le cambia
 --          la fecha de venta a una anterior, deja de valer.)
 --        · 'renglon_movido': el renglón se pasó a otra venta después de la foto: la foto queda, pero ya no prueba esa venta.
+--        · 'equipo_cambiado': al renglón se le cambió el equipo de stock por otro: la foto original queda y no vale.
+--      Los relojes son los de la escritura efectiva (clock_timestamp), no los del inicio de la transacción.
 --      Una referencia con foto pero sin estado completo tampoco se usa (la referencia dice "estado_sin_registrar").
 --    · C7 — autorizaciones: resolver (aprobar o rechazar) un canje que superó el umbral. Solo un admin comercial con esa
 --      marca, desde Mood Manager (mm_autorizacion_resolver, con el registro de operaciones del 44) o desde el CRM web
@@ -37,7 +40,7 @@
 --    · Lectura de la configuración del Plan Canje para el Panel (canje_configuracion_leer_web; el cambio ya existe en el 45).
 --
 --  ORDEN DE BLOQUEO (el mismo que revalorar y que el cambio de configuración): actor → canje → configuración del canje
---  (compartida) → autorización. Dos admins a la vez: uno resuelve y el otro recibe YA_RESUELTA.
+--  (compartida) → presupuesto que usa esa versión (si el 49 está) → autorización. Dos admins a la vez: uno resuelve y el otro recibe YA_RESUELTA.
 --
 --  QUÉ NO HACE (va en el script 48, que se corre DESPUÉS de publicar los formularios nuevos del CRM web)
 --    · No exige el estado del usado al cargar stock: hoy el alta por trade-in en una venta, la compra a proveedor y la
@@ -92,17 +95,17 @@ DO $$ BEGIN
     ALTER TABLE public.venta_items ADD CONSTRAINT venta_items_referencia_motivo_ck
       CHECK (vendido_referencia_motivo IS NULL OR vendido_referencia_motivo IN
              ('venta_anterior_a_la_foto', 'foto_posterior_a_la_venta', 'foto_del_stock_actual', 'sin_equipo_de_stock', 'equipo_no_encontrado',
-              'venta_cargada_tarde', 'renglon_movido'));
+              'venta_cargada_tarde', 'renglon_movido', 'equipo_cambiado'));
   END IF;
 END $$;
 -- Una base donde corrió una versión anterior del 47 tiene la lista corta: se reemplaza por la completa (mismo nombre).
 DO $$ BEGIN
-  IF pg_get_constraintdef((SELECT oid FROM pg_constraint WHERE conname = 'venta_items_referencia_motivo_ck')) NOT LIKE '%renglon_movido%' THEN
+  IF pg_get_constraintdef((SELECT oid FROM pg_constraint WHERE conname = 'venta_items_referencia_motivo_ck')) NOT LIKE '%equipo_cambiado%' THEN
     ALTER TABLE public.venta_items DROP CONSTRAINT venta_items_referencia_motivo_ck;
     ALTER TABLE public.venta_items ADD CONSTRAINT venta_items_referencia_motivo_ck
       CHECK (vendido_referencia_motivo IS NULL OR vendido_referencia_motivo IN
              ('venta_anterior_a_la_foto', 'foto_posterior_a_la_venta', 'foto_del_stock_actual', 'sin_equipo_de_stock', 'equipo_no_encontrado',
-              'venta_cargada_tarde', 'renglon_movido'));
+              'venta_cargada_tarde', 'renglon_movido', 'equipo_cambiado'));
   END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS venta_items_foto_modelo_idx ON public.venta_items (vendido_modelo, vendido_capacidad) WHERE vendido_foto_en IS NOT NULL;
@@ -122,8 +125,8 @@ CREATE OR REPLACE FUNCTION public.venta_items__foto() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE s RECORD; v_venta TIMESTAMPTZ; v_fecha DATE;
 BEGIN
-  IF TG_OP = 'UPDATE' AND (NEW.stock_id IS NOT DISTINCT FROM OLD.stock_id OR NEW.stock_id IS NULL
-                           OR (OLD.vendido_foto_en IS NOT NULL AND NEW.stock_id = OLD.vendido_stock_id)) THEN
+  -- Un renglón con foto la conserva SIEMPRE (también si se le cambia el equipo: entonces deja de valer).
+  IF TG_OP = 'UPDATE' AND (NEW.stock_id IS NOT DISTINCT FROM OLD.stock_id OR NEW.stock_id IS NULL OR OLD.vendido_foto_en IS NOT NULL) THEN
     NEW.vendido_categoria := OLD.vendido_categoria; NEW.vendido_modelo := OLD.vendido_modelo; NEW.vendido_capacidad := OLD.vendido_capacidad;
     NEW.vendido_estetico := OLD.vendido_estetico; NEW.vendido_funcional := OLD.vendido_funcional; NEW.vendido_bateria := OLD.vendido_bateria;
     NEW.vendido_precio_usd := OLD.vendido_precio_usd; NEW.vendido_stock_id := OLD.vendido_stock_id;
@@ -132,6 +135,9 @@ BEGIN
     -- Pasar el renglón a OTRA venta conserva la foto, pero ya no prueba esa venta: deja de valer como referencia.
     IF NEW.venta_id IS DISTINCT FROM OLD.venta_id AND OLD.vendido_foto_en IS NOT NULL THEN
       NEW.vendido_referencia_motivo := COALESCE(OLD.vendido_referencia_motivo, 'renglon_movido');
+    END IF;
+    IF OLD.vendido_foto_en IS NOT NULL AND NEW.stock_id IS NOT NULL AND NEW.stock_id IS DISTINCT FROM OLD.vendido_stock_id THEN
+      NEW.vendido_referencia_motivo := COALESCE(NEW.vendido_referencia_motivo, 'equipo_cambiado');
     END IF;
     RETURN NEW;
   END IF;
@@ -151,13 +157,13 @@ BEGIN
       NEW.vendido_bateria := public.mm__bateria_foto(s.bateria_pct::NUMERIC);
       NEW.vendido_precio_usd := NEW.precio_usd;
       NEW.vendido_stock_id := NEW.stock_id;
-      NEW.vendido_foto_en := now();
+      NEW.vendido_foto_en := clock_timestamp();
       NEW.vendido_foto_origen := CASE TG_OP WHEN 'INSERT' THEN 'alta' ELSE 'vinculo' END;
       SELECT v.creado_en, v.fecha_venta INTO v_venta, v_fecha FROM public.ventas v WHERE v.id = NEW.venta_id;
-      NEW.vendido_referencia_motivo := CASE WHEN NOT (TG_OP = 'INSERT' AND v_venta IS NOT NULL AND now() <= v_venta + interval '24 hours')
+      NEW.vendido_referencia_motivo := CASE WHEN NOT (TG_OP = 'INSERT' AND v_venta IS NOT NULL AND clock_timestamp() <= v_venta + interval '24 hours')
                                               THEN 'foto_posterior_a_la_venta'
                                             -- Una venta de días atrás cargada hoy: la foto es del stock de hoy, no del día de la venta.
-                                            WHEN v_fecha IS NULL OR v_fecha < (now() AT TIME ZONE 'America/Argentina/Buenos_Aires')::DATE - 1
+                                            WHEN v_fecha IS NULL OR v_fecha < (clock_timestamp() AT TIME ZONE 'America/Argentina/Buenos_Aires')::DATE - 1
                                               THEN 'venta_cargada_tarde' END;
     END IF;
   END IF;
@@ -256,6 +262,9 @@ BEGIN
   SELECT * INTO c FROM public.canjes WHERE id = a.objeto_id FOR UPDATE;
   o_canje := c.id; o_conversacion := c.conversacion_ref;   -- desde acá, la operación queda atada a ESTE canje
   SELECT * INTO cfg FROM public.canje_configuracion WHERE marca = c.marca FOR SHARE;
+  IF to_regprocedure('public.mm__presupuesto_de_version_bloquear(uuid, integer)') IS NOT NULL THEN
+    PERFORM public.mm__presupuesto_de_version_bloquear(c.id, a.objeto_version);
+  END IF;
   SELECT * INTO a FROM public.autorizaciones WHERE id = p_autorizacion_id FOR UPDATE;
 
   IF jsonb_typeof(p_cuerpo) IS DISTINCT FROM 'object'

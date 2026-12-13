@@ -2993,6 +2993,7 @@ const Ventas = {
   // ingresa (con el equipo a la vista). Cancelar no ingresa nada. Devuelve una COPIA completa o null.
   async _completarTradeInViejo(ti) {
     const d = { ...ti };
+    if ((d.cat || 'iphone') !== 'iphone') return d;   // los otros rubros entran como siempre
     if (!State.ESTADO_ESTETICO_OPCIONES.includes(String(d.estadoProducto || '').trim())) {
       const ops = State.ESTADO_ESTETICO_OPCIONES;
       const r = prompt(`Al canje (${d.modelo}) le falta el estado del producto. Mirando el equipo, escribí el número:\n${ops.map((o, i) => `${i + 1} = ${o}`).join('\n')}`);

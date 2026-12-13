@@ -429,6 +429,13 @@ DECLARE
   o public.mm_operaciones;
 BEGIN
   IF p_operacion_id IS NULL THEN RETURN public.mm__error(400, 'SIN_OPERACION', 'Falta el identificador de la operación.'); END IF;
+  -- El rol se controla ANTES de registrar nada (bloque C: un vendedor no resuelve autorizaciones). Sin esto, una operación
+  -- NUEVA de un tipo que el rol no puede hacer quedaba admitida: solo la repetición pasaba por mm__operacion_visible.
+  -- Una operación que YA existe sigue el camino de siempre (fuera del alcance vigente: OPERACION_AJENA, sin decir nada).
+  IF p_tipo IS NOT NULL AND NOT public.mm__permite(u.rol, p_tipo)
+     AND NOT EXISTS (SELECT 1 FROM public.mm_operaciones WHERE actor_id = u.id AND operacion_id = p_operacion_id) THEN
+    RETURN public.mm__error(403, 'NO_AUTORIZADO', 'Tu usuario no puede hacer esto.', p_operacion_id);   -- con su id: /api/mm lo exige en una escritura
+  END IF;
   INSERT INTO public.mm_operaciones (actor_id, operacion_id, estado, huella, tipo, marca)
   VALUES (u.id, p_operacion_id, 'en_curso', p_huella, p_tipo, p_marca)
   ON CONFLICT (actor_id, operacion_id) DO NOTHING;

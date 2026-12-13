@@ -1,10 +1,13 @@
 // Panel → Mood Manager (0.3.0): lo que los admins comerciales configuran para Mood Manager desde el CRM web.
 //   · Rubros: de qué marca es cada rubro del stock y si se puede presupuestar (en 0.3.0, solo iphone).
 //   · Costos de cada operación: comisión del vendedor, bancaria, de tarjeta, financiación y gastos directos (rentabilidad estimada).
+//   · Plan Canje (script 45/47): umbral y antigüedad de la referencia, con su historial; pedidos de autorización para aprobar o rechazar.
 // La base controla quién puede: estas funciones rechazan a cualquiera que no sea admin comercial (script 46). Esta pantalla
 // no calcula nada: solo muestra y manda lo que se carga.
 const PanelMM = {
   marca: 'im',
+  _pedidoCanje: 0,   // igual que _pedidoCostos, para el Plan Canje
+  _cfgCanje: null,   // la configuración que se ve en pantalla (su versión viaja al guardar: si otro la cambió, no se pisa)
   _pedidoCostos: 0, // solo vale la respuesta del último pedido (revisión de Codex: una respuesta tardía no vuelve a pintar otra marca)
   CONCEPTOS: {
     comision_vendedor: 'Comisión del vendedor', comision_bancaria: 'Comisión bancaria', comision_tarjeta: 'Comisión de la tarjeta',
@@ -23,7 +26,12 @@ const PanelMM = {
     if (/mm_costos_valor_ck/.test(m)) return 'Revisá el valor: un porcentaje va de 0 a 100 y un fijo, de 0 a 100.000 USD.';
     if (/mm_costos_contado_ck/.test(m)) return 'Contado no lleva cantidad de cuotas.';
     if (/mm_costos_incluye_ck/.test(m)) return 'Un concepto no se puede incluir a sí mismo.';
-    if (/function .* does not exist|PGRST202/i.test(m)) return 'Falta correr el script 46 en la base.';
+    if (/YA_RESUELTA/.test(m)) return 'Otro admin ya resolvió ese pedido.';
+    if (/AUTORIZACION_DESACTUALIZADA/.test(m)) return 'El canje o la configuración cambiaron después del pedido: no se resolvió nada.';
+    if (/CONFIGURACION_CAMBIADA/.test(m)) return 'Otro admin cambió la configuración recién. Revisala y volvé a guardar.';
+    if (/DATOS_INVALIDOS/.test(m)) return 'Revisá los datos: el umbral va de 1 a 100 % y la antigüedad, de 1 a 3650 días.';
+    if (/RUBRO_NO_HABILITADO/.test(m)) return 'El Plan Canje es solo de iPhone Mood.';
+    if (/function .* does not exist|PGRST202/i.test(m)) return 'Falta correr los scripts 46 y 47 en la base.';
     return 'No se pudo completar. Probá de nuevo.';
   },
 
@@ -52,10 +60,110 @@ const PanelMM = {
         <div style="font-size:11px;color:var(--text-secondary);font-weight:600;margin-bottom:4px">Ya incluye (para no contarlo dos veces)</div>
         <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:10px">${Object.entries(this.CONCEPTOS).map(([k, l]) => `<label style="font-size:12px"><input type="checkbox" class="mm-c-incluye" value="${k}"> ${this._e(l)}</label>`).join('')}</div>
         <button class="btn btn-primary" onclick="PanelMM.guardarCosto()"><i class="ti ti-device-floppy"></i> Guardar concepto</button>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <div class="card-title" style="margin-bottom:10px"><i class="ti ti-arrows-exchange"></i> Plan Canje de iPhone Mood</div>
+        <div id="mm-canje-cfg"><div class="empty-state"><i class="ti ti-loader-2"></i>Cargando…</div></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <div class="card-title" style="margin-bottom:10px"><i class="ti ti-shield-check"></i> Pedidos de autorización (canjes sobre el umbral)</div>
+        <div id="mm-autorizaciones"><div class="empty-state"><i class="ti ti-loader-2"></i>Cargando…</div></div>
       </div>`;
   },
 
-  async cargar() { await Promise.all([this.cargarRubros(), this.cargarCostos()]); },
+  async cargar() { await Promise.all([this.cargarRubros(), this.cargarCostos(), this.cargarCanje()]); },
+
+  // ---- Plan Canje: configuración y autorizaciones (solo iPhone Mood en 0.3.0) ----
+  async cargarCanje() {
+    const cfgHost = document.getElementById('mm-canje-cfg'), autHost = document.getElementById('mm-autorizaciones');
+    if (!cfgHost || !autHost) return;
+    const n = ++this._pedidoCanje;
+    const [cfg, aut] = await Promise.all([supa.rpc('canje_configuracion_leer_web', { p_marca: 'im' }), supa.rpc('autorizaciones_listar_web', { p_marca: 'im', p_estado: 'pedida' })]);
+    if (n !== this._pedidoCanje) return;
+    if (cfg.error) { this._cfgCanje = null; cfgHost.innerHTML = `<div class="empty-state"><i class="ti ti-lock"></i>${this._e(this._motivo(cfg.error))}</div>`; }
+    else {
+      const c = this._cfgCanje = cfg.data;
+      const fecha = (iso) => (iso ? new Date(iso).toLocaleString('es-AR') : '');
+      cfgHost.innerHTML = `
+        <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:8px">Un canje que supera el umbral (respecto de la venta del mismo modelo, capacidad, estado y batería dentro de la antigüedad) queda esperando autorización. Cambiar esto anula los pedidos y autorizaciones de canjes todavía no usados.</div>
+        <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-bottom:8px">
+          <label style="font-size:11px;color:var(--text-secondary);font-weight:600">Umbral (%)<br><input id="mm-k-umbral" type="number" min="1" max="100" step="1" value="${this._e(c.umbralPorcentaje)}" style="width:90px;font-size:12px;padding:6px 8px;border:1px solid var(--border-strong);border-radius:8px"></label>
+          <label style="font-size:11px;color:var(--text-secondary);font-weight:600">Antigüedad máxima (días)<br><input id="mm-k-dias" type="number" min="1" max="3650" step="1" value="${this._e(c.diasReferencia)}" style="width:90px;font-size:12px;padding:6px 8px;border:1px solid var(--border-strong);border-radius:8px"></label>
+          <button class="btn btn-primary" onclick="PanelMM.guardarCanje()"><i class="ti ti-device-floppy"></i> Guardar</button>
+          <span style="font-size:11px;color:var(--text-secondary)">Versión ${this._e(c.version)} · ${this._e(fecha(c.actualizadaEn))} ${c.actualizadaPor ? '· ' + this._e(c.actualizadaPor) : ''}</span>
+        </div>
+        ${(c.historial || []).length ? `<details><summary style="font-size:11.5px;cursor:pointer">Historial</summary><table style="width:100%;font-size:12px;border-collapse:collapse;margin-top:6px">
+          <tr style="text-align:left;color:var(--text-secondary)"><th>Versión</th><th>Umbral</th><th>Días</th><th>Por</th><th>Cuándo</th></tr>
+          ${c.historial.map((h) => `<tr style="border-top:1px solid var(--border)"><td style="padding:4px 0">${this._e(h.version)}</td><td>${this._e(h.umbral)} %</td><td>${this._e(h.dias)}</td><td>${this._e(h.por)}</td><td>${this._e(fecha(h.en))}</td></tr>`).join('')}
+        </table></details>` : ''}`;
+    }
+    if (aut.error) { autHost.innerHTML = `<div class="empty-state"><i class="ti ti-lock"></i>${this._e(this._motivo(aut.error))}</div>`; return; }
+    this._autorizaciones = Array.isArray(aut.data?.autorizaciones) ? aut.data.autorizaciones : [];
+    this._siguiente = aut.data?.siguiente || null;
+    this.pintarAutorizaciones();
+  },
+
+  // "Ver más": la página siguiente (de la más nueva a la más vieja) se suma a la lista.
+  async masAutorizaciones() {
+    const s = this._siguiente, n = this._pedidoCanje;
+    if (!s || this._cargandoMas) return;   // un doble clic no pide (ni suma) la misma página dos veces
+    this._cargandoMas = true;
+    let r;
+    try { r = await supa.rpc('autorizaciones_listar_web', { p_marca: 'im', p_estado: 'pedida', p_antes_en: s.antesEn, p_antes_id: s.antesId }); }
+    finally { this._cargandoMas = false; }
+    const { data, error } = r;
+    if (n !== this._pedidoCanje || this._siguiente !== s) return;   // se recargó la lista o ya se avanzó: esta respuesta no va
+    if (error) { toast(`⚠ ${this._motivo(error)}`); return; }
+    this._autorizaciones = [...(this._autorizaciones || []), ...(data?.autorizaciones || [])];
+    this._siguiente = data?.siguiente || null;
+    this.pintarAutorizaciones();
+  },
+
+  pintarAutorizaciones() {
+    const autHost = document.getElementById('mm-autorizaciones');
+    if (!autHost) return;
+    const lista = this._autorizaciones || [];
+    if (!lista.length) { autHost.innerHTML = '<div class="empty-state"><i class="ti ti-circle-check"></i>No hay pedidos esperando.</div>'; return; }
+    const eq = (e) => (e ? `${e.modelo} ${e.capacidad} · ${e.estadoEstetico} · ${e.estadoFuncional} · batería ${e.bateria} %` : '');
+    autHost.innerHTML = `<table style="width:100%;font-size:12px;border-collapse:collapse">
+      <tr style="text-align:left;color:var(--text-secondary)"><th>Pedido</th><th>Equipo</th><th>Valor</th><th>Referencia</th><th>%</th><th>Pidió</th><th></th></tr>
+      ${lista.map((a, i) => { const k = a.condiciones || {}; return `<tr style="border-top:1px solid var(--border)">
+        <td style="padding:6px 0;white-space:nowrap" title="Pedido ${this._e(a.id)} · canje ${this._e(a.objeto?.id)} v${this._e(a.objeto?.version)}">#${this._e(String(a.id).slice(0, 8))}<br><span style="color:var(--text-secondary)">${this._e(this._fecha(a.pedidaEn))}</span></td>
+        <td>${this._e(eq(k.equipo))}</td><td>${this._e(k.moneda)} ${this._e(k.valor)}</td>
+        <td>${k.referencia ? `USD ${this._e(k.referencia.valor)} (${this._e(k.referencia.fecha)})` : '—'}</td>
+        <td>${this._e(k.porcentaje)} % (umbral ${this._e(k.umbral)} %)</td><td>${this._e(a.pedidaPor)}</td>
+        <td style="text-align:right;white-space:nowrap"><button class="btn btn-sm btn-primary" onclick="PanelMM.resolver(${i},'aprobar')">Aprobar</button>
+          <button class="btn btn-sm" style="color:var(--red)" onclick="PanelMM.resolver(${i},'rechazar')">Rechazar</button></td>
+      </tr>`; }).join('')}</table>
+      ${this._siguiente ? '<div style="text-align:center;margin-top:8px"><button class="btn btn-sm" onclick="PanelMM.masAutorizaciones()">Ver más</button></div>' : ''}`;
+  },
+
+  _fecha(iso) { return iso ? new Date(iso).toLocaleString('es-AR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : ''; },
+
+  async guardarCanje() {
+    const c = this._cfgCanje;
+    if (!c) return;
+    const umbral = Number(document.getElementById('mm-k-umbral')?.value), dias = Number(document.getElementById('mm-k-dias')?.value);
+    if (!Number.isInteger(umbral) || umbral < 1 || umbral > 100 || !Number.isInteger(dias) || dias < 1 || dias > 3650) { toast('⚠ El umbral va de 1 a 100 % y la antigüedad, de 1 a 3650 días (números enteros).'); return; }
+    if (umbral === c.umbralPorcentaje && dias === c.diasReferencia) { toast('No hay cambios.'); return; }
+    if (!confirm(`¿Cambiar el Plan Canje a ${umbral} % y ${dias} días? Los pedidos y autorizaciones de canjes todavía no usados se anulan y hay que volver a guardar esos canjes.`)) return;
+    const { error } = await supa.rpc('canje_configuracion_cambiar', { p_marca: 'im', p_umbral: umbral, p_dias: dias, p_version_base: c.version });
+    if (error) toast(`⚠ No se guardó: ${this._motivo(error)}`); else toast('Plan Canje actualizado. Queda en el historial.');
+    this.cargarCanje();
+  },
+
+  async resolver(i, decision) {
+    const a = (this._autorizaciones || [])[i];
+    if (!a || !['aprobar', 'rechazar'].includes(decision)) return;
+    // Se manda la versión y la huella de lo que se ve: si el canje o la configuración cambiaron, la base no resuelve nada.
+    let nota = null;
+    const quien = `pedido #${String(a.id).slice(0, 8)} de ${a.pedidaPor || '—'} (${this._fecha(a.pedidaEn)})`;
+    if (decision === 'rechazar') { nota = prompt(`Rechazar el ${quien}. Motivo (opcional). Cancelar no rechaza nada:`, ''); if (nota === null) return; }
+    else if (!confirm(`¿Aprobar el ${quien} con estas condiciones?`)) return;
+    const { error } = await supa.rpc('autorizacion_resolver_web', { p_autorizacion_id: a.id, p_objeto_version: a.objeto?.version, p_huella: a.huella, p_decision: decision, p_nota: nota ? String(nota).slice(0, 500) : null });
+    if (error) toast(`⚠ No se resolvió: ${this._motivo(error)}`); else toast(decision === 'aprobar' ? 'Canje aprobado.' : 'Canje rechazado.');
+    this.cargarCanje();
+  },
 
   async cargarRubros() {
     const host = document.getElementById('mm-rubros');

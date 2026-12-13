@@ -68,6 +68,23 @@ const RUTAS = [
     args: (m, b, q) => ({ p_negocio: texto(q.negocio), p_unidades: unidadesDe(q.unidades), p_pago: pagoDe(q) }),
   },
   { metodo: 'GET', patron: /^canjes$/, fn: 'mm_canjes_listar', escritura: false, nombre: 'canjes (lista)', args: (m, b, q) => ({ p_negocio: texto(q.negocio), p_conversacion_ref: texto(q.ref), p_ref_anterior: texto(q.refAnterior) }) },
+  // Bloque C (script 47): autorizaciones. Listar (admin: todas las de la marca; vendedor: las suyas) y resolver (solo admin,
+  // con la versión y la huella que vio; la base decide YA_RESUELTA / AUTORIZACION_DESACTUALIZADA).
+  {
+    metodo: 'GET', patron: /^autorizaciones$/, fn: 'mm_autorizaciones_listar', escritura: false, nombre: 'autorizaciones',
+    // De a 200; ?antesEn&antesId = el cursor "siguiente" de la página anterior (los dos o ninguno; la base lo vuelve a controlar).
+    args: (m, b, q) => {
+      const en = q.antesEn === undefined ? null : (typeof q.antesEn === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/.test(q.antesEn) ? q.antesEn : undefined);
+      const id = q.antesId === undefined ? null : (typeof q.antesId === 'string' && UUID.test(q.antesId) ? q.antesId.toLowerCase() : undefined);
+      if (en === undefined || id === undefined || (en === null) !== (id === null)) throw new ErrorPedido('DATOS_INVALIDOS');
+      return { p_negocio: texto(q.negocio), p_estado: texto(q.estado), p_antes_en: en, p_antes_id: id };
+    },
+  },
+  {
+    metodo: 'POST', patron: /^autorizaciones\/([^/]+)\/resolver$/, fn: 'mm_autorizacion_resolver', escritura: true, nombre: 'autorizaciones/:id/resolver',
+    args: (m, b) => { if (!UUID.test(m[1])) throw new ErrorPedido('NO_EXISTE'); return { ...escritura(b), p_autorizacion_id: m[1].toLowerCase() }; },
+    operacion: (m, b) => operacionDe(b),
+  },
 ];
 
 function texto(v) { return typeof v === 'string' && v.length <= 200 ? v : null; }

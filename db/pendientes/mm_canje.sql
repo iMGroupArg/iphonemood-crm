@@ -244,9 +244,17 @@ END $$;
 
 -- Las ventas de iPhones USADOS de un modelo y capacidad que pueden servir de referencia, con el estado del equipo vendido
 -- tal como está cargado (puede faltar en los históricos). UN SOLO criterio para la referencia y para "estado sin registrar".
+-- Si el script 47 ya está (venta_items tiene la foto de lo vendido), la referencia es la suya, que lee la foto: volver a
+-- correr este script NO la reemplaza por la lectura en vivo del stock (revisión de Codex, bloque C).
+DO $do$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'venta_items' AND column_name = 'vendido_foto_en') THEN
+    RETURN;
+  END IF;
+  EXECUTE $f$
 CREATE OR REPLACE FUNCTION public.mm__ventas_usadas(p_modelo TEXT, p_capacidad TEXT)
 RETURNS TABLE (precio_cent BIGINT, fecha DATE, cargada TIMESTAMPTZ, venta_id BIGINT, item_id BIGINT, estetico TEXT, funcional TEXT, bateria INTEGER)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $q$
   SELECT round(vi.precio_usd * 100)::BIGINT, v.fecha_venta, v.creado_en, v.id, vi.id, s.estado_producto, s.estado_funcional, s.bateria_pct
     FROM public.venta_items vi
     JOIN public.ventas v ON v.id = vi.venta_id
@@ -258,7 +266,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
      AND COALESCE(vi.es_regalo, FALSE) = FALSE
      AND vi.precio_usd > 0
      AND v.fecha_venta IS NOT NULL AND v.fecha_venta <= CURRENT_DATE + 1
-$$;
+$q$$f$;
+END $do$;
 
 -- Valida el equipo y el valor de un pedido de canje. Devuelve NULL si está bien o el error (status + cuerpo, sin operacionId).
 CREATE OR REPLACE FUNCTION public.mm__canje_validar(p_cuerpo JSONB, p_claves TEXT[]) RETURNS JSONB

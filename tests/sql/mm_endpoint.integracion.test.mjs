@@ -23,6 +23,7 @@ await cargarActores((s, p) => db.query(s, p));
 await db.exec(SQL('catalogo_modelos_publico.sql'));
 await db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', '1500')`);
 await db.exec(SQL('mm_canje.sql'));
+await db.exec(SQL('mm_autorizaciones.sql'));
 const { rows: [MOD] } = await db.query(`SELECT modelo, capacidades[1] AS cap FROM public.catalogo_modelos_publico WHERE array_length(capacidades,1) > 0 ORDER BY orden, modelo LIMIT 1`);
 const pgrst = await levantarPostgrest(db);
 
@@ -122,6 +123,28 @@ try {
   const tarde = await pedir('POST', 'canjes', { cuerpo: { ...alta, operacionId: opSin } });
   check('… y el mismo pedido repetido con la cotización ya cargada devuelve el mismo 503, sin crear el canje', tarde.code === 503 && tarde.body.codigo === 'NO_DISPONIBLE'
     && (await db.query('SELECT count(*)::int n FROM public.canjes')).rows[0].n === 1, JSON.stringify(tarde.body));
+  // ── Bloque C (script 47): autorizaciones de punta a punta ──
+  const st = (await db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, estado_producto, estado_funcional, bateria_pct) VALUES ('x','iphone',$1,$2,'Excelente','Funciona todo',90) RETURNING id`, [MOD.modelo, MOD.cap])).rows[0].id;
+  const vt = (await db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('Cliente Secreto','cerrada',current_date - 3) RETURNING id`)).rows[0].id;
+  await db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, precio_usd) VALUES ($1,$2,'x',600)`, [vt, st]);
+  const chatC = 'c1_' + crypto.createHash('sha256').update('chat-autorizacion').digest('hex');
+  const ap = await pedir('POST', 'canjes', { cuerpo: { negocio: 'im', operacionId: crypto.randomUUID(), conversacion: { ref: chatC, canal: 'whatsapp' }, equipo: eq, valor: 500, moneda: 'USD' } });
+  check('Bloque C: un canje de 500 con referencia de 600 queda pendiente con su autorización pedida', ap.code === 200 && ap.body.canje.estado === 'pendiente' && ap.body.canje.autorizacion?.estado === 'pedida', JSON.stringify(ap.body));
+  const listaAut = await pedir('GET', 'autorizaciones', { actor: ACTORES.angel.mm, cuerpo: undefined, query: { negocio: 'im', estado: 'pedida' } });
+  const aut = listaAut.body.autorizaciones?.[0];
+  check('Bloque C: el admin la ve en GET autorizaciones (con la huella y la versión)', listaAut.code === 200 && aut?.id === ap.body.canje.autorizacion.id && /^[0-9a-f]{64}$/.test(aut.huella) && aut.objeto.version === 1, JSON.stringify(listaAut.body));
+  const opV = crypto.randomUUID();
+  const vend = await pedir('POST', `autorizaciones/${aut.id}/resolver`, { cuerpo: { negocio: 'im', operacionId: opV, objetoVersion: 1, huellaCondiciones: aut.huella, decision: 'aprobar' } });
+  check('Bloque C: el vendedor que intenta resolver recibe 403 NO_AUTORIZADO con su operacionId (no "incierto")', vend.code === 403 && vend.body.codigo === 'NO_AUTORIZADO' && vend.body.operacionId === opV, JSON.stringify(vend.body));
+  const opR = crypto.randomUUID();
+  const resA = await pedir('POST', `autorizaciones/${aut.id}/resolver`, { actor: ACTORES.franco.mm, cuerpo: { negocio: 'im', operacionId: opR, objetoVersion: 1, huellaCondiciones: aut.huella, decision: 'aprobar', nota: 'ok' } });
+  const resA2 = await pedir('POST', `autorizaciones/${aut.id}/resolver`, { actor: ACTORES.franco.mm, cuerpo: { negocio: 'im', operacionId: opR, objetoVersion: 1, huellaCondiciones: aut.huella, decision: 'aprobar', nota: 'ok' } });
+  check('Bloque C: el admin aprueba por la entrada real (200, aprobada, canal mm) y repetir la misma operación devuelve lo mismo',
+    resA.code === 200 && resA.body.operacionId === opR && resA.body.autorizacion.estado === 'aprobada' && resA.body.autorizacion.canal === 'mm'
+    && JSON.stringify(resA2.body) === JSON.stringify(resA.body), JSON.stringify([resA.body, resA2.body]));
+  const otro = await pedir('POST', `autorizaciones/${aut.id}/resolver`, { actor: ACTORES.angel.mm, cuerpo: { negocio: 'im', operacionId: crypto.randomUUID(), objetoVersion: 1, huellaCondiciones: aut.huella, decision: 'rechazar' } });
+  const raro = await pedir('POST', 'autorizaciones/no-es-un-id/resolver', { actor: ACTORES.angel.mm, cuerpo: { negocio: 'im', operacionId: crypto.randomUUID() } });
+  check('Bloque C: otro admin después: 409 YA_RESUELTA; un id que no es UUID: 404 sin llamar a la base', otro.code === 409 && otro.body.codigo === 'YA_RESUELTA' && raro.code === 404, JSON.stringify([otro.body, raro.body]));
   check('Todos los pedidos a la base fueron POST a /rest/v1/rpc/mm_* (ninguno GET, ninguno a otra cosa)', pgrst.pedidos.length > 0 && pgrst.pedidos.every((p) => p.metodo === 'POST' && /^\/rest\/v1\/rpc\/mm_/.test(p.url)), JSON.stringify(pgrst.pedidos));
 } finally {
   await pgrst.cerrar();

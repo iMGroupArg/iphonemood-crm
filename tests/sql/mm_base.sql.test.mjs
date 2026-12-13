@@ -248,6 +248,11 @@ console.log('\n══ Mood Manager, bloque A: identidad, entrada y operaciones (
   await db.query(`UPDATE public.comercial_usuarios SET rol = 'vendedor', actualizado_por = 'prueba' WHERE mm_usuario_id = $1`, [ACTORES.franco.mm]);
   check('6 Un admin que pasó a vendedor no recibe el resultado guardado de una resolución (rol vigente)', (await escribir(db, actor('franco'), opA, { tipo: 'autorizacion_resolver' })).cuerpo.codigo === 'OPERACION_AJENA'
     && (await reconciliar(db, actor('franco'), opA)).cuerpo.codigo === 'OPERACION_AJENA');
+  // Bloque C: una operación NUEVA de un tipo que el rol no puede hacer se rechaza antes de registrarse (403, sin fila).
+  const opV = uuid();
+  const rv = await escribir(db, actor('lautaro'), opV, { tipo: 'autorizacion_resolver' });
+  check('6 Un vendedor que intenta una resolución NUEVA: 403 NO_AUTORIZADO y no queda registrada', rv.status === 403 && rv.cuerpo.codigo === 'NO_AUTORIZADO'
+    && (await db.query(`SELECT count(*)::int n FROM public.mm_operaciones WHERE operacion_id = $1`, [opV])).rows[0].n === 0, JSON.stringify(rv));
   // Un usuario desactivado no reconcilia nada.
   await db.query(`UPDATE public.comercial_usuarios SET activo = false, actualizado_por = 'prueba' WHERE mm_usuario_id = $1`, [ACTORES.angel.mm]);
   check('6 Un usuario desactivado no puede reconciliar ni repetir (NO_AUTORIZADO antes de mirar la operación)', codigo(await falla(() => reconciliar(db, actor('angel'), uuid()))) === 'NO_AUTORIZADO');

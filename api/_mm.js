@@ -85,7 +85,56 @@ const RUTAS = [
     args: (m, b) => { if (!UUID.test(m[1])) throw new ErrorPedido('NO_EXISTE'); return { ...escritura(b), p_autorizacion_id: m[1].toLowerCase() }; },
     operacion: (m, b) => operacionDe(b),
   },
+  // Bloque D (script 49): presupuestos. Simular (no escribe; devuelve importes, rentabilidad interna y la huella de lo que se
+  // vio), crear (con esa huella: si algo cambió, la base contesta PRECIO_CAMBIO), leer, historial y envío.
+  {
+    metodo: 'POST', patron: /^presupuestos\/simular$/, fn: 'mm_presupuesto_simular', escritura: false, nombre: 'presupuestos/simular',
+    args: (m, b) => { const { negocio, ...resto } = b || {}; return { p_negocio: texto(negocio), p_cuerpo: resto }; },
+  },
+  { metodo: 'POST', patron: /^presupuestos$/, fn: 'mm_presupuesto_crear', escritura: true, nombre: 'presupuestos', args: (m, b) => escritura(b), operacion: (m, b) => operacionDe(b) },
+  {
+    metodo: 'GET', patron: /^presupuestos\/([^/]+)$/, fn: 'mm_presupuesto_leer', escritura: false, nombre: 'presupuestos/:id',
+    args: (m, b, q) => { if (!UUID.test(m[1])) throw new ErrorPedido('NO_EXISTE'); return { p_negocio: texto(q.negocio), p_presupuesto_id: m[1].toLowerCase() }; },
+  },
+  {
+    // Historial (C13): ?ref (un chat) o general con ?estado, ?desde, ?hasta; de a 50 con el cursor ?antesEn&antesId.
+    metodo: 'GET', patron: /^presupuestos$/, fn: 'mm_presupuestos_listar', escritura: false, nombre: 'presupuestos (historial)',
+    args: (m, b, q) => {
+      const c = cursorDe(q);
+      return { p_negocio: texto(q.negocio), p_conversacion_ref: texto(q.ref), p_estado: texto(q.estado), p_desde: fechaDe(q.desde), p_hasta: fechaDe(q.hasta), p_antes_en: c.en, p_antes_id: c.id };
+    },
+  },
+  {
+    // Preparar un envío: la base reclama el intento y entrega un permiso de despacho de UN solo uso (id + token). La operación
+    // de la app queda en curso hasta que se anota el resultado (o la recuperación decide).
+    metodo: 'POST', patron: /^presupuestos\/([^/]+)\/enviar$/, fn: 'mm_presupuesto_preparar_envio', escritura: true, nombre: 'presupuestos/:id/enviar',
+    args: (m, b) => { if (!UUID.test(m[1])) throw new ErrorPedido('NO_EXISTE'); return { ...escritura(b), p_presupuesto_id: m[1].toLowerCase() }; },
+    operacion: (m, b) => operacionDe(b),
+  },
+  {
+    // Consumir el permiso justo antes de llamar al transporte. Sin operación propia (es parte del envío): una respuesta que no
+    // se entiende se informa INCIERTO y el servidor de Mood Manager NO manda (la recuperación lo deja incierto, nunca duplicado).
+    metodo: 'POST', patron: /^despachos\/([^/]+)\/consumir$/, fn: 'mm_presupuesto_consumir_despacho', escritura: true, deOperacion: false, nombre: 'despachos/:id/consumir',
+    args: (m, b) => ({ p_despacho_id: despachoDe(m[1]), p_token: tokenDe(b) }),
+  },
+  {
+    metodo: 'POST', patron: /^despachos\/([^/]+)\/resultado$/, fn: 'mm_presupuesto_marcar_envio', escritura: true, deOperacion: false, nombre: 'despachos/:id/resultado',
+    args: (m, b) => ({ p_despacho_id: despachoDe(m[1]), p_token: tokenDe(b), p_resultado: texto(b && b.resultado), p_mensaje_ref: texto(b && b.mensajeRef), p_error: texto(b && b.error) }),
+  },
+  // La recuperación periódica (envíos colgados y borradores vencidos). La pide el servidor de Mood Manager, sin actor.
+  { metodo: 'POST', patron: /^envios\/recuperar$/, fn: 'mm_envios_recuperar', escritura: true, deOperacion: false, sinActor: true, nombre: 'envios/recuperar', args: () => ({}) },
 ];
+
+const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/;
+function fechaDe(v) { if (v === undefined) return null; if (typeof v === 'string' && ISO.test(v)) return v; throw new ErrorPedido('DATOS_INVALIDOS'); }
+function cursorDe(q) {
+  const en = q.antesEn === undefined ? null : (typeof q.antesEn === 'string' && ISO.test(q.antesEn) ? q.antesEn : undefined);
+  const id = q.antesId === undefined ? null : (typeof q.antesId === 'string' && UUID.test(q.antesId) ? q.antesId.toLowerCase() : undefined);
+  if (en === undefined || id === undefined || (en === null) !== (id === null)) throw new ErrorPedido('DATOS_INVALIDOS');
+  return { en, id };
+}
+function despachoDe(v) { if (!UUID.test(v)) throw new ErrorPedido('DATOS_INVALIDOS'); return v.toLowerCase(); }
+function tokenDe(b) { if (!b || typeof b.token !== 'string' || !/^[0-9a-f]{64}$/.test(b.token)) throw new ErrorPedido('DATOS_INVALIDOS'); return b.token; }
 
 function texto(v) { return typeof v === 'string' && v.length <= 200 ? v : null; }
 // ?unidades=id1,id2 (1 a 50 UUID). La base vuelve a controlar todo; acá solo se corta lo que no puede ser.
@@ -254,8 +303,11 @@ module.exports = async function handler(req, res) {
   try {
     const cuerpo = cuerpoDe(req);
     operacionId = def.operacion ? def.operacion(m, cuerpo) : null;
-    if (typeof actorTxt !== 'string' || !ACTOR.test(actorTxt)) throw new ErrorPedido('ACTOR_DESCONOCIDO');
-    parametros = { p_actor: { mm_usuario_id: actorTxt }, ...def.args(m, cuerpo, req.query || {}) };
+    if (def.sinActor) parametros = def.args(m, cuerpo, req.query || {});
+    else {
+      if (typeof actorTxt !== 'string' || !ACTOR.test(actorTxt)) throw new ErrorPedido('ACTOR_DESCONOCIDO');
+      parametros = { p_actor: { mm_usuario_id: actorTxt }, ...def.args(m, cuerpo, req.query || {}) };
+    }
   } catch (e) {
     if (e instanceof ErrorPedido) { error(res, EXCEPCIONES[e.codigo] || 400, e.codigo, TEXTOS[e.codigo] || TEXTOS.DATOS_INVALIDOS, operacionId); return; }
     throw e;
@@ -272,7 +324,7 @@ module.exports = async function handler(req, res) {
   }
 
   // Una escritura: la respuesta tiene que ser de ESTA operación (la base siempre la incluye). Si no, no se sabe qué pasó.
-  if (r.ok && respuestaValida(r.json) && def.escritura && r.json.cuerpo.operacionId !== operacionId) {
+  if (r.ok && respuestaValida(r.json) && def.escritura && def.deOperacion !== false && r.json.cuerpo.operacionId !== operacionId) {
     console.error(`mm: ${metodo} ${def.nombre}: la base contestó sin la operación pedida`);
     error(res, 502, 'INCIERTO', 'No se sabe si quedó: comprobalo antes de repetir.', operacionId);
     return;

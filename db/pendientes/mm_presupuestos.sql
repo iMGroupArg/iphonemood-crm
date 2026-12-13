@@ -743,7 +743,7 @@ BEGIN
   UPDATE public.mm_operaciones SET objeto_tipo = 'presupuesto', objeto_id = p.id::TEXT, conversacion_ref = p.conversacion_ref, actualizada_en = now()
    WHERE actor_id = u.id AND operacion_id = p_operacion_id;
   -- Solo para el servidor de Mood Manager: el permiso (nunca llega a la app) y lo público para armar el mensaje.
-  RETURN jsonb_build_object('status', 200, 'cuerpo', jsonb_build_object('ok', true,
+  RETURN jsonb_build_object('status', 200, 'cuerpo', jsonb_build_object('ok', true, 'operacionId', p_operacion_id,
     'despacho', jsonb_build_object('id', v_desp, 'token', v_token, 'intento', p.intento),
     'presupuesto', public.mm__presupuesto_interno(p), 'publico', public.mm__presupuesto_publico(p), 'token', p.token));
 END $$;

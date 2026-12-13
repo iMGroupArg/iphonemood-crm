@@ -2498,6 +2498,9 @@ function abrirDesdeURL() {
   // cliente vino a ver.
   const token = new URLSearchParams(location.search).get('presupuesto');
   if (token) { abrirPresupuesto(token); return; }
+  // Presupuesto armado en Mood Manager (varios equipos, script 49): ?mm=<token>.
+  const tokenMM = new URLSearchParams(location.search).get('mm');
+  if (tokenMM) { abrirPresupuestoMM(tokenMM); return; }
 
   const slug = new URLSearchParams(location.search).get('p');
   if (!slug) return;
@@ -2774,6 +2777,59 @@ async function abrirPresupuesto(token) {
   document.getElementById('modal-overlay').classList.add('open');
   document.getElementById('modal-sheet').scrollTop = 0;
   document.body.style.overflow = 'hidden';
+}
+
+/* ═══════════════════════════════════
+   PRESUPUESTO DE MOOD MANAGER  —  ?mm=<token>
+   Lo arma la base (mm_presupuesto_por_token): solo la lista pública (equipos, canjes, totales, forma de pago y el aviso de
+   los equipos a pedido). Acá no se calcula NADA: se muestran los importes tal como los guardó el CRM.
+═══════════════════════════════════ */
+async function abrirPresupuestoMM(token) {
+  if (!/^[0-9a-f]{32}$/.test(token)) { renderPresupuestoVencido(); return; }
+  const { data, error } = await supa.rpc('mm_presupuesto_por_token', { p_token: token });
+  if (error || !data) { renderPresupuestoVencido(); return; }
+  renderPresupuestoMM(data);
+  document.getElementById('modal-overlay').classList.add('open');
+  document.getElementById('modal-sheet').scrollTop = 0;
+  document.body.style.overflow = 'hidden';
+}
+
+function pesosMM(n) {
+  const v = Number(n) || 0;
+  return '$' + v.toLocaleString('es-AR', { minimumFractionDigits: Number.isInteger(v) ? 0 : 2, maximumFractionDigits: 2 });
+}
+
+function renderPresupuestoMM(d) {
+  const equipos = Array.isArray(d.equipos) ? d.equipos : [];
+  const canjes = Array.isArray(d.canjes) ? d.canjes : [];
+  const pago = d.pago || {};
+  const formaPago = pago.metodo === 'bancarizada' ? `${pago.cuotas} cuotas con tarjeta bancarizada`
+    : pago.metodo === 'macro' ? `${pago.cuotas} cuotas con Macro` : 'Contado';
+  const vence = d.venceEn ? new Date(d.venceEn).toLocaleString('es-AR', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  document.getElementById('m-crumb').innerHTML = `Presupuesto <b>N.º ${esc(d.numero || '')}</b>`; document.getElementById('m-crumb').classList.add('visible');
+  document.getElementById('m-img').innerHTML = '<span class="img-emoji" style="display:flex">📱</span>';
+  document.getElementById('m-cat').textContent = 'Presupuesto personalizado';
+  document.getElementById('m-name').textContent = equipos.length === 1 ? (equipos[0].nombre || 'Equipo') : `${equipos.length} equipos`;
+  document.getElementById('m-detail').textContent = vence ? `Válido hasta el ${vence}` : '';
+  document.getElementById('m-usd').textContent = '';
+  const filas = equipos.map((e) => {
+    const det = [e.capacidad, e.color, e.tipo === 'usado' ? 'Usado' : 'Nuevo', e.bateria ? `🔋 ${e.bateria}%` : ''].filter(Boolean).join(' · ');
+    const aPedido = e.disponibilidad === 'a_pedido' ? '<br><span style="font-size:12px;font-weight:600">A pedido: sujeto a confirmación de disponibilidad y plazo de entrega</span>' : '';
+    return `<div class="pres-cuenta-fila"><span class="lbl">${esc(e.nombre || 'Equipo')}<br><span style="font-size:12px;opacity:.7">${esc(det)}</span>${aPedido}</span><span class="val">${pesosMM(e.precioContado)}</span></div>`;
+  }).join('');
+  const restas = canjes.map((c) => `<div class="pres-cuenta-fila resta"><span class="lbl">Tu ${esc(c.equipo || 'equipo')} en parte de pago</span><span class="val">− ${pesosMM(c.valorPesos)}</span></div>`).join('');
+  const cuotas = pago.metodo && pago.metodo !== 'contado' && pago.cuotas
+    ? `<div class="pres-cuenta-fila"><span class="lbl">${esc(formaPago)}</span><span class="val">${pago.cuotas} × ${pesosMM(pago.monto)}<br><span style="font-size:12px;opacity:.7">Total ${pesosMM(pago.total)}</span></span></div>` : '';
+  document.getElementById('m-pagos').innerHTML = `
+    <div class="pres-cuenta">
+      ${filas}
+      ${canjes.length ? `<div class="pres-cuenta-fila"><span class="lbl">Subtotal de contado</span><span class="val">${pesosMM(d.totalContado)}</span></div>` : ''}
+      ${restas}
+      <div class="pres-cuenta-fila total"><span class="lbl">Total a pagar de contado</span><span class="val">${pesosMM(d.totalAPagar)}</span></div>
+      ${cuotas}
+    </div>
+    ${d.aPedido && d.avisoAPedido ? `<div class="pres-serv"><div class="pres-serv-pie">${esc(d.avisoAPedido)}</div></div>` : ''}`;
+  document.getElementById('m-ficha').innerHTML = '';
 }
 
 function renderPresupuestoVencido() {

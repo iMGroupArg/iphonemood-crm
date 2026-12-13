@@ -188,8 +188,10 @@ CREATE TRIGGER configuracion_ref_blue_baja_tg BEFORE DELETE ON public.configurac
 CREATE TRIGGER configuracion_ref_blue_historial_tg AFTER INSERT OR UPDATE ON public.configuracion
   FOR EACH ROW WHEN (NEW.clave = 'ref_blue') EXECUTE FUNCTION public.configuracion__ref_blue_historial();
 
--- La financiación (pagos_config: factor de lista y coeficientes de cuotas) también es precio: la cambian solo los admins
--- comerciales desde el CRM web, o Franco desde el SQL Editor (contrato §2: solo los admins modifican precios y promociones).
+-- La financiación (pagos_config: factor de lista, coeficientes de cuotas y la promo) es configuración comercial: la cambian
+-- solo los admins comerciales desde el CRM web, o Franco desde el SQL Editor. (Decisión de Angel 2.1, 13/12: el precio de
+-- cada equipo lo cargan y cambian los empleados que manejan stock, con historial en stock_precios_historial, script 49;
+-- las promociones, los descuentos personalizados y los usuarios y permisos quedan solo para admins.)
 CREATE OR REPLACE FUNCTION public.configuracion__pagos_config() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN

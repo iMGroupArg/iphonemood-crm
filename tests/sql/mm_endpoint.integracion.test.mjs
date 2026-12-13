@@ -125,8 +125,13 @@ try {
     && (await db.query('SELECT count(*)::int n FROM public.canjes')).rows[0].n === 1, JSON.stringify(tarde.body));
   // ── Bloque C (script 47): autorizaciones de punta a punta ──
   const st = (await db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, estado_producto, estado_funcional, bateria_pct) VALUES ('x','iphone',$1,$2,'Excelente','Funciona todo',90) RETURNING id`, [MOD.modelo, MOD.cap])).rows[0].id;
-  const vt = (await db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('Cliente Secreto','cerrada',current_date - 3) RETURNING id`)).rows[0].id;
+  // Una venta de hace 3 días cargada ESE día: se carga hoy (la foto vale) y se corren hacia atrás la venta y su foto.
+  const vt = (await db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('Cliente Secreto','cerrada',current_date) RETURNING id`)).rows[0].id;
   await db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, precio_usd) VALUES ($1,$2,'x',600)`, [vt, st]);
+  await db.query(`UPDATE public.ventas SET fecha_venta = current_date - 3, creado_en = now() - interval '3 days' WHERE id = $1`, [vt]);
+  await db.query(`ALTER TABLE public.venta_items DISABLE TRIGGER venta_items_foto_tg`);
+  await db.query(`UPDATE public.venta_items SET vendido_foto_en = vendido_foto_en - interval '3 days' WHERE venta_id = $1`, [vt]);
+  await db.query(`ALTER TABLE public.venta_items ENABLE TRIGGER venta_items_foto_tg`);
   const chatC = 'c1_' + crypto.createHash('sha256').update('chat-autorizacion').digest('hex');
   const ap = await pedir('POST', 'canjes', { cuerpo: { negocio: 'im', operacionId: crypto.randomUUID(), conversacion: { ref: chatC, canal: 'whatsapp' }, equipo: eq, valor: 500, moneda: 'USD' } });
   check('Bloque C: un canje de 500 con referencia de 600 queda pendiente con su autorización pedida', ap.code === 200 && ap.body.canje.estado === 'pendiente' && ap.body.canje.autorizacion?.estado === 'pedida', JSON.stringify(ap.body));

@@ -98,12 +98,21 @@ const resolver = async (ctx, canjeId, decision, quien = 'angel') => {
   return rpcAnon(ctx.db, `SELECT public.mm_autorizacion_resolver($1, $2::jsonb, $3::uuid, 'im', $4::uuid, $5::jsonb) AS r`,
     [SECRETO_MM, actor(quien), uuid(), a.id, JSON.stringify({ objetoVersion: a.objeto_version, huellaCondiciones: a.huella, decision })]);
 };
+// Una venta de hace N días cargada ESE día: se carga hoy (la foto vale) y después se corren hacia atrás la venta y su foto.
+async function envejecer(db, ventaId, dias) {
+  if (!dias) return;
+  await db.query(`UPDATE public.ventas SET fecha_venta = current_date - $2::int, creado_en = now() - make_interval(days => $2::int) WHERE id = $1`, [ventaId, dias]);
+  await db.query(`ALTER TABLE public.venta_items DISABLE TRIGGER venta_items_foto_tg`);
+  try { await db.query(`UPDATE public.venta_items SET vendido_foto_en = vendido_foto_en - make_interval(days => $2::int) WHERE venta_id = $1`, [ventaId, dias]); }
+  finally { await db.query(`ALTER TABLE public.venta_items ENABLE TRIGGER venta_items_foto_tg`); }
+}
 // Una venta de referencia (usado igual, 600 USD) para que un canje tenga referencia.
 async function ventaReferencia(ctx, precio = 600) {
   const { rows: [s] } = await ctx.db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, estado_producto, estado_funcional, bateria_pct, costo_usd, cantidad, estado_inventario)
       VALUES ('x','iphone',$1,$2,'Excelente','Funciona todo',90,400,0,'vendido') RETURNING id`, [ctx.modelo, ctx.cap]);
-  const { rows: [v] } = await ctx.db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('Cliente Secreto','cerrada', current_date - 2) RETURNING id`);
+  const { rows: [v] } = await ctx.db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('Cliente Secreto','cerrada', current_date) RETURNING id`);
   await ctx.db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, costo_usd, precio_usd, es_regalo) VALUES ($1,$2,'x',400,$3,false)`, [v.id, s.id, precio]);
+  await envejecer(ctx.db, v.id, 2);
 }
 const sinTrigger = async (db, tabla, fn) => { await db.query(`ALTER TABLE public.${tabla} DISABLE TRIGGER USER`); try { await fn(); } finally { await db.query(`ALTER TABLE public.${tabla} ENABLE TRIGGER USER`); } };
 const codigo = (r) => r?.cuerpo?.codigo;
@@ -375,7 +384,8 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
   const pub = (await db.query(`SELECT public.mm__presupuesto_publico(p) AS r FROM public.mm_presupuestos p WHERE id = $1`, [a.p.id])).rows[0].r;
   const tok = (await db.query(`SELECT token FROM public.mm_presupuestos WHERE id = $1`, [a.p.id])).rows[0].token;
   const porToken = (await comoAnon(db, () => db.query(`SELECT public.mm_presupuesto_por_token($1) AS r`, [tok]))).rows[0].r;
-  const crudo = JSON.stringify([pub, porToken]);
+  // Sin las fechas: sus milisegundos (".206000Z") pueden contener cualquier número.
+  const crudo = JSON.stringify([pub, porToken]).replace(/"\d{4}-\d\d-\d\dT[^"]*"/g, '""');
   check('7 Lo público (y la página por token) no lleva costo (777.77), rentabilidad, referencia (600), umbral, vendedor, ids internos ni chat',
     !/777|rentab|referencia|umbral|Lautaro|vendedor|conversacion|c1_|canjeId|"id"|token|huella|Cliente Secreto|600/.test(crudo) && porToken?.numero === a.p.numero, crudo);
   const interno = JSON.stringify(await leer(ctx, a.p.id));
@@ -530,6 +540,107 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
   await db.query(`UPDATE public.comercial_usuarios SET marcas = '{parfum}' WHERE mm_usuario_id = 'U-1000000000000003'`);
   const cg = await consumir(ctx, pg.cuerpo.despacho);
   check('9 Sacarle la marca al vendedor entre preparar y consumir: NO_SALIO', codigo(cg) === 'NO_SALIO' && cg.cuerpo.motivo === 'NO_AUTORIZADO', JSON.stringify(cg));
+}
+
+// ── 10 · Revisión de Codex del bloque D ─────────────────────────────────────────
+{
+  const ctx = await base();
+  const { db } = ctx;
+  await ventaReferencia(ctx, 600);
+  const n1 = await equipo(ctx), n2 = await equipo(ctx), n3 = await equipo(ctx), n4 = await equipo(ctx);
+  const estado = async (id) => (await leer(ctx, id)).cuerpo.presupuesto.estado;
+  const cfgVersion = async () => (await db.query(`SELECT version FROM public.canje_configuracion WHERE marca = 'im'`)).rows[0].version;
+  // H1 (a): bajar el umbral deja desactualizado un VIGENTE con un canje aceptado que ahora pediría autorización.
+  const c400 = await canje(ctx, { valor: 400, chat: 21 });            // 66,7 % de 600: aceptado con el umbral de 75
+  const c250 = await canje(ctx, { valor: 250, chat: 22 });            // 41,7 %: sigue aceptado con 60
+  const V1 = (await presupuesto(ctx, { conversacion: conv(21), unidades: [n1], canjes: [{ canjeId: c400.id, version: 1 }], pago: null })).p;
+  const V2 = (await presupuesto(ctx, { conversacion: conv(22), unidades: [n2], canjes: [{ canjeId: c250.id, version: 1 }], pago: null })).p;
+  const e0 = [await estado(V1.id), await estado(V2.id)];
+  const cv = await cfgVersion();
+  await comoWeb(db, 'authenticated', 'angel@prueba.invalid', () => db.query(`SELECT public.canje_configuracion_cambiar('im', 60, 30, $1)`, [cv]));
+  const tokV1 = (await db.query(`SELECT token FROM public.mm_presupuestos WHERE id = $1`, [V1.id])).rows[0].token;
+  const pubV1 = (await comoAnon(db, () => db.query(`SELECT public.mm_presupuesto_por_token($1) AS r`, [tokV1]))).rows[0].r;
+  check('10 H1 Bajar el umbral: el vigente con un canje aceptado que ahora lo supera queda desactualizado (sin link); el que sigue dentro, vigente',
+    e0.join() === 'vigente,vigente' && await estado(V1.id) === 'desactualizado' && pubV1 === null && await estado(V2.id) === 'vigente' && codigo(await preparar(ctx, V1.id)) === 'NO_VIGENTE',
+    JSON.stringify([e0, await estado(V1.id), await estado(V2.id)]));
+  // H1 (b): un presupuesto con dos canjes (uno esperando autorización): si el otro se revalora, el pedido pendiente se anula.
+  const cp = await canje(ctx, { valor: 500, chat: 23 });               // 83 %: pide autorización
+  const co = await canje(ctx, { valor: 200, chat: 23 });
+  const B2 = (await presupuesto(ctx, { conversacion: conv(23), unidades: [n3], canjes: [{ canjeId: cp.id, version: 1 }, { canjeId: co.id, version: 1 }], pago: null })).p;
+  const eB = await estado(B2.id);
+  await rpcAnon(db, `SELECT public.mm_canje_revalorar($1, $2::jsonb, $3::uuid, 'im', $4::uuid, $5::jsonb) AS r`, [SECRETO_MM, actor('lautaro'), uuid(), co.id,
+    JSON.stringify({ versionBase: 1, valor: 210, moneda: 'USD', motivo: 'otro valor', equipo: { modelo: ctx.modelo, capacidad: ctx.cap, estadoEstetico: 'Excelente', estadoFuncional: 'Funciona todo', bateria: 90 } })]);
+  const autCp = (await db.query(`SELECT estado FROM public.autorizaciones WHERE objeto_id = $1`, [cp.id])).rows[0];
+  check('10 H1 Dos canjes, uno esperando: revalorar el otro deja el presupuesto desactualizado y anula el pedido de autorización pendiente',
+    eB === 'borrador_pendiente' && await estado(B2.id) === 'desactualizado' && autCp?.estado === 'anulada', JSON.stringify([eB, autCp]));
+  // H1 (c): un pedido que quedó pendiente con el presupuesto ya no mandable no se resuelve (se anula).
+  const cq = await canje(ctx, { valor: 500, chat: 24 });
+  const Q = (await presupuesto(ctx, { conversacion: conv(24), unidades: [n4], canjes: [{ canjeId: cq.id, version: 1 }], pago: null })).p;
+  await sinTrigger(db, 'mm_presupuestos', () => db.query(`UPDATE public.mm_presupuestos SET estado = 'anulado' WHERE id = $1`, [Q.id]));
+  const rq = await resolver(ctx, cq.id, 'aprobar', 'angel');
+  const autQ = (await db.query(`SELECT estado FROM public.autorizaciones WHERE objeto_id = $1`, [cq.id])).rows[0];
+  check('10 H1 Aprobar el canje de un presupuesto anulado: AUTORIZACION_DESACTUALIZADA y el pedido queda anulado', codigo(rq) === 'AUTORIZACION_DESACTUALIZADA' && autQ.estado === 'anulada', JSON.stringify([rq, autQ]));
+  // M6: lo público del canje dice solo modelo, capacidad e importe (sin estado ni batería).
+  const n5 = await equipo(ctx);
+  const c300 = await canje(ctx, { valor: 300, chat: 25 });
+  const P5 = (await presupuesto(ctx, { conversacion: conv(25), unidades: [n5], canjes: [{ canjeId: c300.id, version: 1 }], pago: null })).p;
+  const pub5 = (await db.query(`SELECT public.mm__presupuesto_publico(p) AS r FROM public.mm_presupuestos p WHERE id = $1`, [P5.id])).rows[0].r;
+  check('10 M6 Lo público del canje: modelo y capacidad del equipo del cliente y el importe; sin estado ni batería',
+    pub5.canjes.length === 1 && !/Excelente|bater|Funciona/i.test(JSON.stringify(pub5.canjes)) && pub5.canjes[0].equipo.startsWith(ctx.modelo) && pub5.canjes[0].valorPesos > 0, JSON.stringify(pub5.canjes));
+  // M1: cambiar los días de validez entre la simulación y la creación obliga a revisar el resumen.
+  const n6 = await equipo(ctx);
+  const s6 = await simular(ctx, { conversacion: conv(26), unidades: [n6], canjes: [], pago: null });
+  await db.query(`UPDATE public.mm_presupuesto_config SET dias_validez = 5 WHERE marca = 'im'`);
+  const c6 = await crearCon(ctx, { conversacion: conv(26), unidades: [n6], canjes: [], pago: null, huella: s6.cuerpo.resumen.huella });
+  await db.query(`UPDATE public.mm_presupuesto_config SET dias_validez = 2 WHERE marca = 'im'`);
+  check('10 M1 Cambiar los días de validez después de simular: PRECIO_CAMBIO al crear (no se guarda con otra vigencia)', codigo(c6) === 'PRECIO_CAMBIO', JSON.stringify(c6).slice(0, 300));
+  // M9: un "canjes" que no es una lista se rechaza con un 400 (no rompe la función).
+  const c9 = await crearCon(ctx, { conversacion: conv(26), unidades: [n6], canjes: 'x', pago: null, huella: 'a'.repeat(64) });
+  check('10 M9 Crear con "canjes" que no es una lista: 400 (sin error de la base)', c9?.status === 400, JSON.stringify(c9));
+  // L2: la marca "a pedido" con unidades en stock es entrega inmediata.
+  const n7 = await equipo(ctx, { aPedido: true, cantidad: 2 });
+  const s7 = await simular(ctx, { conversacion: conv(27), unidades: [n7], canjes: [], pago: null });
+  const cat7 = (await db.query(`SELECT public.mm__unidad(s, 1500, NULL) AS r FROM public.stock s WHERE id = $1`, [n7])).rows[0].r;
+  check('10 L2 Un equipo marcado "a pedido" pero con unidades: entrega inmediata (en el presupuesto y en el catálogo)',
+    s7.cuerpo.resumen.items[0].disponibilidad === 'inmediata' && cat7.disponibilidad === 'inmediata', JSON.stringify([s7.cuerpo.resumen.items[0], cat7.disponibilidad]));
+  // M8: el historial registra un precio cambiado por otro disparador y fecha la escritura efectiva; un cambio sin precio no registra nada.
+  const h0 = (await db.query(`SELECT count(*)::int n FROM public.stock_precios_historial WHERE stock_id = $1`, [n7])).rows[0].n;
+  await db.query(`UPDATE public.stock SET color = 'Azul' WHERE id = $1`, [n7]);
+  const h1 = (await db.query(`SELECT count(*)::int n FROM public.stock_precios_historial WHERE stock_id = $1`, [n7])).rows[0].n;
+  await db.exec(`CREATE FUNCTION public.t_sube() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.color = 'Rojo' THEN NEW.precio_ars := NEW.precio_ars + 1200; END IF; RETURN NEW; END $$;
+                 CREATE TRIGGER a_sube BEFORE UPDATE ON public.stock FOR EACH ROW EXECUTE FUNCTION public.t_sube();`);
+  await db.query(`UPDATE public.stock SET color = 'Rojo' WHERE id = $1`, [n7]);
+  await db.exec(`DROP TRIGGER a_sube ON public.stock; DROP FUNCTION public.t_sube();`);
+  const h2 = (await db.query(`SELECT precio_ars_anterior a, precio_ars_nuevo n, cambiado_en IS NOT NULL f FROM public.stock_precios_historial WHERE stock_id = $1 ORDER BY id DESC LIMIT 1`, [n7])).rows[0];
+  check('10 M8 Cambiar solo el color no registra precio; un precio cambiado por otro disparador SÍ queda en el historial (con su fecha)',
+    h1 === h0 && Number(h2.n) - Number(h2.a) === 1200 && h2.f === true, JSON.stringify([h0, h1, h2]));
+  // M5: anotar el resultado cuando el usuario perdió la marca a mitad del envío: queda anotado, pero no se le devuelve el presupuesto.
+  const n8 = await equipo(ctx);
+  const P8 = (await presupuesto(ctx, { conversacion: conv(28), unidades: [n8], canjes: [], pago: null })).p;
+  const pr8 = await preparar(ctx, P8.id);
+  const d8 = pr8.cuerpo.despacho;
+  const cs8 = await consumir(ctx, d8);
+  await db.query(`UPDATE public.comercial_usuarios SET marcas = '{parfum}' WHERE nombre = 'Lautaro'`);
+  const m8 = await marcar(ctx, d8, 'enviado', 'wamid.prueba8');
+  const m8b = await marcar(ctx, d8, 'enviado', 'wamid.prueba8');
+  await db.query(`UPDATE public.comercial_usuarios SET marcas = '{im}' WHERE nombre = 'Lautaro'`);
+  const reg8 = (await db.query(`SELECT d.anotado_en IS NOT NULL a, p.envio FROM public.mm_despachos d JOIN public.mm_presupuestos p ON p.id = d.presupuesto_id WHERE d.id = $1`, [d8.id])).rows[0];
+  check('10 M5 Usuario sin la marca al anotar: el envío queda anotado como enviado, pero recibe 403 sin el presupuesto (también al repetir)',
+    cs8.status === 200 && m8.status === 403 && m8.cuerpo.anotado === true && !('presupuesto' in m8.cuerpo) && m8b.status === 403 && !('presupuesto' in m8b.cuerpo)
+    && reg8.a === true && reg8.envio === 'enviado', JSON.stringify([m8, m8b, reg8]));
+  // H3: el plazo del permiso y del presupuesto se miran con la hora efectiva (clock_timestamp), después de los bloqueos.
+  const src = (await db.query(`SELECT prosrc FROM pg_proc WHERE proname = 'mm_presupuesto_consumir_despacho'`)).rows[0].prosrc;
+  check('10 H3 Consumir mira el vencimiento con clock_timestamp() (no con la hora de inicio de la transacción)', /d\.vence_en <= clock_timestamp\(\)/.test(src) && /p\.vence_en <= clock_timestamp\(\)/.test(src));
+  const n9 = await equipo(ctx);
+  const P9 = (await presupuesto(ctx, { conversacion: conv(29), unidades: [n9], canjes: [], pago: null })).p;
+  const d9 = (await preparar(ctx, P9.id)).cuerpo.despacho;
+  await db.query(`UPDATE public.mm_despachos SET vence_en = clock_timestamp() - interval '1 second' WHERE id = $1`, [d9.id]);
+  const cs9 = await consumir(ctx, d9);
+  check('10 H3 Un permiso vencido no se consume: NO_SALIO y nada sale', codigo(cs9) === 'NO_SALIO', JSON.stringify(cs9));
+  // M4: la recuperación toma los bloqueos del lote en el orden común antes de empezar.
+  const srcR = (await db.query(`SELECT prosrc FROM pg_proc WHERE proname = 'mm_envios_recuperar'`)).rows[0].prosrc;
+  check('10 M4 La recuperación bloquea todos los canjes del lote por id y después la configuración, antes de recorrerlo',
+    srcR.indexOf('ORDER BY id FOR UPDATE') > 0 && srcR.indexOf('ORDER BY id FOR UPDATE') < srcR.indexOf('FOREACH v_id IN ARRAY v_envios'));
 }
 
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}\n`);

@@ -24,6 +24,10 @@
 --        · 'foto_del_stock_actual': foto que tomó una versión anterior de este script con el stock del día (solo puede
 --          existir en una base de pruebas): se conserva pero no vale.
 --        · 'sin_equipo_de_stock' / 'equipo_no_encontrado': no hay equipo del que tomar la foto.
+--        · 'venta_cargada_tarde': la venta se registró más de un día después de su fecha de venta: la foto muestra el stock
+--          del día en que se cargó, no el del día en que se vendió. (También se controla al leer: si después se le cambia
+--          la fecha de venta a una anterior, deja de valer.)
+--        · 'renglon_movido': el renglón se pasó a otra venta después de la foto: la foto queda, pero ya no prueba esa venta.
 --      Una referencia con foto pero sin estado completo tampoco se usa (la referencia dice "estado_sin_registrar").
 --    · C7 — autorizaciones: resolver (aprobar o rechazar) un canje que superó el umbral. Solo un admin comercial con esa
 --      marca, desde Mood Manager (mm_autorizacion_resolver, con el registro de operaciones del 44) o desde el CRM web
@@ -87,7 +91,18 @@ DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'venta_items_referencia_motivo_ck') THEN
     ALTER TABLE public.venta_items ADD CONSTRAINT venta_items_referencia_motivo_ck
       CHECK (vendido_referencia_motivo IS NULL OR vendido_referencia_motivo IN
-             ('venta_anterior_a_la_foto', 'foto_posterior_a_la_venta', 'foto_del_stock_actual', 'sin_equipo_de_stock', 'equipo_no_encontrado'));
+             ('venta_anterior_a_la_foto', 'foto_posterior_a_la_venta', 'foto_del_stock_actual', 'sin_equipo_de_stock', 'equipo_no_encontrado',
+              'venta_cargada_tarde', 'renglon_movido'));
+  END IF;
+END $$;
+-- Una base donde corrió una versión anterior del 47 tiene la lista corta: se reemplaza por la completa (mismo nombre).
+DO $$ BEGIN
+  IF pg_get_constraintdef((SELECT oid FROM pg_constraint WHERE conname = 'venta_items_referencia_motivo_ck')) NOT LIKE '%renglon_movido%' THEN
+    ALTER TABLE public.venta_items DROP CONSTRAINT venta_items_referencia_motivo_ck;
+    ALTER TABLE public.venta_items ADD CONSTRAINT venta_items_referencia_motivo_ck
+      CHECK (vendido_referencia_motivo IS NULL OR vendido_referencia_motivo IN
+             ('venta_anterior_a_la_foto', 'foto_posterior_a_la_venta', 'foto_del_stock_actual', 'sin_equipo_de_stock', 'equipo_no_encontrado',
+              'venta_cargada_tarde', 'renglon_movido'));
   END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS venta_items_foto_modelo_idx ON public.venta_items (vendido_modelo, vendido_capacidad) WHERE vendido_foto_en IS NOT NULL;
@@ -105,7 +120,7 @@ $$;
 -- tomada dentro de las 24 h de registrada la venta; las demás llevan su motivo.
 CREATE OR REPLACE FUNCTION public.venta_items__foto() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
-DECLARE s RECORD; v_venta TIMESTAMPTZ;
+DECLARE s RECORD; v_venta TIMESTAMPTZ; v_fecha DATE;
 BEGIN
   IF TG_OP = 'UPDATE' AND (NEW.stock_id IS NOT DISTINCT FROM OLD.stock_id OR NEW.stock_id IS NULL
                            OR (OLD.vendido_foto_en IS NOT NULL AND NEW.stock_id = OLD.vendido_stock_id)) THEN
@@ -114,6 +129,10 @@ BEGIN
     NEW.vendido_precio_usd := OLD.vendido_precio_usd; NEW.vendido_stock_id := OLD.vendido_stock_id;
     NEW.vendido_foto_en := OLD.vendido_foto_en; NEW.vendido_foto_origen := OLD.vendido_foto_origen;
     NEW.vendido_referencia_motivo := OLD.vendido_referencia_motivo;
+    -- Pasar el renglón a OTRA venta conserva la foto, pero ya no prueba esa venta: deja de valer como referencia.
+    IF NEW.venta_id IS DISTINCT FROM OLD.venta_id AND OLD.vendido_foto_en IS NOT NULL THEN
+      NEW.vendido_referencia_motivo := COALESCE(OLD.vendido_referencia_motivo, 'renglon_movido');
+    END IF;
     RETURN NEW;
   END IF;
   NEW.vendido_categoria := NULL; NEW.vendido_modelo := NULL; NEW.vendido_capacidad := NULL; NEW.vendido_estetico := NULL;
@@ -134,9 +153,12 @@ BEGIN
       NEW.vendido_stock_id := NEW.stock_id;
       NEW.vendido_foto_en := now();
       NEW.vendido_foto_origen := CASE TG_OP WHEN 'INSERT' THEN 'alta' ELSE 'vinculo' END;
-      SELECT v.creado_en INTO v_venta FROM public.ventas v WHERE v.id = NEW.venta_id;
-      NEW.vendido_referencia_motivo := CASE WHEN TG_OP = 'INSERT' AND v_venta IS NOT NULL AND now() <= v_venta + interval '24 hours'
-                                            THEN NULL ELSE 'foto_posterior_a_la_venta' END;
+      SELECT v.creado_en, v.fecha_venta INTO v_venta, v_fecha FROM public.ventas v WHERE v.id = NEW.venta_id;
+      NEW.vendido_referencia_motivo := CASE WHEN NOT (TG_OP = 'INSERT' AND v_venta IS NOT NULL AND now() <= v_venta + interval '24 hours')
+                                              THEN 'foto_posterior_a_la_venta'
+                                            -- Una venta de días atrás cargada hoy: la foto es del stock de hoy, no del día de la venta.
+                                            WHEN v_fecha IS NULL OR v_fecha < (now() AT TIME ZONE 'America/Argentina/Buenos_Aires')::DATE - 1
+                                              THEN 'venta_cargada_tarde' END;
     END IF;
   END IF;
   RETURN NEW;
@@ -160,10 +182,12 @@ CREATE TRIGGER venta_items_foto_tg BEFORE INSERT OR UPDATE ON public.venta_items
 CREATE OR REPLACE FUNCTION public.mm__ventas_usadas(p_modelo TEXT, p_capacidad TEXT)
 RETURNS TABLE (precio_cent BIGINT, fecha DATE, cargada TIMESTAMPTZ, venta_id BIGINT, item_id BIGINT, estetico TEXT, funcional TEXT, bateria INTEGER)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+  -- Vale la foto sin motivo y cuya venta sigue diciendo que se vendió ese día o el anterior (una fecha cambiada después
+  -- a una anterior a la foto la deja sin valor).
   SELECT round(vi.vendido_precio_usd * 100)::BIGINT, v.fecha_venta, v.creado_en, v.id, vi.id,
-         CASE WHEN vi.vendido_referencia_motivo IS NULL THEN vi.vendido_estetico END,
-         CASE WHEN vi.vendido_referencia_motivo IS NULL THEN vi.vendido_funcional END,
-         CASE WHEN vi.vendido_referencia_motivo IS NULL THEN vi.vendido_bateria END
+         CASE WHEN vi.vendido_referencia_motivo IS NULL AND v.fecha_venta >= (vi.vendido_foto_en AT TIME ZONE 'America/Argentina/Buenos_Aires')::DATE - 1 THEN vi.vendido_estetico END,
+         CASE WHEN vi.vendido_referencia_motivo IS NULL AND v.fecha_venta >= (vi.vendido_foto_en AT TIME ZONE 'America/Argentina/Buenos_Aires')::DATE - 1 THEN vi.vendido_funcional END,
+         CASE WHEN vi.vendido_referencia_motivo IS NULL AND v.fecha_venta >= (vi.vendido_foto_en AT TIME ZONE 'America/Argentina/Buenos_Aires')::DATE - 1 THEN vi.vendido_bateria END
     FROM public.venta_items vi
     JOIN public.ventas v ON v.id = vi.venta_id
    WHERE vi.vendido_foto_en IS NOT NULL
@@ -257,7 +281,7 @@ BEGIN
   IF to_regprocedure('public.mm__presupuesto_de_version_vencido(uuid, integer)') IS NOT NULL THEN
     IF public.mm__presupuesto_de_version_vencido(c.id, a.objeto_version) THEN
       UPDATE public.autorizaciones SET estado = 'anulada', anulada_motivo = 'presupuesto vencido' WHERE id = a.id;
-      r := public.mm__error(409, 'AUTORIZACION_DESACTUALIZADA', 'El presupuesto que esperaba este canje venció: esa autorización ya no vale.'); RETURN;
+      r := public.mm__error(409, 'AUTORIZACION_DESACTUALIZADA', 'El presupuesto que esperaba este canje venció o cambió: esa autorización ya no vale.'); RETURN;
     END IF;
   END IF;
 

@@ -2245,7 +2245,7 @@ const Stock = {
     const precioReventa = parseFloat(document.getElementById('f-precio-reventa')?.value) || null;
     const precioMayorista = parseFloat(document.getElementById('f-precio-mayorista')?.value) || null;
     const costoReparacion = parseFloat(document.getElementById('f-costo-reparacion')?.value) || 0;
-    const bateriaPct = document.getElementById('f-bateria')?.value ? parseInt(document.getElementById('f-bateria').value, 10) : null;
+    const bateriaPct = State.bateriaDeTexto(document.getElementById('f-bateria')?.value);
     const ciclosBateria = document.getElementById('f-ciclos')?.value ? parseInt(document.getElementById('f-ciclos').value, 10) : null;
     const ram = document.getElementById('f-ram')?.value || '';
     const estadoProducto = document.getElementById('f-estado')?.value || '';
@@ -2276,6 +2276,8 @@ const Stock = {
     // 0.3.0 (decisión 2.4): un iPhone usado necesita estado estético, funcional y batería.
     // Al editar uno cargado antes de la regla, solo se exige si ya estaba completo o si se
     // tocó alguno de esos datos (la base, script 48, hace lo mismo). Nada se guarda a medias.
+    // La batería, en cualquier rubro: un entero de 1 a 100 (sin redondear lo escrito).
+    if (State.bateriaInvalida(bateriaPct)) { toast('La batería va de 1 a 100 %, sin decimales.'); restoreBtn(); return; }
     if (State.exigeEstadoUsadoAlEditar(existing, obj)) {
       const falta = State.faltaEstadoUsado(obj);
       if (falta) { toast(`Para un iPhone ${State.esUsadoControlado(obj) ? 'usado ' : ''}falta ${falta}.`); restoreBtn(); return; }

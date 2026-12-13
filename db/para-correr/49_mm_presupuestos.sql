@@ -18,6 +18,7 @@
 --      presupuesto. Los importes los calcula SOLO la base, con los mismos pasos que la web (mm__precios del 46).
 --    · C12 — proyección pública por lista permitida (mm__presupuesto_publico / mm_presupuesto_por_token): nunca costos,
 --      rentabilidad, márgenes, referencias del Plan Canje, umbrales, autorizantes, ids internos ni datos de otra marca.
+--      Del canje, solo el modelo y la capacidad del equipo del cliente y el importe (nunca su estado ni su batería).
 --    · C13 — leer uno y listar (por chat o general), del más nuevo al más viejo, 50 por página con cursor.
 --    · C9 — envío: preparar (crea el intento y un permiso de despacho de un solo uso), consumir el permiso (último
 --      control, bajo el mismo bloqueo que resolver y revalorar), anotar el resultado y recuperar lo que quedó colgado.
@@ -26,11 +27,21 @@
 --
 --  DISPONIBILIDAD (decisión 2.2): un equipo "a pedido" es una fila con stock.a_pedido = true (la clasificación que ya
 --  tiene el CRM). Se presupuesta con stock 0, se marca "a_pedido" en el presupuesto y el cliente ve que está sujeto a
---  confirmación de disponibilidad y plazo. Un agotado SIN a_pedido no se presupuesta. HOY el CRM no deja marcar un iPhone
+--  confirmación de disponibilidad y plazo. Con unidades en stock es entrega inmediata aunque tenga la marca. Un agotado
+--  SIN a_pedido no se presupuesta. HOY el CRM no deja marcar un iPhone
 --  como a pedido (CHECK stock_a_pedido_sin_imei): hasta que Angel apruebe cómo, ningún iPhone aparece a pedido.
 --
+--  CAMBIOS QUE INVALIDAN UN PRESUPUESTO (no se puede mandar más; su link deja de andar; los pedidos de autorización de
+--  TODOS sus canjes se anulan): un canje revalorado o rechazado; un cambio de configuración del Plan Canje que haría pedir
+--  autorización a un canje aceptado (umbral más bajo, o más días de referencia para uno sin referencia) o que deja sin
+--  valor un pedido pendiente. Un canje ya AUTORIZADO conserva su autorización.
+--
+--  PLAZOS DEL ENVÍO (mm__envio_plazo): el permiso se consume dentro de 60 segundos; consumido, el servidor tiene 30 s para
+--  empezar (cuenta desde ANTES de pedir el consumo), Meta hasta 20 s y quedan 40 s de margen: recién a los 90 s se puede
+--  reenviar. Consumido y sin anotar a los 10 minutos → incierto. Los vencimientos se miran con clock_timestamp().
+--
 --  ORDEN DE BLOQUEO (el mismo que resolver y revalorar): actor → canjes (por id) → configuración del canje (compartida)
---  → presupuesto → despacho.
+--  → presupuesto → despacho. La recuperación toma de una vez todos los canjes de su lote (por id) antes de recorrerlo.
 -- ============================================================================
 
 DO $$
@@ -93,18 +104,19 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
   IF TG_OP = 'INSERT' THEN
     IF NEW.precio_ars IS NULL AND NEW.cotizacion IS NULL THEN RETURN NULL; END IF;
-    INSERT INTO public.stock_precios_historial (stock_id, producto, precio_ars_nuevo, cotizacion_nueva, precio_usd_nuevo, usuario)
-    VALUES (NEW.id, NEW.nombre, NEW.precio_ars, NEW.cotizacion, public.mm__usd_de(NEW.precio_ars, NEW.cotizacion), public.mm__quien_sesion());
+    INSERT INTO public.stock_precios_historial (stock_id, producto, precio_ars_nuevo, cotizacion_nueva, precio_usd_nuevo, usuario, cambiado_en)
+    VALUES (NEW.id, NEW.nombre, NEW.precio_ars, NEW.cotizacion, public.mm__usd_de(NEW.precio_ars, NEW.cotizacion), public.mm__quien_sesion(), clock_timestamp());
   ELSIF NEW.precio_ars IS DISTINCT FROM OLD.precio_ars OR NEW.cotizacion IS DISTINCT FROM OLD.cotizacion THEN
     INSERT INTO public.stock_precios_historial (stock_id, producto, precio_ars_anterior, cotizacion_anterior, precio_usd_anterior,
-                                                precio_ars_nuevo, cotizacion_nueva, precio_usd_nuevo, usuario)
+                                                precio_ars_nuevo, cotizacion_nueva, precio_usd_nuevo, usuario, cambiado_en)
     VALUES (NEW.id, NEW.nombre, OLD.precio_ars, OLD.cotizacion, public.mm__usd_de(OLD.precio_ars, OLD.cotizacion),
-            NEW.precio_ars, NEW.cotizacion, public.mm__usd_de(NEW.precio_ars, NEW.cotizacion), public.mm__quien_sesion());
+            NEW.precio_ars, NEW.cotizacion, public.mm__usd_de(NEW.precio_ars, NEW.cotizacion), public.mm__quien_sesion(), clock_timestamp());
   END IF;
   RETURN NULL;
 END $$;
 DROP TRIGGER IF EXISTS stock_precio_historial_tg ON public.stock;
-CREATE TRIGGER stock_precio_historial_tg AFTER INSERT OR UPDATE OF precio_ars, cotizacion ON public.stock
+-- Sin lista de columnas: AFTER ve la fila final, así que también registra un precio cambiado por otro disparador BEFORE.
+CREATE TRIGGER stock_precio_historial_tg AFTER INSERT OR UPDATE ON public.stock
   FOR EACH ROW EXECUTE FUNCTION public.stock__precio_historial();
 
 CREATE OR REPLACE FUNCTION public.stock_precios_historial__fijo() RETURNS TRIGGER
@@ -271,7 +283,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
                   'bateria', CASE WHEN i ->> 'tipo' = 'usado' THEN (i ->> 'bateria')::INTEGER END,
                   'disponibilidad', i ->> 'disponibilidad', 'precioContado', (i ->> 'precioContado')::NUMERIC) ORDER BY o), '[]'::jsonb)
                   FROM jsonb_array_elements(p.resumen -> 'items') WITH ORDINALITY x(i, o)),
-    'canjes', (SELECT COALESCE(jsonb_agg(jsonb_build_object('equipo', c ->> 'equipo', 'valorPesos', (c ->> 'valorPesos')::NUMERIC) ORDER BY o), '[]'::jsonb)
+    'canjes', (SELECT COALESCE(jsonb_agg(jsonb_build_object('equipo', COALESCE(c ->> 'equipoCliente', 'equipo'), 'valorPesos', (c ->> 'valorPesos')::NUMERIC) ORDER BY o), '[]'::jsonb)
                  FROM jsonb_array_elements(p.resumen -> 'canjes') WITH ORDINALITY x(c, o)),
     'totalContado', (p.resumen ->> 'subtotalContado')::NUMERIC,
     'totalAPagar', (p.resumen ->> 'totalAPagar')::NUMERIC,
@@ -332,7 +344,7 @@ DECLARE
   v_pesos_cent NUMERIC; v_total_cent NUMERIC; v_opciones JSONB := '[]'::jsonb; v_elegida JSONB; b TEXT; x JSONB; v_lista NUMERIC; v_tot NUMERIC; v_monto NUMERIC;
   v_pendiente BOOLEAN := false; v_dinero_usd NUMERIC; i JSONB; v_comp JSONB; k TEXT; v_por_concepto JSONB := '{}'::jsonb;
   v_componentes JSONB := '[]'::jsonb; v_faltan JSONB := '[]'::jsonb; v_cargado NUMERIC := 0; v_precio NUMERIC; v_rent JSONB; v_resumen JSONB;
-  v_n INTEGER; v_estados TEXT[]; v_inc TEXT[];
+  v_n INTEGER; v_estados TEXT[]; v_inc TEXT[]; v_filas public.stock[]; v_dias INTEGER;
 BEGIN
   IF jsonb_typeof(p_cuerpo) IS DISTINCT FROM 'object'
      OR EXISTS (SELECT 1 FROM jsonb_object_keys(p_cuerpo) kk WHERE kk NOT IN ('conversacion', 'unidades', 'canjes', 'pago', 'huella')) THEN
@@ -367,10 +379,12 @@ BEGIN
   IF v_plan IS NULL THEN RETURN jsonb_build_object('error', public.mm__error(400, 'PAGO_INVALIDO', 'Esa forma de pago no está disponible.')); END IF;
 
   -- Los equipos: solo los presupuestables de la marca (el MISMO criterio que el catálogo). Uno que ya no está: se avisa.
-  IF (SELECT count(*) FROM public.mm__unidades_presupuestables(p_marca) x2 WHERE x2.id = ANY (v_ids)) <> cardinality(v_ids) THEN
+  -- Una sola lectura: las filas que se validan son las que se cotizan (ninguna se cae entre una consulta y otra).
+  v_filas := ARRAY(SELECT x2 FROM public.mm__unidades_presupuestables(p_marca) x2 JOIN unnest(v_ids) WITH ORDINALITY o(id, n) ON o.id = x2.id ORDER BY o.n);
+  IF COALESCE(cardinality(v_filas), 0) <> cardinality(v_ids) THEN
     RETURN jsonb_build_object('error', public.mm__error(409, 'UNIDAD_INVALIDA', 'Uno de los equipos ya no está disponible para presupuestar: actualizá el catálogo.'));
   END IF;
-  FOR s IN SELECT x2.* FROM public.mm__unidades_presupuestables(p_marca) x2 JOIN unnest(v_ids) WITH ORDINALITY o(id, n) ON o.id = x2.id ORDER BY o.n LOOP
+  FOREACH s IN ARRAY v_filas LOOP
     v_usd := round(s.precio_ars::NUMERIC / s.cotizacion::NUMERIC)::INTEGER;
     v_pre := public.mm__precios(v_usd, v_dolar, v_pag);
     v_base := public.mm__redondeo_web(v_usd::DOUBLE PRECISION * v_dolar::DOUBLE PRECISION);
@@ -381,7 +395,8 @@ BEGIN
       'color', s.color,
       'tipo', CASE WHEN lower(COALESCE(s.estado_producto, '')) LIKE '%sellado%' OR lower(COALESCE(s.estado_producto, '')) LIKE '%nuevo%' THEN 'nuevo' ELSE 'usado' END,
       'bateria', public.mm__bateria_foto(s.bateria_pct::NUMERIC),
-      'disponibilidad', CASE WHEN COALESCE(s.a_pedido, false) THEN 'a_pedido' ELSE 'inmediata' END,
+      'disponibilidad', CASE WHEN COALESCE(s.a_pedido, false) AND GREATEST(COALESCE(array_length(s.imeis, 1), 0), COALESCE(s.cantidad, 0)) = 0
+                             THEN 'a_pedido' ELSE 'inmediata' END,
       'precioUsd', v_usd, 'precioContado', (v_pre ->> 'precioContado')::NUMERIC);
     v_costos := v_costos || jsonb_build_object('costo', s.costo_usd);
     v_sub_cent := v_sub_cent + (v_pre ->> 'precioContado')::NUMERIC * 100;
@@ -416,7 +431,8 @@ BEGIN
     v_cj := v_cj || jsonb_build_object('canjeId', c.id, 'version', v.version, 'estado', v.estado,
       'valorPesos', v_pesos_cent / 100,
       'valorUsd', CASE WHEN v.moneda = 'USD' THEN v.valor_centavos::NUMERIC / 100 ELSE round(v.valor_centavos / v_dolar) / 100 END,
-      'equipo', v.modelo || ' ' || v.capacidad || CASE WHEN v.capacidad ~ '^[0-9]+$' THEN 'GB' ELSE '' END || ' · ' || v.estado_estetico || ' · batería ' || v.bateria || ' %');
+      'equipo', v.modelo || ' ' || v.capacidad || CASE WHEN v.capacidad ~ '^[0-9]+$' THEN 'GB' ELSE '' END || ' · ' || v.estado_estetico || ' · batería ' || v.bateria || ' %',
+      'equipoCliente', v.modelo || ' ' || v.capacidad || CASE WHEN v.capacidad ~ '^[0-9]+$' THEN 'GB' ELSE '' END);
     v_cj_cent := v_cj_cent + v_pesos_cent;
     v_cj_usd := v_cj_usd + CASE WHEN v.moneda = 'USD' THEN v.valor_centavos::NUMERIC / 100 ELSE round(v.valor_centavos / v_dolar) / 100 END;
   END LOOP;
@@ -431,7 +447,7 @@ BEGIN
   -- Las formas de pago (todas las visibles) sobre el saldo.
   v_opciones := jsonb_build_array(jsonb_build_object('metodo', 'contado', 'cuotas', NULL, 'monto', v_total_cent / 100, 'total', v_total_cent / 100));
   IF v_total_cent > 0 THEN
-    v_lista := public.mm__redondeo_web((v_base_total - v_cj_cent / 100)::DOUBLE PRECISION * (v_pag ->> 'listaFactor')::DOUBLE PRECISION);
+    v_lista := public.mm__redondeo_web((v_base_total::DOUBLE PRECISION - (v_cj_cent / 100)::DOUBLE PRECISION) * (v_pag ->> 'listaFactor')::DOUBLE PRECISION);
     FOREACH b IN ARRAY ARRAY['bancarizadas', 'macro'] LOOP
       FOR x IN SELECT e FROM jsonb_array_elements(v_pag -> b) e ORDER BY (e ->> 'cuotas')::INTEGER LOOP
         v_tot := public.mm__redondeo_web(v_lista::DOUBLE PRECISION * (x ->> 'coef')::DOUBLE PRECISION);
@@ -486,9 +502,14 @@ BEGIN
     'pago', v_elegida, 'opcionesPago', v_opciones,
     'quedara', CASE WHEN v_pendiente THEN 'borrador_pendiente' ELSE 'vigente' END,
     'cotizacion', v_cot);
+  -- La huella cubre todo lo que cambia lo que se guarda: lo pedido (equipos y canjes), el resumen, la rentabilidad, la
+  -- financiación completa del CRM (aunque redondee igual) y la vigencia que va a tener.
+  SELECT dias_validez INTO v_dias FROM public.mm_presupuesto_config WHERE marca = p_marca;
+  v_dias := COALESCE(v_dias, 2);
   RETURN jsonb_build_object('resumen', v_resumen, 'rentabilidad', v_rent,
-    'huella', encode(extensions.digest(jsonb_build_object('a', u.id, 'm', p_marca, 'r', p_cuerpo -> 'conversacion', 's', v_resumen, 'p', v_rent)::TEXT, 'sha256'), 'hex'),
-    'pares', v_pares, 'pago', v_elegida);
+    'huella', encode(extensions.digest(jsonb_build_object('a', u.id, 'm', p_marca, 'r', p_cuerpo -> 'conversacion', 'u', to_jsonb(v_ids), 'c', v_pares,
+                                                          's', v_resumen, 'p', v_rent, 'g', v_pag, 'd', v_dias)::TEXT, 'sha256'), 'hex'),
+    'pares', v_pares, 'pago', v_elegida, 'dias', v_dias);
 END $$;
 
 -- ── 5 · Entradas de Mood Manager: simular, crear, leer, listar ─────────────────
@@ -534,7 +555,8 @@ BEGIN
       CASE WHEN v_err = 'MARCA_INCORRECTA' THEN 'Ese chat es de otra marca.' ELSE 'Ese chat no existe.' END));
   END IF;
   -- Bloqueos en el orden común: canjes (por id) → configuración del canje (compartida).
-  PERFORM 1 FROM public.canjes WHERE id IN (SELECT (e ->> 'canjeId')::UUID FROM jsonb_array_elements(COALESCE(p_cuerpo -> 'canjes', '[]'::jsonb)) e
+  PERFORM 1 FROM public.canjes WHERE id IN (SELECT (e ->> 'canjeId')::UUID
+                                               FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_cuerpo -> 'canjes') = 'array' THEN p_cuerpo -> 'canjes' ELSE '[]'::jsonb END) e
                                              WHERE jsonb_typeof(e) = 'object' AND COALESCE(e ->> 'canjeId', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
     ORDER BY id FOR UPDATE;
   PERFORM 1 FROM public.canje_configuracion WHERE marca = v_marca FOR SHARE;
@@ -548,7 +570,7 @@ BEGIN
   IF v_err IS NOT NULL THEN
     RETURN public.mm__operacion_terminar(u, p_operacion_id, public.mm__error(CASE WHEN v_err = 'MARCA_INCORRECTA' THEN 403 ELSE 400 END, v_err, 'Ese chat no existe.'));
   END IF;
-  SELECT dias_validez INTO v_dias FROM public.mm_presupuesto_config WHERE marca = v_marca;
+  v_dias := (calc ->> 'dias')::INTEGER;
   INSERT INTO public.mm_presupuestos (token, marca, conversacion_ref, canal, vendedor_id, operacion_id, estado, vence_en, cotizacion, cotizacion_en,
                                       pago, resumen, rentabilidad, huella)
   VALUES (encode(extensions.gen_random_bytes(16), 'hex'), v_marca, v_ref, p_cuerpo #>> '{conversacion,canal}', u.id, p_operacion_id,
@@ -770,7 +792,10 @@ BEGIN
     RETURN public.mm__error(409, 'DESPACHO_INVALIDO', 'Ese permiso de envío ya se usó o se anuló.');
   END IF;
   r := public.mm__envio_control(p);
-  IF r IS NULL AND d.vence_en <= now() THEN r := public.mm__error(409, 'NO_VIGENTE', 'El permiso de envío venció.'); END IF;
+  -- now() es el inicio de la transacción: si esperó un bloqueo, el plazo real pudo haber pasado. Se mira el reloj ahora.
+  IF r IS NULL AND (d.vence_en <= clock_timestamp() OR p.vence_en <= clock_timestamp()) THEN
+    r := public.mm__error(409, 'NO_VIGENTE', 'El permiso de envío o el presupuesto venció.');
+  END IF;
   IF r IS NULL AND (NOT public.mm__permite(u.rol, 'presupuesto_enviar') OR NOT p.marca = ANY (u.marcas) OR NOT public.mm__presupuesto_visible(u, p.id::TEXT, NULL)) THEN
     r := public.mm__error(403, 'NO_AUTORIZADO', 'Tu usuario ya no puede mandar este presupuesto.');
   END IF;
@@ -780,7 +805,7 @@ BEGIN
     RETURN jsonb_build_object('status', 409, 'cuerpo', jsonb_build_object('ok', false, 'codigo', 'NO_SALIO', 'error', 'No se mandó: ' || (r #>> '{cuerpo,error}'),
       'motivo', r #>> '{cuerpo,codigo}', 'operacionId', i.operacion_id));
   END IF;
-  UPDATE public.mm_despachos SET consumido_en = now() WHERE id = d.id AND consumido_en IS NULL;
+  UPDATE public.mm_despachos SET consumido_en = clock_timestamp() WHERE id = d.id AND consumido_en IS NULL;
   -- El primer uso consume la autorización de cada canje (queda atada a este presupuesto y versión; un reenvío no la vuelve a consumir).
   UPDATE public.autorizaciones a SET estado = 'consumida'
     FROM jsonb_array_elements(p.resumen -> 'canjes') e
@@ -793,7 +818,7 @@ END $$;
 CREATE OR REPLACE FUNCTION public.mm_presupuesto_marcar_envio(p_secreto TEXT, p_actor JSONB, p_despacho_id UUID, p_token TEXT,
     p_resultado TEXT, p_mensaje_ref TEXT DEFAULT NULL, p_error TEXT DEFAULT NULL) RETURNS JSONB
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
-DECLARE u public.comercial_usuarios; d public.mm_despachos; i public.mm_envio_intentos; p public.mm_presupuestos;
+DECLARE u public.comercial_usuarios; d public.mm_despachos; i public.mm_envio_intentos; p public.mm_presupuestos; r JSONB; v_ve BOOLEAN;
 BEGIN
   PERFORM public.mm__entrada(p_secreto, true);
   u := public.mm__actor(p_actor, true);
@@ -809,29 +834,42 @@ BEGIN
   SELECT * INTO p FROM public.mm_presupuestos WHERE id = d.presupuesto_id FOR UPDATE;
   SELECT * INTO d FROM public.mm_despachos WHERE id = p_despacho_id FOR UPDATE;
   SELECT * INTO i FROM public.mm_envio_intentos WHERE presupuesto_id = d.presupuesto_id AND intento = d.intento;
+  v_ve := public.mm__permite(u.rol, 'presupuesto_enviar') AND p.marca = ANY (u.marcas) AND public.mm__presupuesto_visible(u, p.id::TEXT, NULL);
   IF d.consumido_en IS NULL OR d.anotado_en IS NOT NULL OR i.estado <> 'reclamado' THEN
+    IF NOT v_ve THEN RETURN public.mm__error(403, 'NO_AUTORIZADO', 'Tu usuario ya no puede ver este presupuesto.', NULL, jsonb_build_object('anotado', true)); END IF;
     RETURN public.mm__error(409, 'YA_ANOTADO', 'Ese envío ya tiene resultado.', NULL,
       jsonb_build_object('envio', jsonb_build_object('estado', CASE i.estado WHEN 'no_salio' THEN 'fallido' ELSE i.estado END), 'presupuesto', public.mm__presupuesto_interno(p)));
   END IF;
   UPDATE public.mm_despachos SET anotado_en = now() WHERE id = d.id;
-  RETURN public.mm__envio_cerrar(p, i, p_resultado, p_mensaje_ref, p_error);
+  r := public.mm__envio_cerrar(p, i, p_resultado, p_mensaje_ref, p_error);
+  -- El desenlace quedó anotado (y la operación cerrada). Si el usuario perdió el permiso o la marca a mitad del envío,
+  -- no se le devuelve el presupuesto.
+  IF NOT v_ve THEN RETURN public.mm__error(403, 'NO_AUTORIZADO', 'El resultado quedó anotado, pero tu usuario ya no puede ver este presupuesto.', NULL, jsonb_build_object('anotado', true)); END IF;
+  RETURN r;
 END $$;
 
 -- Recuperación general (la llama el servidor de Mood Manager cada minuto): despachos colgados y borradores vencidos (sus
 -- pedidos de autorización se anulan: un borrador que vence no se autoriza). Devuelve cuántos cerró.
 CREATE OR REPLACE FUNCTION public.mm_envios_recuperar(p_secreto TEXT) RETURNS JSONB
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
-DECLARE v_id UUID; p public.mm_presupuestos; v_n INTEGER := 0; v_b INTEGER := 0;
+DECLARE v_id UUID; p public.mm_presupuestos; v_n INTEGER := 0; v_b INTEGER := 0; v_envios UUID[]; v_borradores UUID[];
 BEGIN
   PERFORM public.mm__entrada(p_secreto, true);
-  FOR v_id IN SELECT DISTINCT d.presupuesto_id FROM public.mm_despachos d JOIN public.mm_envio_intentos i ON i.presupuesto_id = d.presupuesto_id AND i.intento = d.intento
+  v_envios := ARRAY(SELECT DISTINCT d.presupuesto_id FROM public.mm_despachos d JOIN public.mm_envio_intentos i ON i.presupuesto_id = d.presupuesto_id AND i.intento = d.intento
                WHERE i.estado = 'reclamado' AND ((d.consumido_en IS NULL AND d.anulado_en IS NULL AND d.vence_en <= now())
                                                  OR (d.consumido_en IS NOT NULL AND d.anotado_en IS NULL AND d.consumido_en + public.mm__envio_plazo('incierto') <= now()))
-               LIMIT 200 LOOP
+               ORDER BY 1 LIMIT 200);
+  v_borradores := ARRAY(SELECT id FROM public.mm_presupuestos WHERE estado = 'borrador_pendiente' AND vence_en <= now() ORDER BY id LIMIT 200);
+  -- Mismo orden que crear, revalorar y resolver: todos los canjes del lote por id, después la configuración. Así un lote
+  -- con varios presupuestos no se cruza con una creación (que toma esos canjes en orden ascendente).
+  PERFORM 1 FROM public.canjes WHERE id IN (SELECT (e ->> 'canjeId')::UUID FROM public.mm_presupuestos pr, jsonb_array_elements(pr.resumen -> 'canjes') e
+                                             WHERE pr.id = ANY (v_envios || v_borradores)) ORDER BY id FOR UPDATE;
+  PERFORM 1 FROM public.canje_configuracion ORDER BY marca FOR SHARE;
+  FOREACH v_id IN ARRAY v_envios LOOP
     p := public.mm__presupuesto_bloquear(v_id);
     v_n := v_n + public.mm__envio_recuperar_uno(p);
   END LOOP;
-  FOR v_id IN SELECT id FROM public.mm_presupuestos WHERE estado = 'borrador_pendiente' AND vence_en <= now() ORDER BY id LIMIT 200 LOOP
+  FOREACH v_id IN ARRAY v_borradores LOOP
     p := public.mm__presupuesto_bloquear(v_id);
     IF p.estado = 'borrador_pendiente' AND p.vence_en <= now() THEN
       UPDATE public.autorizaciones a SET estado = 'anulada', anulada_motivo = 'presupuesto vencido'
@@ -854,10 +892,12 @@ BEGIN
   SELECT pr.* INTO p FROM public.mm_presupuestos pr JOIN public.canje_versiones v ON v.presupuesto_id = pr.id
    WHERE v.canje_id = p_canje AND v.version = p_version FOR UPDATE OF pr;
   IF NOT FOUND THEN RETURN; END IF;
-  IF p_evento = 'reemplazada' AND p.estado IN ('borrador_pendiente', 'vigente') THEN
-    UPDATE public.mm_presupuestos SET estado = 'desactualizado', actualizado_en = now() WHERE id = p.id;
-  ELSIF p_evento = 'rechazar' AND p.estado IN ('borrador_pendiente', 'vigente') THEN
-    UPDATE public.mm_presupuestos SET estado = 'canje_rechazado', actualizado_en = now() WHERE id = p.id;
+  IF p_evento IN ('reemplazada', 'rechazar') AND p.estado IN ('borrador_pendiente', 'vigente') THEN
+    UPDATE public.mm_presupuestos SET estado = CASE p_evento WHEN 'rechazar' THEN 'canje_rechazado' ELSE 'desactualizado' END, actualizado_en = now() WHERE id = p.id;
+    -- Los OTROS canjes del presupuesto que esperaban autorización ya no sirven para nada: su pedido se anula.
+    UPDATE public.autorizaciones a SET estado = 'anulada', anulada_motivo = 'el presupuesto cambió (otro canje)'
+      FROM jsonb_array_elements(p.resumen -> 'canjes') e
+     WHERE a.objeto_tipo = 'canje' AND a.objeto_id = (e ->> 'canjeId')::UUID AND a.objeto_version = (e ->> 'version')::INTEGER AND a.estado = 'pedida';
   ELSIF p_evento = 'aprobar' AND p.estado = 'borrador_pendiente'
         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(p.resumen -> 'canjes') e JOIN public.canje_versiones v
                           ON v.canje_id = (e ->> 'canjeId')::UUID AND v.version = (e ->> 'version')::INTEGER
@@ -866,31 +906,41 @@ BEGIN
   END IF;
 END $$;
 
--- Cambio de configuración del Plan Canje (lo llama el 45): un borrador que esperaba una autorización evaluada con la
--- configuración anterior ya no se puede autorizar → desactualizado, y ese pedido de autorización queda anulado.
+-- Cambio de configuración del Plan Canje (lo llama el 45). Queda desactualizado (y sin link público), con todos los pedidos
+-- de autorización de sus canjes anulados, todo presupuesto vigente o en borrador de la marca con un canje evaluado con la
+-- configuración anterior que:
+--   · esperaba autorización (ya no se puede autorizar con condiciones viejas), o
+--   · fue aceptado sin autorización y con la configuración nueva la pediría: supera el umbral nuevo, o no tenía referencia
+--     (vieja, o sin una venta con el estado registrado) y con más días de referencia podría tenerla.
+-- Los canjes AUTORIZADOS por un admin siguen valiendo (la autorización fue sobre ese valor y esa versión).
 CREATE OR REPLACE FUNCTION public.mm__presupuestos_al_cambiar_config(p_marca TEXT) RETURNS VOID
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE p public.mm_presupuestos; cfg public.canje_configuracion;
 BEGIN
   SELECT * INTO cfg FROM public.canje_configuracion WHERE marca = p_marca;
   FOR p IN SELECT pr.* FROM public.mm_presupuestos pr
-            WHERE pr.marca = p_marca AND pr.estado = 'borrador_pendiente'
+            WHERE pr.marca = p_marca AND pr.estado IN ('borrador_pendiente', 'vigente')
               AND EXISTS (SELECT 1 FROM jsonb_array_elements(pr.resumen -> 'canjes') e JOIN public.canje_versiones v
                             ON v.canje_id = (e ->> 'canjeId')::UUID AND v.version = (e ->> 'version')::INTEGER
-                           WHERE v.estado = 'pendiente' AND v.config_version <> cfg.version)
+                           WHERE v.config_version <> cfg.version
+                             AND (v.estado = 'pendiente'
+                                  OR (v.estado = 'aceptada' AND ((v.porcentaje IS NOT NULL AND v.porcentaje > cfg.umbral_porcentaje)
+                                                                 OR (v.sin_referencia_motivo IN ('referencia_vencida', 'estado_sin_registrar') AND cfg.dias_referencia > v.dias_referencia)))))
             ORDER BY pr.id FOR UPDATE LOOP
-    UPDATE public.autorizaciones a SET estado = 'anulada', anulada_motivo = 'cambio de configuración (presupuesto en borrador)'
+    UPDATE public.autorizaciones a SET estado = 'anulada', anulada_motivo = 'cambio de configuración del Plan Canje'
       FROM jsonb_array_elements(p.resumen -> 'canjes') e
      WHERE a.objeto_tipo = 'canje' AND a.objeto_id = (e ->> 'canjeId')::UUID AND a.objeto_version = (e ->> 'version')::INTEGER AND a.estado = 'pedida';
     UPDATE public.mm_presupuestos SET estado = 'desactualizado', actualizado_en = now() WHERE id = p.id;
   END LOOP;
 END $$;
 
--- ¿El presupuesto que espera esta versión ya venció? (el 47 no resuelve la autorización de un borrador vencido).
+-- ¿El presupuesto que espera esta versión ya no se puede mandar? (vencido, desactualizado, con un canje rechazado o
+-- anulado). El 47 no resuelve esa autorización: la anula.
 CREATE OR REPLACE FUNCTION public.mm__presupuesto_de_version_vencido(p_canje UUID, p_version INTEGER) RETURNS BOOLEAN
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
   SELECT EXISTS (SELECT 1 FROM public.canje_versiones v JOIN public.mm_presupuestos p ON p.id = v.presupuesto_id
-                  WHERE v.canje_id = p_canje AND v.version = p_version AND p.vence_en <= now())
+                  WHERE v.canje_id = p_canje AND v.version = p_version
+                    AND (p.vence_en <= clock_timestamp() OR p.estado NOT IN ('borrador_pendiente', 'vigente')))
 $$;
 
 -- ── 8 · Proyección pública por token (C12): la página del cliente ───────────────

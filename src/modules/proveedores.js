@@ -1573,9 +1573,11 @@ const Proveedores = {
       imei: el.value.trim(),
       color: colors[k]?.value.trim() || '',
       storage: storages[k]?.value.trim() || '',
-      bateriaPct: baterias[k]?.value ? parseInt(baterias[k].value, 10) : null,
+      bateriaPct: State.bateriaDeTexto(baterias[k]?.value),
       estadoFuncional: funcionales[k]?.value || null,
     }));
+    // La batería de cada unidad: un entero de 1 a 100, tal como se escribió (nunca se redondea).
+    if (unidades.some((u) => State.bateriaInvalida(u.bateriaPct))) { toast('La batería de cada unidad va de 1 a 100 %, sin decimales.'); return; }
     await DB.actualizarUnidadesItem(itemId, unidades);
     document.getElementById('prov-unid-overlay')?.remove();
     toast('Datos guardados', 'success');

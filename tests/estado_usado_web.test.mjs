@@ -17,6 +17,7 @@ function entorno() {
   const el = (id) => ({ id, style: {}, classList: { add() {}, remove() {} }, remove() {}, focus() {}, addEventListener() {}, set innerHTML(v) { this._html = v; }, get innerHTML() { return this._html || ''; },
     get value() { return valores[id] ?? ''; }, set value(v) { valores[id] = v; }, get checked() { return !!valores[id]; }, set disabled(v) {}, textContent: '' });
   const toasts = [];
+  const respuestas = [];   // lo que "escribe" quien usa el CRM en cada prompt (null = Cancelar)
   const insertados = [], actualizados = [];
   // supabase simulado: guarda lo que el CRM web mandaría a la tabla stock.
   const supa = {
@@ -32,7 +33,7 @@ function entorno() {
   };
   const ctx = {
     document: { getElementById: (id) => (id === 'toast' ? { set innerHTML(v) { toasts.push(String(v)); }, classList: { add() {}, remove() {} } } : el(id)), querySelectorAll: () => [], createElement: () => el('creado'), body: { appendChild() {} }, addEventListener() {} },
-    localStorage: { getItem: () => null, setItem() {} }, confirm: () => true, alert() {}, Sheets: new Proxy({}, { get: () => () => {} }),
+    localStorage: { getItem: () => null, setItem() {} }, confirm: () => true, prompt: () => (respuestas.length ? respuestas.shift() : null), alert() {}, Sheets: new Proxy({}, { get: () => () => {} }),
     Auth: { usuario: { nombre: 'Test' } }, Reportes: { NICHOS: [] }, App: { goTo() {} }, setTimeout: () => 0, clearTimeout() {}, Event: class {},
     supabase: { createClient: () => supa },
     console, Date, Math, Number, JSON, String, Promise, Error, Object, Array, Set, Map, RegExp, parseInt, parseFloat, isNaN, encodeURIComponent,
@@ -41,7 +42,7 @@ function entorno() {
   vm.createContext(ctx);
   for (const m of ['state.js', 'supabase-config.js', 'stock.js', 'proveedores.js', 'ventas.js']) vm.runInContext(leer('src/modules/' + m), ctx, { filename: m });
   ctx.DB = ctx.window.DB;
-  return { ctx, State: ctx.window.State, DB: ctx.window.DB, Stock: ctx.window.Stock, Proveedores: ctx.window.Proveedores, Ventas: ctx.window.Ventas, toasts, insertados, actualizados, valores };
+  return { ctx, State: ctx.window.State, DB: ctx.window.DB, Stock: ctx.window.Stock, Proveedores: ctx.window.Proveedores, Ventas: ctx.window.Ventas, toasts, insertados, actualizados, valores, respuestas };
 }
 
 await caso('State.faltaEstadoUsado: solo iPhone; nuevo sin más datos; usado con funcional de la lista y batería entera de 1 a 100', () => {
@@ -119,8 +120,8 @@ await caso('Proveedores: una recepción completa manda el estado funcional de ca
   assert.deepEqual(insertados.map((r) => [r.estado_funcional, r.bateria_pct]), [['Funciona todo', 85], ['Con fallas', 70]]);
 });
 
-await caso('Ventas: el trade-in de un iPhone usado sin estado funcional no deja seguir; el alta del trade-in lleva el estado funcional; el ingreso tardío de uno viejo se frena', async () => {
-  const { Ventas, State, toasts, insertados, valores } = entorno();
+await caso('Ventas: el trade-in de un iPhone usado sin estado funcional no deja seguir; el alta del trade-in lleva el estado funcional; el ingreso tardío de uno viejo pide lo que falta', async () => {
+  const { Ventas, State, toasts, insertados, valores, respuestas, DB } = entorno();
   Object.assign(valores, { 'vf-ti-active': true, 'vf-ti-modelo': 'iPhone 13', 'vf-ti-estado': 'Excelente', 'vf-ti-bateria': '90', 'vf-ti-funcional': '', 'vf-ti-valor': '300' });
   Ventas._tiCat = 'iphone'; Ventas.step = 1; Ventas.draft = { items: [] };
   let avanzo = false; Ventas.render = () => { avanzo = true; }; Ventas.renderStep = Ventas.render;
@@ -136,9 +137,32 @@ await caso('Ventas: el trade-in de un iPhone usado sin estado funcional no deja 
   State.ventas = [{ id: 7, cliente: 'Cliente Ficticio', tradeIn: { cat: 'iphone', modelo: 'iPhone 12', valor: 200, estadoProducto: 'Bueno', bateriaPct: 80 } }];
   State.stock = [];
   const antes = insertados.length;
+  // Cancelar la pregunta: no se ingresa nada.
   await Ventas.ingresarTradeInAlStock(7);
   assert.strictEqual(insertados.length, antes);
-  assert.match(toasts.at(-1), /falta el estado funcional/);
+  // Una respuesta que no está en la lista: tampoco.
+  respuestas.push('Anda');
+  await Ventas.ingresarTradeInAlStock(7);
+  assert.strictEqual(insertados.length, antes);
+  assert.match(toasts.at(-1), /Escribí 1 o 2/);
+  // Con el equipo a la vista, completa el estado funcional: entra con ese dato (la venta no se toca).
+  DB.actualizarNotasStock = async () => {}; DB.registrarMovimientoStock = async () => {}; Ventas.viewSale = () => {};
+  respuestas.push('2');
+  await Ventas.ingresarTradeInAlStock(7);
+  assert.strictEqual(insertados.length, antes + 1);
+  assert.strictEqual(insertados.at(-1).estado_funcional, 'Con fallas');
+  assert.strictEqual(insertados.at(-1).bateria_pct, 80);
+  assert.strictEqual(State.ventas[0].tradeIn.estadoFuncional, undefined, 'la venta guardada no se reescribe');
+  // Sin estado estético ni batería: los pide también; una batería con decimales no se acepta.
+  State.ventas.push({ id: 8, cliente: 'Cliente Ficticio', tradeIn: { cat: 'iphone', modelo: 'iPhone 11', valor: 150 } });
+  respuestas.push('3', '1', '85,5');
+  await Ventas.ingresarTradeInAlStock(8);
+  assert.strictEqual(insertados.length, antes + 1);
+  assert.match(toasts.at(-1), /sin decimales/);
+  respuestas.push('3', '1', '85');
+  await Ventas.ingresarTradeInAlStock(8);
+  assert.strictEqual(insertados.length, antes + 2);
+  assert.deepEqual([insertados.at(-1).estado_producto, insertados.at(-1).estado_funcional, insertados.at(-1).bateria_pct], ['Muy bueno', 'Funciona todo', 85]);
   assert.ok(avanzo === false || Ventas.step === 1);
 });
 
@@ -159,6 +183,26 @@ await caso('Stock (decisión 2.1): el cajón de un producto muestra sus cambios 
   DB.historialPreciosStock = async () => ({ cambios: [], error: 'El historial de precios llega con el script 49 (todavía no está corrido).' });
   await Stock.renderPreciosProducto('s-1');
   assert.match(host.innerHTML, /script 49/);
+});
+
+await caso('La batería nunca se redondea: 85,5 o un texto se rechazan (stock, recepción por unidad y trade-in), en cualquier rubro', async () => {
+  const { State, Ventas, toasts, valores } = entorno();
+  assert.strictEqual(State.bateriaDeTexto(''), null);
+  assert.strictEqual(State.bateriaDeTexto(' 85 '), 85);
+  assert.strictEqual(State.bateriaDeTexto('85,5'), 85.5);
+  for (const b of [85.5, 0, 101, NaN]) assert.strictEqual(State.bateriaInvalida(b), true, String(b));
+  for (const b of [null, 1, 100]) assert.strictEqual(State.bateriaInvalida(b), false, String(b));
+  Object.assign(valores, { 'vf-ti-active': true, 'vf-ti-modelo': 'iPhone 13', 'vf-ti-estado': 'Excelente', 'vf-ti-bateria': '85.5', 'vf-ti-funcional': 'Funciona todo', 'vf-ti-valor': '300' });
+  Ventas._tiCat = 'iphone'; Ventas.step = 1; Ventas.draft = { items: [] }; Ventas.render = () => {}; Ventas.renderStep = Ventas.render;
+  Ventas.nextStep();
+  assert.match(toasts.at(-1) || '', /sin decimales/);
+  assert.strictEqual(Ventas.step, 1);
+  for (const m of ['stock.js', 'proveedores.js', 'ventas.js']) {
+    const src = leer('src/modules/' + m);
+    assert.doesNotMatch(src, /parseInt\([^)]*bateri/i, m + ': la batería no se lee con parseInt');
+  }
+  assert.match(leer('src/modules/stock.js'), /bateriaInvalida\(bateriaPct\)/);
+  assert.match(leer('src/modules/proveedores.js'), /bateriaInvalida\(u\.bateriaPct\)/);
 });
 
 console.log(`\n${n} casos bien`);

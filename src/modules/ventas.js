@@ -1294,7 +1294,7 @@ const Ventas = {
         const v = document.getElementById('vf-ti-color')?.value || '';
         return v === 'Otro' ? ((document.getElementById('vf-ti-color-otro')?.value || '').trim() || 'Otro') : v;
       })(),
-      bateriaPct: parseInt(document.getElementById('vf-ti-bateria')?.value, 10) || null,
+      bateriaPct: State.bateriaDeTexto(document.getElementById('vf-ti-bateria')?.value),
       estadoProducto: document.getElementById('vf-ti-estado')?.value || '',
       estadoFuncional: cat === 'iphone' ? (document.getElementById('vf-ti-funcional')?.value || null) : null,
       grado: document.getElementById('vf-ti-grado')?.value || 'Sin grado',
@@ -1992,6 +1992,7 @@ const Ventas = {
         this.draft.tradeIn = this._leerTradeIn();
         if (this.draft.tradeIn) this._tiCat = this.draft.tradeIn.cat;
         // 0.3.0 (decisión 2.4): el iPhone del canje entra al stock: sin su estado completo no se sigue.
+        if (this.draft.tradeIn && State.bateriaInvalida(this.draft.tradeIn.bateriaPct)) { toast('La batería del equipo que entrega el cliente va de 1 a 100 %, sin decimales.'); return; }
         const faltaTI = this.draft.tradeIn ? State.faltaEstadoUsado(this.draft.tradeIn) : '';
         if (faltaTI) { toast(`Del equipo que entrega el cliente falta ${faltaTI}.`); return; }
       }
@@ -2988,16 +2989,47 @@ const Ventas = {
     if (v.tradeInStockId) return true;
     return (State.stock || []).some(s => s.proveedor === 'Trade-In' && String(s.notas || '').includes(`Trade-in de venta #${v.id}`));
   },
+  // Un canje de una venta anterior a 0.3.0 puede no tener el estado funcional ni la batería: se le piden a quien lo
+  // ingresa (con el equipo a la vista). Cancelar no ingresa nada. Devuelve una COPIA completa o null.
+  async _completarTradeInViejo(ti) {
+    const d = { ...ti };
+    if (!State.ESTADO_ESTETICO_OPCIONES.includes(String(d.estadoProducto || '').trim())) {
+      const ops = State.ESTADO_ESTETICO_OPCIONES;
+      const r = prompt(`Al canje (${d.modelo}) le falta el estado del producto. Mirando el equipo, escribí el número:\n${ops.map((o, i) => `${i + 1} = ${o}`).join('\n')}`);
+      if (r === null) return null;
+      const op = ops[Number(String(r).trim()) - 1];
+      if (!op || !/^[0-9]+$/.test(String(r).trim())) { toast('Ese número no está en la lista: no se ingresó.'); return null; }
+      d.estadoProducto = op;
+    }
+    if (!State.esUsadoControlado({ cat: 'iphone', ...d })) return d;
+    if (!State.ESTADO_FUNCIONAL_OPCIONES.includes(d.estadoFuncional)) {
+      const r = prompt(`Al canje (${d.modelo}) le falta el estado funcional. Mirando el equipo, escribí 1 o 2:\n1 = Funciona todo\n2 = Con fallas`);
+      if (r === null) return null;
+      const op = { 1: 'Funciona todo', 2: 'Con fallas' }[String(r).trim()];
+      if (!op) { toast('Escribí 1 o 2: no se ingresó.'); return null; }
+      d.estadoFuncional = op;
+    }
+    if (!(Number.isInteger(d.bateriaPct) && d.bateriaPct >= 1 && d.bateriaPct <= 100)) {
+      const r = prompt(`Al canje (${d.modelo}) le falta la batería. Mirando el equipo, escribila (de 1 a 100, sin decimales):`);
+      if (r === null) return null;
+      const b = State.bateriaDeTexto(r);
+      if (b === null || State.bateriaInvalida(b)) { toast('La batería va de 1 a 100 %, sin decimales: no se ingresó.'); return null; }
+      d.bateriaPct = b;
+    }
+    return d;
+  },
   // Recuperación manual: la venta se guardó pero el equipo no llegó al stock.
   async ingresarTradeInAlStock(id) {
     const v = State.ventas.find(x => x.id === id);
     if (!v?.tradeIn?.modelo || !(v.tradeIn.valor > 0)) { toast('Esta venta no tiene un trade-in para ingresar.'); return; }
     if (this._tradeInEnStock(v)) { toast('El equipo de este trade-in ya figura en el stock.'); return; }
     // Una venta anterior a 0.3.0 puede tener el canje sin estado funcional: no se inventa (decisión 2.4).
-    const faltaTI = State.faltaEstadoUsado({ cat: 'iphone', ...v.tradeIn });
-    if (faltaTI) { toast(`Del equipo de este trade-in falta ${faltaTI}: cargalo a mano desde Stock con el equipo a la vista.`); return; }
+    const datosTI = await this._completarTradeInViejo(v.tradeIn);
+    if (!datosTI) return;
+    const faltaTI = State.faltaEstadoUsado({ cat: 'iphone', ...datosTI });
+    if (faltaTI) { toast(`Del equipo de este trade-in falta ${faltaTI}: no se ingresó.`); return; }
     if (!confirm(`¿Ingresar al stock el equipo del trade-in de la venta #${id} (${v.tradeIn.modelo})?\n\nSe crea un equipo NUEVO. Antes mirá en Stock que no esté ya cargado.`)) return;
-    const alta = await this._altaTradeIn(v.tradeIn, v.cliente);
+    const alta = await this._altaTradeIn(datosTI, v.cliente);
     if (!alta.id) {
       toast(`⚠️ No se pudo ingresar: ${State.esc(alta.error?.message || 'error desconocido')}`);
       return;

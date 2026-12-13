@@ -39,15 +39,25 @@ async function base({ ventasAntes = [], base44 = SQL('mm_base.sql') } = {}) {
 }
 
 // Una venta de un usado (estado completo por defecto). Devuelve los ids de stock y del renglón.
+// Una venta de hace N días cargada ESE día: se carga hoy (la foto vale) y después se corren hacia atrás la venta y su foto.
+async function envejecer(db, ventaId, dias) {
+  if (!dias) return;
+  await db.query(`UPDATE public.ventas SET fecha_venta = current_date - $2::int, creado_en = now() - make_interval(days => $2::int) WHERE id = $1`, [ventaId, dias]);
+  if (!(await db.query(`SELECT 1 FROM pg_trigger WHERE tgname = 'venta_items_foto_tg'`)).rows.length) return;   // antes del 47: no hay foto
+  await db.query(`ALTER TABLE public.venta_items DISABLE TRIGGER venta_items_foto_tg`);
+  try { await db.query(`UPDATE public.venta_items SET vendido_foto_en = vendido_foto_en - make_interval(days => $2::int) WHERE venta_id = $1`, [ventaId, dias]); }
+  finally { await db.query(`ALTER TABLE public.venta_items ENABLE TRIGGER venta_items_foto_tg`); }
+}
 async function vender(ctx, o = {}) {
   const { db } = ctx;
   const { rows: [s] } = await db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, estado_producto, estado_funcional, bateria_pct, costo_usd)
       VALUES ('x', $1, $2, $3, $4, $5, $6, 100) RETURNING id`,
     [o.categoria ?? 'iphone', o.modelo ?? ctx.modelo, o.cap ?? ctx.cap, o.estetico === undefined ? 'Excelente' : o.estetico,
      o.funcional === undefined ? 'Funciona todo' : o.funcional, o.bateria === undefined ? 90 : o.bateria]);
-  const { rows: [v] } = await db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('Cliente Secreto', 'cerrada', current_date - $1::int) RETURNING id`, [o.dias ?? 10]);
+  const { rows: [v] } = await db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('Cliente Secreto', 'cerrada', current_date) RETURNING id`);
   const { rows: [i] } = await db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, costo_usd, precio_usd, es_regalo) VALUES ($1,$2,'x',100,$3,false) RETURNING id`,
     [v.id, o.sinStock ? null : s.id, o.precio ?? 600]);
+  await envejecer(db, v.id, o.dias ?? 10);
   return { stock: s.id, item: i.id, venta: v.id };
 }
 const equipo = (ctx, o = {}) => ({ modelo: ctx.modelo, capacidad: ctx.cap, estadoEstetico: 'Excelente', estadoFuncional: 'Funciona todo', bateria: 90, ...o });
@@ -314,6 +324,38 @@ console.log('\n══ Mood Manager: foto de lo vendido (C16) y autorizaciones (C
   check('4 anon no ejecuta las del Panel; authenticated no ejecuta las de Mood Manager', /permission denied/i.test(anonWeb || '') && /permission denied/i.test(authMm || ''), JSON.stringify([anonWeb, authMm]));
   const sinSecreto = await falla(() => comoAnon(db, () => db.query(`SELECT public.mm_autorizaciones_listar('otro', $1::jsonb, 'im', NULL)`, [actor('franco')])));
   check('4 Sin el secreto de Mood Manager no entra nadie', !!sinSecreto, sinSecreto);
+}
+
+// ── 9 · Revisión de Codex del bloque D: ventas cargadas tarde, renglones movidos, fechas cambiadas ──
+{
+  const ctx = await base();
+  const { db } = ctx;
+  const equipoDe = async (mod, cap) => (await db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, estado_producto, estado_funcional, bateria_pct) VALUES ('x','iphone',$1,$2,'Excelente','Funciona todo',90) RETURNING id`, [mod, cap])).rows[0].id;
+  // Una venta de hace 5 días que se carga HOY: la foto es del stock de hoy, no vale.
+  const tarde = (await db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('x','cerrada', current_date - 5) RETURNING id`)).rows[0].id;
+  const it = (await db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, precio_usd) VALUES ($1,$2,'x',300) RETURNING vendido_foto_origen o, vendido_referencia_motivo m`, [tarde, await equipoDe('iPhone 12', '256GB')])).rows[0];
+  const ct = await alta(ctx, { valor: 100, equipo: { modelo: 'iPhone 12', capacidad: '256GB' } });
+  check('9 Venta de hace 5 días cargada hoy: foto "alta" con motivo venta_cargada_tarde, no es referencia',
+    it.o === 'alta' && it.m === 'venta_cargada_tarde' && ct.referencia === null && ct.sinReferencia?.motivo === 'estado_sin_registrar', JSON.stringify([it, ct]));
+  // La venta de ayer cargada hoy sí vale (el margen es de un día).
+  const ayer = (await db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('x','cerrada', current_date - 1) RETURNING id`)).rows[0].id;
+  const ia = (await db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, precio_usd) VALUES ($1,$2,'x',300) RETURNING vendido_referencia_motivo m`, [ayer, await equipoDe('iPhone 12', '512GB')])).rows[0];
+  check('9 Venta de ayer cargada hoy: vale (sin motivo)', ia.m === null, JSON.stringify(ia));
+  // Pasar un renglón válido a otra venta: la foto queda, pero ya no prueba esa venta.
+  const v1 = await vender(ctx, { modelo: 'iPhone 13', cap: '128GB', dias: 0 });
+  const otra = (await db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('x','cerrada', current_date) RETURNING id`)).rows[0].id;
+  await db.query(`UPDATE public.venta_items SET venta_id = $2 WHERE id = $1`, [v1.item, otra]);
+  const mv = (await db.query(`SELECT vendido_referencia_motivo m, vendido_foto_en IS NOT NULL f FROM public.venta_items WHERE id = $1`, [v1.item])).rows[0];
+  check('9 Renglón pasado a otra venta: conserva la foto con motivo renglon_movido', mv.f === true && mv.m === 'renglon_movido', JSON.stringify(mv));
+  // Cambiarle la fecha a una venta (a una anterior a la foto) la deja sin estado en la referencia.
+  const v2 = await vender(ctx, { modelo: 'iPhone 13', cap: '256GB', dias: 0 });
+  const antes = (await db.query(`SELECT estetico FROM public.mm__ventas_usadas('iPhone 13', '256GB')`)).rows;
+  await db.query(`UPDATE public.ventas SET fecha_venta = current_date - 20 WHERE id = $1`, [v2.venta]);
+  const despues = (await db.query(`SELECT estetico FROM public.mm__ventas_usadas('iPhone 13', '256GB')`)).rows;
+  check('9 Fecha de venta cambiada después a una anterior a la foto: la venta sale sin estado (no es referencia)',
+    antes.length === 1 && antes[0].estetico === 'Excelente' && despues.length === 1 && despues[0].estetico === null, JSON.stringify([antes, despues]));
+  const ck = (await db.query(`SELECT pg_get_constraintdef(oid) d FROM pg_constraint WHERE conname = 'venta_items_referencia_motivo_ck'`)).rows[0].d;
+  check('9 La lista de motivos tiene los nuevos (venta_cargada_tarde, renglon_movido)', /venta_cargada_tarde/.test(ck) && /renglon_movido/.test(ck), ck);
 }
 
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`);

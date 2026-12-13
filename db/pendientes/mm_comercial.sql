@@ -340,7 +340,9 @@ LANGUAGE sql STABLE SET search_path = public, pg_temp AS $$
     'tipo', CASE WHEN lower(COALESCE(s.estado_producto, '')) LIKE '%sellado%' OR lower(COALESCE(s.estado_producto, '')) LIKE '%nuevo%' THEN 'nuevo' ELSE 'usado' END,
     'bateria', s.bateria_pct,
     'unidades', GREATEST(COALESCE(array_length(s.imeis, 1), 0), COALESCE(s.cantidad, 0)),
-    'disponibilidad', CASE WHEN COALESCE(s.a_pedido, false) THEN 'a_pedido' ELSE 'inmediata' END
+    -- "a pedido" solo si de verdad no hay existencias (con unidades, es entrega inmediata aunque tenga la marca).
+    'disponibilidad', CASE WHEN COALESCE(s.a_pedido, false) AND GREATEST(COALESCE(array_length(s.imeis, 1), 0), COALESCE(s.cantidad, 0)) = 0
+                           THEN 'a_pedido' ELSE 'inmediata' END
   ) || public.mm__precios(round(s.precio_ars::NUMERIC / s.cotizacion::NUMERIC)::INTEGER, p_cot, p_pag)
 $$;
 

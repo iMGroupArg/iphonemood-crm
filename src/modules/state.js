@@ -666,6 +666,15 @@ const State = {
   // Las listas son las de la base (estado_usado_estetico / estado_usado_funcional, script 45).
   ESTADO_ESTETICO_OPCIONES: ['Nuevo / Sellado', 'Excelente', 'Muy bueno', 'Bueno', 'Con detalles'],
   ESTADO_FUNCIONAL_OPCIONES: ['Funciona todo', 'Con fallas'],
+  // La batería tal como se escribió: vacía → null; si no, el número sin redondear (un 85,5 o un texto quedan como
+  // inválidos y se avisa; nunca se "corrige" a 85). El control lo hacen bateriaInvalida y faltaEstadoUsado.
+  bateriaDeTexto(t) {
+    const s = String(t ?? '').trim().replace(',', '.');
+    return s === '' ? null : Number(s);
+  },
+  bateriaInvalida(b) {
+    return b !== null && b !== undefined && !(Number.isInteger(b) && b >= 1 && b <= 100);
+  },
   esUsadoControlado(o) {
     return (o?.cat || 'iphone') === 'iphone' && String(o?.estadoProducto || '').trim() !== 'Nuevo / Sellado';
   },

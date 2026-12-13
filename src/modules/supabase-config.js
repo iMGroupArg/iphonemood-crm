@@ -604,12 +604,20 @@ const DB = {
       .upsert({ clave: 'pagos_config', valor: JSON.stringify(nuevo) });
   },
 
+  // Devuelve null si se guardaron las dos, o el motivo si alguna no se guardó. Desde el script 46 el dólar (ref_blue) solo
+  // lo cambia un admin comercial y queda en un historial: un rechazo de la base ya no puede pasar como "guardado".
   async guardarCotizacionesDB(blue, usdt) {
     State._refUsdtCustomizado = true;
-    await Promise.all([
+    const [rb, ru] = await Promise.all([
       supa.from('configuracion').upsert({ clave: 'ref_blue', valor: String(blue) }),
       supa.from('configuracion').upsert({ clave: 'ref_usdt', valor: String(usdt) }),
     ]);
+    const err = (rb && rb.error) || (ru && ru.error);
+    if (!err) return null;
+    const m = String(err.message || '');
+    if (/NO_AUTORIZADO/.test(m)) return 'Solo un admin comercial puede cambiar el dólar.';
+    if (/COTIZACION_INVALIDA/.test(m)) return 'El valor del dólar no es válido (tiene que ser un número mayor o igual a 1).';
+    return 'No se pudo guardar. Probá de nuevo.';
   },
 
   // La columna gastos.creado_en guarda la hora SIN zona horaria, en UTC. Sin zona, el navegador la

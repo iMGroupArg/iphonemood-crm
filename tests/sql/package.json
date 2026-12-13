@@ -14,7 +14,7 @@
     "test:canje": "node canje.sql.test.mjs",
     "test:controles": "node controles.test.mjs",
     "test:concurrencia": "node vincular.concurrencia.test.mjs && node barrido.concurrencia.test.mjs",
-    "test:mm": "node mm_base.sql.test.mjs && node mm_canje.sql.test.mjs && node mm_endpoint.integracion.test.mjs && node ../mm_endpoint.test.mjs",
+    "test:mm": "node mm_base.sql.test.mjs && node mm_canje.sql.test.mjs && node mm_comercial.sql.test.mjs && node mm_endpoint.integracion.test.mjs && node ../mm_endpoint.test.mjs",
     "test:mm:concurrencia": "node mm_base.concurrencia.test.mjs"
   },
   "devDependencies": {

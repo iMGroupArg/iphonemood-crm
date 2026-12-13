@@ -25,7 +25,7 @@ export async function levantarPostgrest(db, { anon = 'anon-de-prueba', esquema =
       const nombres = Object.keys(args);
       if (nombres.some((n) => !/^p_[a-z0-9_]+$/.test(n))) return responder(400, { code: 'PGRST202', message: 'parámetro desconocido' });
       // Booleanos tal cual (PostgREST los recibe como JSON); el resto como texto, igual que antes.
-      const valores = nombres.map((n) => (args[n] === null || args[n] === undefined ? null : typeof args[n] === 'boolean' ? args[n] : typeof args[n] === 'object' ? JSON.stringify(args[n]) : String(args[n])));
+      const valores = nombres.map((n) => (args[n] === null || args[n] === undefined ? null : typeof args[n] === 'boolean' ? args[n] : Array.isArray(args[n]) ? '{' + args[n].map((x) => '"' + String(x).replace(/[\\"]/g, (c) => '\\' + c) + '"').join(',') + '}' : typeof args[n] === 'object' ? JSON.stringify(args[n]) : String(args[n])));
       const sql = `SELECT ${esquema}.${m[1]}(${nombres.map((n, i) => `${n} => $${i + 1}`).join(', ')}) AS r`;
       try {
         const r = await enSerie(async () => {

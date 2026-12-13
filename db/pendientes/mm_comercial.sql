@@ -10,7 +10,7 @@
 --   C2  · rubros_marca: de qué marca es cada rubro del stock y si Mood Manager lo puede presupuestar. 0.3.0 habilita SOLO
 --         iphone (lo exige la tabla). herramienta nunca. Un rubro que no está en la tabla no tiene marca (RUBRO_SIN_MARCA).
 --         La cambian solo los admins comerciales, desde el CRM web (rubro_marca_guardar).
---   C15 · cotizacion_historial: cada cambio de configuracion.ref_blue queda con valor, anterior, quién y cuándo (un disparador:
+--   C15 · cotizacion_historial: cada guardado de configuracion.ref_blue queda con valor, anterior, quién y cuándo (un disparador:
 --         la pantalla actual del CRM web no cambia). Desde el CRM web solo la cambia un admin comercial activo. Mood Manager
 --         usa la cotización SOLO si tiene fecha: después de correr este script, un admin la actualiza una vez (lo de todos los días).
 --   C5  · mm_condiciones_vigentes y mm_catalogo: la financiación de pagos_config (factor de lista, cuotas bancarizadas y promo
@@ -27,6 +27,12 @@ BEGIN;
 DO $$ BEGIN
   IF to_regprocedure('public.mm__entrada(text, boolean)') IS NULL OR to_regprocedure('public.mm__ref_blue()') IS NULL THEN
     RAISE EXCEPTION 'Antes de este script hay que correr el 44 (mm_base) y el 45 (mm_canje).';
+  END IF;
+  -- Desde este script la cotización (ref_blue) solo la cambia un admin comercial desde el CRM web (contrato §2 y §5). Si no
+  -- hubiera ninguno con su cuenta web vinculada, NADIE podría actualizar el dólar desde el Panel: se frena antes.
+  IF NOT EXISTS (SELECT 1 FROM public.comercial_usuarios c JOIN public.usuarios_autorizados a ON lower(a.email) = c.auth_email AND a.activo
+                  WHERE c.rol = 'admin' AND c.activo AND c.auth_user_id IS NOT NULL) THEN
+    RAISE EXCEPTION 'Antes de este script tiene que haber al menos un admin comercial activo con su cuenta del CRM web vinculada (script 44): si no, nadie podría actualizar el dólar desde el Panel.';
   END IF;
 END $$;
 
@@ -91,8 +97,9 @@ CREATE TABLE IF NOT EXISTS public.cotizacion_historial (
 ALTER TABLE public.cotizacion_historial ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.cotizacion_historial FROM PUBLIC, anon, authenticated;
 
--- Cada cambio de configuracion.ref_blue: valor válido (≥ 1), quién y cuándo. Desde el CRM web (rol authenticated) solo un
--- admin comercial activo; desde el SQL Editor (Franco) queda como "sql". Un valor igual al anterior no deja historial.
+-- Cada guardado de configuracion.ref_blue: valor válido (≥ 1), quién y cuándo. Desde el CRM web (rol authenticated) solo un
+-- admin comercial activo; desde el SQL Editor (Franco) queda como "sql". En el CRM web la cotización solo se guarda con el
+-- botón "Actualizar cotizaciones" (Panel), así que guardar el MISMO valor también queda: es la confirmación del día.
 CREATE OR REPLACE FUNCTION public.configuracion__ref_blue() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
@@ -101,9 +108,11 @@ DECLARE
   v_por TEXT;
   yo public.comercial_usuarios;
 BEGIN
-  IF TG_OP = 'UPDATE' AND NEW.valor IS NOT DISTINCT FROM OLD.valor THEN RETURN NEW; END IF;
   IF v_txt !~ '^[0-9]{1,9}(\.[0-9]{1,8})?$' OR v_txt::NUMERIC < 1 THEN RAISE EXCEPTION 'COTIZACION_INVALIDA'; END IF;
   IF v_rol = 'anon' THEN RAISE EXCEPTION 'NO_AUTORIZADO'; END IF;
+  -- El Panel guarda con "upsert" (INSERT … ON CONFLICT DO UPDATE): si la fila ya existe, este INSERT no queda; el UPDATE que
+  -- sigue vuelve a pasar por acá y es el que controla y registra (una sola fila de historial por guardado).
+  IF TG_OP = 'INSERT' AND EXISTS (SELECT 1 FROM public.configuracion WHERE clave = 'ref_blue') THEN RETURN NEW; END IF;
   IF v_rol = 'authenticated' THEN
     yo := public.mm__admin_web(NULL);
     v_por := COALESCE(yo.auth_email, yo.mm_usuario_id);
@@ -374,7 +383,7 @@ BEGIN
     v_cargado := v_cargado + round(p_costo_usd, 2);
   ELSE
     v_comp := v_comp || jsonb_build_object('concepto', 'costo_producto', 'estado', 'falta', 'monto', NULL);
-    v_faltan := v_faltan || 'costo_producto';
+    v_faltan := v_faltan || 'costo_producto'::TEXT;
   END IF;
   -- La fila más específica de cada concepto para este plan (las cuotas exactas antes que "cualquier cantidad").
   FOREACH k IN ARRAY ARRAY['comision_vendedor', 'comision_bancaria', 'comision_tarjeta', 'costo_financiacion', 'gastos_directos'] LOOP

@@ -59,10 +59,33 @@ const RUTAS = [
     args: (m, b) => { if (!UUID.test(m[1])) throw new ErrorPedido('NO_EXISTE'); return { ...escritura(b), p_canje_id: m[1].toLowerCase() }; },
     operacion: (m, b) => operacionDe(b),
   },
+  // Bloque B (script 46), solo lectura: condiciones vigentes (cotización ref_blue con fecha y financiación), catálogo
+  // presupuestable (precios y cuotas CALCULADOS por la base) y rentabilidad estimada de unas unidades con un plan de pago.
+  { metodo: 'GET', patron: /^condiciones$/, fn: 'mm_condiciones_vigentes', escritura: false, nombre: 'condiciones', args: (m, b, q) => ({ p_negocio: texto(q.negocio) }) },
+  { metodo: 'GET', patron: /^catalogo$/, fn: 'mm_catalogo', escritura: false, nombre: 'catalogo', args: (m, b, q) => ({ p_negocio: texto(q.negocio) }) },
+  {
+    metodo: 'GET', patron: /^rentabilidad$/, fn: 'mm_rentabilidad_estimada', escritura: false, nombre: 'rentabilidad',
+    args: (m, b, q) => ({ p_negocio: texto(q.negocio), p_unidades: unidadesDe(q.unidades), p_pago: pagoDe(q) }),
+  },
   { metodo: 'GET', patron: /^canjes$/, fn: 'mm_canjes_listar', escritura: false, nombre: 'canjes (lista)', args: (m, b, q) => ({ p_negocio: texto(q.negocio), p_conversacion_ref: texto(q.ref), p_ref_anterior: texto(q.refAnterior) }) },
 ];
 
 function texto(v) { return typeof v === 'string' && v.length <= 200 ? v : null; }
+// ?unidades=id1,id2 (1 a 50 UUID). La base vuelve a controlar todo; acá solo se corta lo que no puede ser.
+function unidadesDe(v) {
+  if (typeof v !== 'string' || v.length > 50 * 37) throw new ErrorPedido('DATOS_INVALIDOS');
+  const ids = v.split(',');
+  if (ids.length < 1 || ids.length > 50 || !ids.every((x) => UUID.test(x))) throw new ErrorPedido('DATOS_INVALIDOS');
+  return ids.map((x) => x.toLowerCase());
+}
+// ?metodo=contado|bancarizada|macro&cuotas=N → { metodo, cuotas }; sin metodo, null (la base usa contado).
+function pagoDe(q) {
+  if (q.metodo === undefined && q.cuotas === undefined) return null;
+  if (typeof q.metodo !== 'string' || !/^(contado|bancarizada|macro)$/.test(q.metodo)) throw new ErrorPedido('PAGO_INVALIDO');
+  if (q.cuotas === undefined) return { metodo: q.metodo };
+  if (typeof q.cuotas !== 'string' || !/^[0-9]{1,2}$/.test(q.cuotas)) throw new ErrorPedido('PAGO_INVALIDO');
+  return { metodo: q.metodo, cuotas: Number(q.cuotas) };
+}
 function operacionDe(b) { return b && typeof b.operacionId === 'string' && UUID.test(b.operacionId) ? b.operacionId.toLowerCase() : null; }
 // Una escritura: { negocio, operacionId, …resto }. El resto va entero a la base, que valida cada campo (nada se calcula acá).
 function escritura(b) {
@@ -76,13 +99,13 @@ function escritura(b) {
 // base con su propio estado ({ status, cuerpo }), ya guardado (también la falta de cotización: 503 NO_DISPONIBLE definitivo).
 const EXCEPCIONES = {
   ACTOR_DESCONOCIDO: 403, NO_AUTORIZADO: 403, CAMPO_NO_PERMITIDO: 400, DATOS_INVALIDOS: 400, SIN_OPERACION: 400, METODO_NO_PERMITIDO: 405,
-  NO_EXISTE: 404,
+  NO_EXISTE: 404, PAGO_INVALIDO: 400,
 };
 const TEXTOS = {
   ACTOR_DESCONOCIDO: 'Ese usuario no está dado de alta en el CRM.', NO_AUTORIZADO: 'No tenés permiso para esto.',
   CAMPO_NO_PERMITIDO: 'El pedido trae un campo que no se puede mandar.', DATOS_INVALIDOS: 'Faltan datos o están mal.',
   SIN_OPERACION: 'Falta el identificador de la operación.', METODO_NO_PERMITIDO: 'Método no permitido.',
-  NO_DISPONIBLE: 'El CRM no puede hacer esto ahora (falta un dato de configuración). No se hizo nada.', NO_EXISTE: 'Eso no existe.',
+  NO_DISPONIBLE: 'El CRM no puede hacer esto ahora (falta un dato de configuración). No se hizo nada.', NO_EXISTE: 'Eso no existe.', PAGO_INVALIDO: 'Esa forma de pago no está disponible.',
 };
 
 class ErrorPedido extends Error { constructor(codigo) { super(codigo); this.codigo = codigo; } }

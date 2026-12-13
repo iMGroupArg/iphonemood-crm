@@ -1,0 +1,333 @@
+// Banco de pruebas de db/pendientes/mm_comercial.sql (script 46: bloque B de Mood Manager 0.3.0, C2 + C15 + C5 + C10 + C11)
+// contra un Postgres REAL (pglite), con los scripts 44 y 45 antes y los privilegios de Supabase.
+//
+//   cd tests/sql && node mm_comercial.sql.test.mjs
+//
+// Pruebas de aceptación del contrato 1.3 (§3, §5, §10): rubro sin marca, otra marca y herramienta nunca en el catálogo; solo
+// iphone; la cotización ref_blue con historial (quién, cuándo), solo admins, sin fecha no se usa; cuotas = las del CRM web y
+// total = cuotas × monto; una configuración de financiación mal cargada no se usa; rentabilidad con cada componente
+// cargado / falta / no_corresponde, un mismo cargo nunca dos veces, siempre "estimada"; nada interno en el catálogo.
+import { PGlite } from '@electric-sql/pglite';
+import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto';
+import crypto from 'node:crypto';
+import { SQL, ESQUEMA_MINIMO, SECRETO_MM, hashMm, actor, cargarActores, comoWeb, ACTORES } from './lib/base_mm.mjs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { levantarPostgrest } from './lib/postgrest_mini.mjs';
+import { AQUI } from './lib/base_meli.mjs';
+
+let ok = 0, fail = 0;
+const check = (n, cond, det = '') => { cond ? ok++ : fail++; console.log(`${cond ? '  ok  ' : ' FALLA'} │ ${n}${cond ? '' : '  → ' + det}`); };
+const falla = async (fn) => { try { await fn(); return null; } catch (e) { return String(e.message || e).slice(0, 300); } };
+const uuid = () => crypto.randomUUID();
+
+const PAGOS = {
+  contado_factor: 1, lista_factor: 1.45,
+  otros: { cuotas: [{ n: 3, coef: 0.9, mostrar: true }, { n: 6, coef: 1, mostrar: true }, { n: 9, coef: 1.05, mostrar: false }, { n: 12, coef: 1.1, mostrar: true }] },
+  promo: { titulo: 'Promo Macro', vigencia: 'Hasta el 31/12', cuotas: [{ n: 3, coef: 0.2, mostrar: false }, { n: 6, coef: 0.85, mostrar: true }, { n: 9, coef: null, mostrar: true }, { n: 12, coef: 1, mostrar: false }] },
+};
+
+async function base({ dolar = '1580', pagos = PAGOS, conFecha = true } = {}) {
+  const db = new PGlite({ extensions: { pgcrypto } });
+  await db.exec(ESQUEMA_MINIMO);
+  await db.exec('CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA extensions');
+  await db.exec(SQL('catalogo_modelos_publico.sql'));
+  await db.exec(SQL('mm_base.sql'));
+  await db.query(`INSERT INTO public.mm_config (clave, valor) VALUES ('rpc_secret_sha256', $1)`, [hashMm(SECRETO_MM)]);
+  await cargarActores((s, p) => db.query(s, p));
+  if (dolar !== null) await db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', $1)`, [dolar]);
+  if (pagos !== null) await db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('pagos_config', $1)`, [typeof pagos === 'string' ? pagos : JSON.stringify(pagos)]);
+  await db.exec(SQL('mm_canje.sql'));
+  await db.query(`INSERT INTO public.usuarios_autorizados (email, activo) VALUES ('angel@prueba.invalid', true), ('franco@prueba.invalid', true), ('empleado@prueba.invalid', true)`);
+  const salida = await db.exec(SQL('mm_comercial.sql'));
+  // Lo que hace un admin después de correr el script: actualizar la cotización una vez (queda con fecha).
+  if (conFecha && dolar !== null) await comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`UPDATE public.configuracion SET valor = $1 WHERE clave = 'ref_blue'`, [String(Number(dolar))]));
+  return { db, verificacion: salida.at(-1).rows };
+}
+const comoAnon = async (db, fn) => { await db.query('SET ROLE anon'); try { return await fn(); } finally { await db.query('RESET ROLE'); } };
+const val = (x) => x.rows[0].r;
+const rpc = (db, fn, quien, ...args) => comoAnon(db, async () => val(await db.query(
+  `SELECT public.${fn}($1, $2::jsonb, ${args.map((_, i) => `$${i + 3}`).join(', ')}) AS r`, [SECRETO_MM, actor(quien), ...args])));
+const catalogo = (db, quien = 'lautaro', negocio = 'im') => rpc(db, 'mm_catalogo', quien, negocio);
+const condiciones = (db, quien = 'lautaro', negocio = 'im') => rpc(db, 'mm_condiciones_vigentes', quien, negocio);
+const rentabilidad = (db, ids, pago = null, quien = 'lautaro', negocio = 'im') => comoAnon(db, async () => val(await db.query(
+  `SELECT public.mm_rentabilidad_estimada($1, $2::jsonb, $3, $4::text[], $5::jsonb) AS r`, [SECRETO_MM, actor(quien), negocio, ids, pago === null ? null : JSON.stringify(pago)])));
+async function unidad(db, o = {}) {
+  const { rows: [s] } = await db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, color, estado_producto, bateria_pct, precio_ars, cotizacion, costo_usd, cantidad, estado_inventario)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11) RETURNING id`,
+    [o.nombre ?? 'iPhone 15 128GB', o.categoria ?? 'iphone', o.modelo ?? 'iPhone 15', o.storage ?? '128GB', o.color ?? 'Negro', o.estado ?? 'Nuevo / Sellado', o.bateria ?? null,
+     (o.usd ?? 1000) * (o.cot ?? 1200), o.cot ?? 1200, o.costo ?? 700, o.inventario ?? 'disponible']);
+  return s.id;
+}
+const guardarConcepto = (db, email, ...a) => comoWeb(db, 'authenticated', email, () => db.query(
+  `SELECT public.mm_costo_concepto_guardar($1, $2, $3, $4, $5, $6, $7::text[], $8)`, a));
+const montoDe = (u, k) => u.componentes.find((c) => c.concepto === k);
+
+console.log('\n══ Mood Manager: bloque B (rubros, cotización, financiación, costos y rentabilidad) ══\n');
+
+// ── 1 · Corre limpio, dos veces; verificación ─────────────────────────────────
+{
+  const sinFecha = await base({ conFecha: false });
+  const v = Object.fromEntries(sinFecha.verificacion.map((f) => [f.id, f.resultado]));
+  check('1 Verificación 46.1–46.5 ✅ y 46.6 ❌ recién corrido (la cotización todavía no tiene fecha: es lo esperado)',
+    ['46.1', '46.2', '46.3', '46.4', '46.5'].every((k) => v[k] === '✅') && v['46.6'] === '❌', JSON.stringify(v));
+  const e2 = await falla(() => sinFecha.db.exec(SQL('mm_comercial.sql')));
+  check('1 El script 46 corre otra vez sin romper (idempotente) y no duplica rubros', !e2 && (await sinFecha.db.query(`SELECT count(*)::int n FROM public.rubros_marca`)).rows[0].n === 14, e2);
+  const c0 = await catalogo(sinFecha.db);
+  check('1 Sin cotización con fecha: el catálogo contesta 503 NO_DISPONIBLE (nunca precios con un dólar sin fecha)', c0.status === 503 && c0.cuerpo.codigo === 'NO_DISPONIBLE', JSON.stringify(c0));
+  const sinEl = await falla(async () => { const db = new PGlite({ extensions: { pgcrypto } }); await db.exec(ESQUEMA_MINIMO); await db.exec(SQL('mm_comercial.sql')); });
+  check('1 Sin los scripts 44 y 45 antes, frena con un mensaje claro', /44.*45/.test(sinEl || ''), sinEl);
+}
+
+// ── 2 · C2: rubros por marca ──────────────────────────────────────────────────
+{
+  const { db } = await base();
+  const ip = await unidad(db), herr = await unidad(db, { categoria: 'herramienta', nombre: 'Estación de soldado', modelo: null }),
+    andr = await unidad(db, { categoria: 'android', modelo: 'Galaxy S24' }), nuevo = await unidad(db, { categoria: 'drones', modelo: 'Dron X' }),
+    perf = await unidad(db, { categoria: 'perfumeria', modelo: 'Perfume', storage: 'EDP' }), vendido = await unidad(db, { inventario: 'vendido' }),
+    sinPrecio = await unidad(db, { usd: 0 });
+  const c = await catalogo(db);
+  const ids = c.cuerpo.unidades.map((u) => u.id);
+  check('2 El catálogo de iPhone Mood trae SOLO iPhones disponibles con precio', c.status === 200 && ids.length === 1 && ids[0] === ip, JSON.stringify(ids));
+  check('2 Nunca herramientas, Android (no habilitado en 0.3.0), un rubro nuevo sin marca, perfumería, vendidos ni sin precio',
+    ![herr, andr, nuevo, perf, vendido, sinPrecio].some((x) => ids.includes(x)));
+  const rech = await db.query(`SELECT public.mm__rubro_rechazo('drones','im') a, public.mm__rubro_rechazo('perfumeria','im') b, public.mm__rubro_rechazo('android','im') c, public.mm__rubro_rechazo('herramienta','im') d, public.mm__rubro_rechazo('iPhone','im') e`);
+  const r = rech.rows[0];
+  check('2 Códigos: rubro nuevo → RUBRO_SIN_MARCA; otra marca → MARCA_INCORRECTA; no habilitado y herramienta → RUBRO_NO_HABILITADO; iphone → nada',
+    r.a === 'RUBRO_SIN_MARCA' && r.b === 'MARCA_INCORRECTA' && r.c === 'RUBRO_NO_HABILITADO' && r.d === 'RUBRO_NO_HABILITADO' && r.e === null, JSON.stringify(r));
+  const cp = await catalogo(db, 'parfum', 'parfum');
+  check('2 El catálogo de iM Parfum sale vacío (ningún rubro de perfumería habilitado en 0.3.0)', cp.status === 200 && cp.cuerpo.unidades.length === 0 && cp.cuerpo.canjeModelos.length === 0, JSON.stringify(cp.cuerpo).slice(0, 200));
+  const cx = await catalogo(db, 'parfum', 'im');
+  check('2 Una vendedora de Parfum pidiendo iPhone Mood: 403 MARCA_INCORRECTA', cx.status === 403 && cx.cuerpo.codigo === 'MARCA_INCORRECTA');
+  const habilitarAndroid = await falla(() => comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.rubro_marca_guardar('android', 'im', true)`)));
+  const herrVend = await falla(() => comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.rubro_marca_guardar('herramienta', 'im', false, true)`)));
+  check('2 Ni un admin puede habilitar otro rubro en 0.3.0 ni hacer vendible una herramienta (lo impide la tabla)', /rubros_marca_0_3_0_ck/.test(habilitarAndroid || '') && /rubros_marca_herramienta_ck/.test(herrVend || ''), `${habilitarAndroid} | ${herrVend}`);
+  const empleado = await falla(() => comoWeb(db, 'authenticated', 'empleado@prueba.invalid', () => db.query(`SELECT public.rubro_marca_guardar('drones', 'im', false)`)));
+  check('2 Quien no es admin comercial no toca los rubros (NO_AUTORIZADO)', /NO_AUTORIZADO/.test(empleado || ''), empleado);
+  await comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.rubro_marca_guardar('drones', 'im', false)`));
+  const dr = (await db.query(`SELECT marca, presupuestable_mm, actualizado_por FROM public.rubros_marca WHERE rubro = 'drones'`)).rows[0];
+  check('2 Un admin asigna marca a un rubro nuevo (sin habilitarlo): queda quién lo hizo, y sigue fuera del catálogo',
+    dr.marca === 'im' && !dr.presupuestable_mm && dr.actualizado_por === 'franco@prueba.invalid' && (await catalogo(db)).cuerpo.unidades.length === 1, JSON.stringify(dr));
+  const cuerpoCrudo = JSON.stringify(c.cuerpo);
+  check('2 El catálogo no lleva ningún costo (ni el campo ni el monto)', !/costo/i.test(cuerpoCrudo) && !cuerpoCrudo.includes('"700"') && !/:700[,}]/.test(cuerpoCrudo), cuerpoCrudo.slice(0, 300));
+}
+
+// ── 3 · C15: cotización ref_blue con historial ────────────────────────────────
+{
+  const { db } = await base();
+  const h1 = (await db.query(`SELECT valor, anterior, actualizado_por FROM public.cotizacion_historial ORDER BY id`)).rows;
+  check('3 La actualización del admin quedó en el historial (valor, quién)', h1.length === 1 && Number(h1[0].valor) === 1580 && h1[0].actualizado_por === 'franco@prueba.invalid', JSON.stringify(h1));
+  const c = await condiciones(db);
+  check('3 Las condiciones traen la cotización { fuente ref_blue, valor, actualizadaEn ISO }', c.status === 200 && c.cuerpo.cotizacion.fuente === 'ref_blue' && c.cuerpo.cotizacion.valor === 1580
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(c.cuerpo.cotizacion.actualizadaEn), JSON.stringify(c.cuerpo.cotizacion));
+  const emp = await falla(() => comoWeb(db, 'authenticated', 'empleado@prueba.invalid', () => db.query(`UPDATE public.configuracion SET valor = '1600' WHERE clave = 'ref_blue'`)));
+  const vend = await falla(() => comoWeb(db, 'anon', null, () => db.query(`UPDATE public.configuracion SET valor = '1600' WHERE clave = 'ref_blue'`)));
+  check('3 Desde el CRM web, alguien que no es admin comercial no cambia la cotización (NO_AUTORIZADO)', /NO_AUTORIZADO/.test(emp || ''), emp);
+  check('3 … y el rol público tampoco', vend !== null, vend);
+  const malas = [];
+  for (const v of ['0.5', 'abc', '1.580,00', '', '0']) malas.push(await falla(() => db.query(`UPDATE public.configuracion SET valor = $1 WHERE clave = 'ref_blue'`, [v])));
+  check('3 Una cotización inválida (menor que 1, con coma, vacía, texto) no se guarda: COTIZACION_INVALIDA', malas.every((e) => /COTIZACION_INVALIDA/.test(e || '')), malas.join(' | '));
+  await comoWeb(db, 'authenticated', 'angel@prueba.invalid', () => db.query(`UPDATE public.configuracion SET valor = '1580' WHERE clave = 'ref_blue'`));
+  await db.query(`UPDATE public.configuracion SET valor = '1612.5' WHERE clave = 'ref_blue'`);
+  const h2 = (await db.query(`SELECT valor, anterior, actualizado_por FROM public.cotizacion_historial ORDER BY id`)).rows;
+  check('3 Guardar el MISMO valor también queda (confirmación del día, quién); un cambio desde el SQL Editor queda como "sql" con el valor anterior',
+    h2.length === 3 && Number(h2[1].valor) === 1580 && h2[1].actualizado_por === 'angel@prueba.invalid' && Number(h2[2].valor) === 1612.5 && Number(h2[2].anterior) === 1580 && /^sql: /.test(h2[2].actualizado_por), JSON.stringify(h2));
+  const c2 = await condiciones(db);
+  check('3 La cotización vigente es la nueva, con su fecha', c2.cuerpo.cotizacion.valor === 1612.5, JSON.stringify(c2.cuerpo.cotizacion));
+  // Un valor cargado por fuera del disparador (no debería pasar) no se usa: su fecha no se conoce.
+  await db.exec(`ALTER TABLE public.configuracion DISABLE TRIGGER configuracion_ref_blue_tg; UPDATE public.configuracion SET valor = '1700' WHERE clave = 'ref_blue'; ALTER TABLE public.configuracion ENABLE TRIGGER configuracion_ref_blue_tg;`);
+  const c3 = await condiciones(db);
+  check('3 Un valor sin su registro en el historial (fecha desconocida): NO_DISPONIBLE, nunca una fecha inventada', c3.status === 503 && c3.cuerpo.codigo === 'NO_DISPONIBLE', JSON.stringify(c3));
+}
+
+// ── 3b · El Panel del CRM web guarda con upsert; sin admins vinculados el script frena ──
+{
+  const { db } = await base();
+  const antes = (await db.query(`SELECT count(*)::int n FROM public.cotizacion_historial`)).rows[0].n;
+  await comoWeb(db, 'authenticated', 'angel@prueba.invalid', () => db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', '1600') ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor`));
+  const h = (await db.query(`SELECT valor, actualizado_por FROM public.cotizacion_historial ORDER BY id`)).rows;
+  check('3b El "upsert" del Panel deja UNA sola fila de historial por guardado, con quién', h.length === antes + 1 && Number(h.at(-1).valor) === 1600 && h.at(-1).actualizado_por === 'angel@prueba.invalid', JSON.stringify(h));
+  const emp = await falla(() => comoWeb(db, 'authenticated', 'empleado@prueba.invalid', () => db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', '1700') ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor`)));
+  check('3b … y el upsert de alguien que no es admin comercial se rechaza (NO_AUTORIZADO), sin historial', /NO_AUTORIZADO/.test(emp || '') && (await db.query(`SELECT count(*)::int n FROM public.cotizacion_historial`)).rows[0].n === antes + 1, emp);
+  const sinAdmins = await falla(async () => {
+    const d = new PGlite({ extensions: { pgcrypto } });
+    await d.exec(ESQUEMA_MINIMO); await d.exec('CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA extensions');
+    await d.exec(SQL('catalogo_modelos_publico.sql')); await d.exec(SQL('mm_base.sql')); await d.exec(SQL('mm_canje.sql'));
+    await d.exec(SQL('mm_comercial.sql'));
+  });
+  check('3b Sin ningún admin comercial con cuenta web vinculada, el script 46 frena (si no, nadie podría actualizar el dólar)', /admin comercial activo/.test(sinAdmins || ''), sinAdmins);
+}
+
+// ── 4 · C5: financiación calculada por el CRM ─────────────────────────────────
+{
+  const { db } = await base();
+  // Caso de control del bot (financiacion.js): USD 1000 × $1580 → contado $1.580.000, lista $2.291.000.
+  await unidad(db, { usd: 1000 });
+  const u = (await catalogo(db)).cuerpo.unidades[0];
+  check('4 Caso de control: USD 1000 × 1580 → contado 1.580.000 y lista 2.291.000', u.precioUsd === 1000 && u.precioContado === 1580000 && u.precioLista === 2291000, JSON.stringify(u).slice(0, 300));
+  const b = Object.fromEntries(u.cuotas.bancarizadas.map((x) => [x.cuotas, x])), m = Object.fromEntries(u.cuotas.macro.map((x) => [x.cuotas, x]));
+  check('4 Bancarizadas visibles 3, 6 y 12 (la de 9 está apagada) y Macro solo 6 (3 y 12 apagadas, 9 sin coeficiente)',
+    Object.keys(b).join() === '3,6,12' && Object.keys(m).join() === '6', JSON.stringify(u.cuotas));
+  check('4 Cada cuota = (lista × coeficiente) / cuotas, redondeado al peso, como la web: 3 × 687.300; 6 × 381.833; 12 × 210.008; Macro 6 × 324.558',
+    b[3].monto === 687300 && b[6].monto === 381833 && b[12].monto === 210008 && m[6].monto === 324558, JSON.stringify([b[3].monto, b[6].monto, b[12].monto, m[6].monto]));
+  check('4 Total = cuotas × monto, exacto', [...u.cuotas.bancarizadas, ...u.cuotas.macro].every((x) => x.total === x.cuotas * x.monto));
+  // La misma cuenta que la web (cuotasDe de precios.js), para muchos precios y cotizaciones con decimales.
+  const cots = ['1234.56', '1580', '999.99', '1499.5'];
+  let distintos = [];
+  for (const cot of cots) {
+    await db.query(`UPDATE public.configuracion SET valor = $1 WHERE clave = 'ref_blue'`, [cot]);
+    await db.query(`DELETE FROM public.stock`);
+    const precios = Array.from({ length: 25 }, (_, i) => 137 + i * 211);
+    for (const p of precios) await unidad(db, { usd: p });
+    for (const x of (await catalogo(db)).cuerpo.unidades) {
+      const baseARS = Math.round(x.precioUsd * Number(cot)), lista = Math.round(baseARS * 1.45);
+      if (x.precioContado !== Math.round(baseARS * 1) || x.precioLista !== lista) distintos.push(['base', cot, x.precioUsd]);
+      for (const [blq, cfg] of [['bancarizadas', PAGOS.otros], ['macro', PAGOS.promo]]) for (const q of x.cuotas[blq]) {
+        const coef = cfg.cuotas.find((c) => c.n === q.cuotas).coef;
+        if (q.monto !== Math.round(Math.round(lista * coef) / q.cuotas)) distintos.push([blq, cot, x.precioUsd, q.cuotas]);
+      }
+    }
+  }
+  check('4 Para 100 precios con 4 cotizaciones (con decimales), contado, lista y cada cuota son EXACTAMENTE los de la web', distintos.length === 0, JSON.stringify(distintos.slice(0, 5)));
+  const c = await condiciones(db);
+  check('4 Las condiciones traen los niveles visibles, la promo Macro con título y vigencia, y ninguna promoción de producto',
+    c.cuerpo.financiacion.bancarizadas.length === 3 && c.cuerpo.financiacion.macro.length === 1 && c.cuerpo.financiacion.tituloMacro === 'Promo Macro'
+    && c.cuerpo.financiacion.vigenciaMacro === 'Hasta el 31/12' && Array.isArray(c.cuerpo.promociones) && c.cuerpo.promociones.length === 0, JSON.stringify(c.cuerpo.financiacion));
+  // Configuraciones mal cargadas: nunca se cotiza con un error de carga.
+  const malas = [
+    ['lista_factor 0,5', { ...PAGOS, lista_factor: 0.5 }],
+    ['sin lista_factor', { ...PAGOS, lista_factor: undefined }],
+    ['Macro 3 con 0,2 PRENDIDA', { ...PAGOS, promo: { cuotas: [{ n: 3, coef: 0.2, mostrar: true }] } }],
+    ['5 cuotas', { ...PAGOS, otros: { cuotas: [{ n: 5, coef: 1, mostrar: true }] } }],
+    ['cuotas repetidas', { ...PAGOS, otros: { cuotas: [{ n: 6, coef: 1, mostrar: true }, { n: 6, coef: 1.1, mostrar: true }] } }],
+    ['coeficiente como texto', { ...PAGOS, otros: { cuotas: [{ n: 6, coef: '1', mostrar: true }] } }],
+    ['un "10" en vez de 1,10', { ...PAGOS, otros: { cuotas: [{ n: 12, coef: 10, mostrar: true }] } }],
+  ];
+  const fallos = [];
+  for (const [nombre, cfg] of malas) {
+    await db.query(`UPDATE public.configuracion SET valor = $1 WHERE clave = 'pagos_config'`, [JSON.stringify(cfg)]);
+    const r = await catalogo(db), r2 = await condiciones(db);
+    if (!(r.status === 503 && r.cuerpo.codigo === 'NO_DISPONIBLE' && r2.status === 503)) fallos.push(nombre);
+  }
+  await db.query(`UPDATE public.configuracion SET valor = 'no es json' WHERE clave = 'pagos_config'`);
+  if ((await catalogo(db)).status !== 503) fallos.push('JSON roto');
+  check('4 Financiación mal cargada (lista fuera de rango o ausente, nivel prendido fuera de rango, 5 cuotas, repetidas, texto, JSON roto): 503 NO_DISPONIBLE', fallos.length === 0, fallos.join(', '));
+}
+
+// ── 5 · C10 y C11: costos y rentabilidad estimada ─────────────────────────────
+{
+  const { db } = await base();
+  const id = await unidad(db, { usd: 1000, costo: 700 }), sinCosto = await unidad(db, { usd: 1000, costo: 0 }),
+    ajena = await unidad(db, { categoria: 'perfumeria', modelo: 'Perfume' }), herr = await unidad(db, { categoria: 'herramienta' });
+  const r0 = await rentabilidad(db, [id, sinCosto, ajena, herr]);
+  const u0 = r0.cuerpo.unidades.find((u) => u.id === id), s0 = r0.cuerpo.unidades.find((u) => u.id === sinCosto);
+  check('5 Solo las unidades que el actor puede presupuestar (ni perfumería ni herramientas se mencionan)', r0.status === 200 && r0.cuerpo.unidades.length === 2, JSON.stringify(r0.cuerpo.unidades.map((u) => u.id)));
+  check('5 Sin costos cargados, de contado: costo del producto cargado; tarjeta y financiación no corresponden; el resto FALTA (nada inventado)',
+    u0.tipo === 'estimada' && u0.moneda === 'USD' && u0.precio === 1000 && montoDe(u0, 'costo_producto').monto === 700
+    && montoDe(u0, 'comision_tarjeta').estado === 'no_corresponde' && montoDe(u0, 'costo_financiacion').estado === 'no_corresponde'
+    && ['comision_vendedor', 'comision_bancaria', 'gastos_directos'].every((k) => montoDe(u0, k).estado === 'falta' && montoDe(u0, k).monto === null)
+    && u0.completa === false && JSON.stringify(u0.faltan) === JSON.stringify(['comision_vendedor', 'comision_bancaria', 'gastos_directos']), JSON.stringify(u0));
+  check('5 Parcial: la rentabilidad se calcula con lo cargado (1000 − 700 = 300; 30 %)', u0.rentabilidad === 300 && u0.rentabilidad_pct === 30, JSON.stringify([u0.rentabilidad, u0.rentabilidad_pct]));
+  check('5 Un costo del producto sin cargar (0) es "falta", nunca cero', montoDe(s0, 'costo_producto').estado === 'falta' && s0.faltan.includes('costo_producto') && !s0.completa);
+  // Carga de conceptos (admin, desde el CRM web).
+  const F = 'franco@prueba.invalid';
+  await guardarConcepto(db, F, 'im', 'comision_vendedor', 'contado', null, 'fijo_usd', 20, '{}', 'Comisión por equipo');
+  await guardarConcepto(db, F, 'im', 'comision_bancaria', 'contado', null, 'porcentaje', 1, '{}', 'Transferencia');
+  await guardarConcepto(db, F, 'im', 'gastos_directos', 'contado', null, 'fijo_usd', 5, '{}', 'Embalaje');
+  const u1 = (await rentabilidad(db, [id])).cuerpo.unidades[0];
+  check('5 Con todo cargado, de contado: completa; 1000 − 700 − 20 − 1 % (10) − 5 = 265', u1.completa === true && u1.faltan.length === 0 && u1.rentabilidad === 265
+    && montoDe(u1, 'comision_bancaria').monto === 10, JSON.stringify(u1));
+  // Bancarizada en 6: la financiación de ese plan YA trae la comisión de la tarjeta → la comisión no se suma aparte.
+  for (const k of ['comision_vendedor', 'comision_bancaria', 'gastos_directos']) await guardarConcepto(db, F, 'im', k, 'bancarizada', null, 'fijo_usd', k === 'comision_bancaria' ? 0 : 10, '{}', '');
+  await guardarConcepto(db, F, 'im', 'costo_financiacion', 'bancarizada', 6, 'porcentaje', 10, '{comision_tarjeta}', 'Incluye la comisión de la tarjeta');
+  await guardarConcepto(db, F, 'im', 'comision_tarjeta', 'bancarizada', null, 'porcentaje', 3, '{}', 'Comisión tarjeta');
+  const u6 = (await rentabilidad(db, [id], { metodo: 'bancarizada', cuotas: 6 })).cuerpo.unidades[0];
+  // Precio del plan: 6 × 381.833 = 2.290.998 / 1580 = 1450.00
+  check('5 Bancarizada en 6: el precio es lo que paga el cliente en ese plan (6 × 381.833 / 1580 = 1450)', u6.precio === 1450 && u6.pago.metodo === 'bancarizada' && u6.pago.cuotas === 6, JSON.stringify(u6.pago) + u6.precio);
+  check('5 Un mismo cargo nunca dos veces: la comisión de la tarjeta queda "no corresponde" (incluida en la financiación) aunque tenga valor cargado',
+    montoDe(u6, 'comision_tarjeta').estado === 'no_corresponde' && montoDe(u6, 'comision_tarjeta').incluidoEn === 'costo_financiacion' && montoDe(u6, 'costo_financiacion').monto === 145
+    && u6.rentabilidad === 1450 - 700 - 10 - 0 - 145 - 10 && u6.completa === true, JSON.stringify(u6.componentes));
+  const u3 = (await rentabilidad(db, [id], { metodo: 'bancarizada', cuotas: 3 })).cuerpo.unidades[0];
+  check('5 Bancarizada en 3 (sin financiación cargada para 3): la comisión de la tarjeta SÍ se cuenta y la financiación FALTA',
+    montoDe(u3, 'comision_tarjeta').estado === 'cargado' && montoDe(u3, 'costo_financiacion').estado === 'falta' && !u3.completa, JSON.stringify(u3.componentes));
+  const pagoMalo = await rentabilidad(db, [id], { metodo: 'bancarizada', cuotas: 9 }), pagoMacro = await rentabilidad(db, [id], { metodo: 'macro', cuotas: 6 }),
+    pagoRaro = await rentabilidad(db, [id], { metodo: 'contado', cuotas: 3 }), pagoExtra = await rentabilidad(db, [id], { metodo: 'contado', descuento: 10 });
+  check('5 Un plan que no está visible (bancarizada 9), contado con cuotas o con un campo de más: PAGO_INVALIDO; Macro 6 sí',
+    [pagoMalo, pagoRaro, pagoExtra].every((x) => x.status === 400 && x.cuerpo.codigo === 'PAGO_INVALIDO') && pagoMacro.status === 200, JSON.stringify([pagoMalo.cuerpo, pagoMacro.status]));
+  const muchos = await rentabilidad(db, Array.from({ length: 51 }, () => uuid())), roto = await rentabilidad(db, ['no-es-uuid']);
+  check('5 Más de 50 unidades o un id que no es UUID: 400', muchos.status === 400 && roto.status === 400);
+  const vend = await falla(() => guardarConcepto(db, 'empleado@prueba.invalid', 'im', 'gastos_directos', 'contado', null, 'fijo_usd', 1, '{}', ''));
+  check('5 Quien no es admin comercial no carga costos (NO_AUTORIZADO)', /NO_AUTORIZADO/.test(vend || ''), vend);
+  const malos = [
+    await falla(() => guardarConcepto(db, F, 'im', 'otro_concepto', 'contado', null, 'fijo_usd', 1, '{}', '')),
+    await falla(() => guardarConcepto(db, F, 'im', 'gastos_directos', 'contado', 6, 'fijo_usd', 1, '{}', '')),
+    await falla(() => guardarConcepto(db, F, 'im', 'gastos_directos', 'contado', null, 'porcentaje', 150, '{}', '')),
+    await falla(() => guardarConcepto(db, F, 'im', 'gastos_directos', 'contado', null, 'fijo_usd', 1, '{gastos_directos}', '')),
+  ];
+  check('5 Un concepto desconocido, contado con cuotas, un porcentaje > 100 o un concepto que se incluye a sí mismo: rechazados', malos.every(Boolean), malos.join(' | '));
+  await guardarConcepto(db, F, 'im', 'gastos_directos', 'contado', null, null, null, '{}', '');
+  const hist = (await db.query(`SELECT count(*)::int n FROM public.mm_costos_conceptos_historial WHERE concepto = 'gastos_directos' AND metodo = 'contado'`)).rows[0].n;
+  const u2 = (await rentabilidad(db, [id])).cuerpo.unidades[0];
+  check('5 Dar de baja un concepto deja historial y vuelve a "falta"', hist === 2 && montoDe(u2, 'gastos_directos').estado === 'falta' && !u2.completa, `${hist}`);
+  const cat = JSON.stringify((await catalogo(db)).cuerpo);
+  check('5 El catálogo sigue sin costos ni rentabilidad', !/costo|rentab|comision/i.test(cat));
+  const otraMarca = await rentabilidad(db, [id], null, 'parfum', 'im');
+  check('5 Otra marca: MARCA_INCORRECTA', otraMarca.status === 403 && otraMarca.cuerpo.codigo === 'MARCA_INCORRECTA');
+}
+
+// ── 6 · Entrada y permisos ────────────────────────────────────────────────────
+{
+  const { db } = await base();
+  const mal = await falla(() => comoAnon(db, () => db.query(`SELECT public.mm_catalogo('otro-secreto', $1::jsonb, 'im')`, [actor('lautaro')])));
+  const desconocido = await falla(() => comoAnon(db, () => db.query(`SELECT public.mm_catalogo($1, '{"mm_usuario_id":"U-9999999999999999"}'::jsonb, 'im')`, [SECRETO_MM])));
+  check('6 Secreto equivocado o actor desconocido: rechazado', mal !== null && /ACTOR_DESCONOCIDO/.test(desconocido || ''), `${mal} | ${desconocido}`);
+  const web = await falla(() => comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.mm_catalogo($1, $2::jsonb, 'im')`, [SECRETO_MM, actor('franco')])));
+  const tabla = await falla(() => comoAnon(db, () => db.query(`SELECT * FROM public.mm_costos_conceptos`)));
+  check('6 El CRM web no ejecuta las lecturas de Mood Manager y nadie lee las tablas de costos directamente', /permission denied/.test(web || '') && /permission denied/.test(tabla || ''), `${web} | ${tabla}`);
+  await db.query(`UPDATE public.comercial_usuarios SET activo = false, actualizado_por = 'p' WHERE mm_usuario_id = 'U-1000000000000003'`);
+  const baja = await falla(() => catalogo(db));
+  check('6 Un vendedor dado de baja no lee nada (NO_AUTORIZADO)', /NO_AUTORIZADO/.test(baja || ''), baja);
+}
+
+// ── 7 · Por la entrada real (api/_mm.js) con una imitación de PostgREST ───────
+{
+  const { db } = await base();
+  const id = await unidad(db, { usd: 1000, costo: 700 }), id2 = await unidad(db, { usd: 850, costo: 600, modelo: 'iPhone 14', nombre: 'iPhone 14 128GB' });
+  const pgrst = await levantarPostgrest(db);
+  process.env.MM_ENTORNO = 'pruebas';
+  process.env.MM_KEY_PRUEBAS = 'clave-de-mood-manager-PRUEBAS-comercial-0001';
+  process.env.MM_RPC_SECRET = SECRETO_MM;
+  process.env.SUPABASE_URL = pgrst.url;
+  process.env.SUPABASE_ANON_KEY = 'anon-de-prueba';
+  const require = createRequire(import.meta.url);
+  const mm = require(path.join(AQUI, '../../api/_mm.js'));
+  const log = console.log; console.log = (...a) => { if (!String(a[0]).startsWith('mm:')) log(...a); };
+  let ip = 0;
+  const pedir = async (ruta, query = {}, quien = ACTORES.lautaro.mm) => {
+    const res = { code: 0, headers: {}, body: null, status(c) { this.code = c; return this; }, setHeader(k, v) { this.headers[k.toLowerCase()] = v; }, json(b) { this.body = b; } };
+    await mm({ method: 'GET', headers: { 'x-mm-key': process.env.MM_KEY_PRUEBAS, 'x-mm-actor': quien, 'x-forwarded-for': `10.8.0.${++ip % 250}` }, query: { ...query, ruta } }, res);
+    return res;
+  };
+  try {
+    const c = await pedir('condiciones', { negocio: 'im' });
+    check('7 GET condiciones por la entrada real: cotización con fecha y financiación', c.code === 200 && c.body.cotizacion.valor === 1580 && c.body.financiacion.bancarizadas.length === 3, JSON.stringify(c.body));
+    const k = await pedir('catalogo', { negocio: 'im' });
+    check('7 GET catalogo por la entrada real: las 2 unidades con precios de la base y sin costos', k.code === 200 && k.body.unidades.length === 2 && !/costo/i.test(JSON.stringify(k.body)), JSON.stringify(k.body).slice(0, 300));
+    const r = await pedir('rentabilidad', { negocio: 'im', unidades: `${id},${id2.toUpperCase()}`, metodo: 'bancarizada', cuotas: '6' });
+    check('7 GET rentabilidad por la entrada real (unidades separadas por coma, plan bancarizada 6): una fila por unidad, estimada',
+      r.code === 200 && r.body.unidades.length === 2 && r.body.unidades.every((u) => u.tipo === 'estimada' && u.pago.cuotas === 6), JSON.stringify(r.body).slice(0, 300));
+    const sinUnidades = await pedir('rentabilidad', { negocio: 'im' }), roto = await pedir('rentabilidad', { negocio: 'im', unidades: 'x' }),
+      pagoMalo = await pedir('rentabilidad', { negocio: 'im', unidades: id, metodo: 'cripto' }), cuotasMal = await pedir('rentabilidad', { negocio: 'im', unidades: id, metodo: 'bancarizada', cuotas: '6.5' }),
+      planOculto = await pedir('rentabilidad', { negocio: 'im', unidades: id, metodo: 'bancarizada', cuotas: '9' });
+
+    check('7 Sin unidades o con un id roto: 400 DATOS_INVALIDOS; un método o unas cuotas imposibles: 400 PAGO_INVALIDO; un plan oculto lo rechaza la base (400 PAGO_INVALIDO)',
+      sinUnidades.code === 400 && sinUnidades.body.codigo === 'DATOS_INVALIDOS' && roto.code === 400 && pagoMalo.code === 400 && pagoMalo.body.codigo === 'PAGO_INVALIDO'
+      && cuotasMal.body.codigo === 'PAGO_INVALIDO' && planOculto.code === 400 && planOculto.body.codigo === 'PAGO_INVALIDO', JSON.stringify([sinUnidades.body, pagoMalo.body, planOculto.body]));
+    const otra = await pedir('catalogo', { negocio: 'im' }, ACTORES.parfum.mm);
+    check('7 Una vendedora de otra marca: 403 MARCA_INCORRECTA (lo decide la base)', otra.code === 403 && otra.body.codigo === 'MARCA_INCORRECTA', JSON.stringify(otra.body));
+
+  } finally { console.log = log; await pgrst.cerrar(); }
+}
+
+console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`);
+process.exit(fail ? 1 : 0);

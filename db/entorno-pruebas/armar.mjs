@@ -192,7 +192,7 @@ const SQL_PERMISOS = `
     FROM todos t LEFT JOIN pg_roles r ON r.oid = t.grantee
    WHERE t.grantee = 0 OR r.rolname = ANY($1::text[])`;
 
-// Permisos que uno de esos roles le dio a OTRO rol (con su WITH GRANT OPTION): REVOKE ... CASCADE también los borraría y la
+// Permisos que uno de esos roles le dio a OTRO rol (con su WITH GRANT OPTION): revocar los dejaría colgando y la
 // comparación no los mira. Si hay alguno, se frena antes de tocar nada (revisión de Codex, vuelta 3).
 const SQL_DEPENDIENTES = `
   WITH o AS (${SQL_OBJETOS_BASE}),
@@ -222,7 +222,9 @@ export async function igualarPermisos(real, prueba) {
   const dep = (await prueba.query(SQL_DEPENDIENTES, [ROLES_PERMISOS])).rows;
   if (dep.length) throw new Error(`hay permisos que ${dep[0].da} le dio a ${dep[0].recibe} (${dep.slice(0, 5).map((x) => x.nombre).join(', ')}): copiar los permisos los borraría. No se tocó nada; avisale a Claude`);
   // REVOKE ALL sobre una tabla también saca los permisos de sus columnas (PostgreSQL): se arranca de cero y se pone lo de la real.
-  for (const o of p.objetos.values()) await prueba.query(`REVOKE ALL ON ${o.tipo} ${o.nombre} FROM PUBLIC${roles.length ? ', ' + roles.join(', ') : ''} CASCADE`);
+  // RESTRICT (nunca CASCADE): si entre la consulta de arriba y acá apareciera un permiso que depende de estos, PostgreSQL da
+  // error y la transacción entera se deshace; no se borra nada de nadie más (revisión de Codex, vuelta 4).
+  for (const o of p.objetos.values()) await prueba.query(`REVOKE ALL ON ${o.tipo} ${o.nombre} FROM PUBLIC${roles.length ? ', ' + roles.join(', ') : ''} RESTRICT`);
   for (const x of r.permisos.values()) {
     const a = x.rol === 'PUBLIC' ? 'PUBLIC' : pg.escapeIdentifier(x.rol);
     const cols = x.columna ? ` (${pg.escapeIdentifier(x.columna)})` : '';

@@ -686,7 +686,9 @@ BEGIN
   UPDATE public.mm_presupuestos SET envio = v_envio, pudo_llegar = pudo_llegar OR p_desenlace IN ('enviado', 'incierto'), actualizado_en = now()
    WHERE id = p.id RETURNING * INTO p;
   SELECT * INTO a FROM public.comercial_usuarios WHERE id = i.actor_id;
-  r := jsonb_build_object('status', 200, 'cuerpo', jsonb_build_object('ok', true, 'envio', jsonb_build_object('estado', v_envio), 'presupuesto', public.mm__presupuesto_interno(p)));
+  -- La referencia de Meta que quedó (si salió): el servidor la usa tal cual para la Bandeja (revisión de Codex del entorno).
+  r := jsonb_build_object('status', 200, 'cuerpo', jsonb_build_object('ok', true, 'envio', jsonb_build_object('estado', v_envio,
+    'mensajeRef', CASE WHEN p_desenlace = 'enviado' THEN left(p_ref, 200) END), 'presupuesto', public.mm__presupuesto_interno(p)));
   IF EXISTS (SELECT 1 FROM public.mm_operaciones WHERE actor_id = a.id AND operacion_id = i.operacion_id AND estado = 'en_curso') THEN
     r := public.mm__operacion_terminar(a, i.operacion_id, r, 'presupuesto', p.id::TEXT, p.conversacion_ref);
   END IF;
@@ -859,7 +861,8 @@ BEGIN
     IF NOT v_ve THEN RETURN public.mm__error(403, 'NO_AUTORIZADO', 'Tu usuario ya no puede ver este presupuesto.', NULL,
                                              jsonb_build_object('anotado', d.anotado_en IS NOT NULL OR i.estado <> 'reclamado')); END IF;
     RETURN public.mm__error(409, 'YA_ANOTADO', 'Ese envío ya tiene resultado.', NULL,
-      jsonb_build_object('envio', jsonb_build_object('estado', CASE i.estado WHEN 'no_salio' THEN 'fallido' ELSE i.estado END), 'presupuesto', public.mm__presupuesto_interno(p)));
+      jsonb_build_object('envio', jsonb_build_object('estado', CASE i.estado WHEN 'no_salio' THEN 'fallido' ELSE i.estado END,
+        'mensajeRef', CASE WHEN i.estado = 'enviado' THEN i.mensaje_ref END), 'presupuesto', public.mm__presupuesto_interno(p)));
   END IF;
   UPDATE public.mm_despachos SET anotado_en = now() WHERE id = d.id;
   r := public.mm__envio_cerrar(p, i, p_resultado, p_mensaje_ref, p_error);

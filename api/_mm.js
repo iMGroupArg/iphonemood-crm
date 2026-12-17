@@ -121,6 +121,12 @@ const RUTAS = [
     metodo: 'POST', patron: /^despachos\/([^/]+)\/resultado$/, fn: 'mm_presupuesto_marcar_envio', escritura: true, deOperacion: false, nombre: 'despachos/:id/resultado',
     args: (m, b) => ({ p_despacho_id: despachoDe(m[1]), p_token: tokenDe(b), p_resultado: texto(b && b.resultado), p_mensaje_ref: texto(b && b.mensajeRef), p_error: texto(b && b.error) }),
   },
+  {
+    // Aceptación tardía (D3): un envío INCIERTO que Meta sí aceptó (respuesta tardía o eco de Instagram) pasa a enviado, sin
+    // mandar nada. Con el token del permiso, en nombre de quien lo mandó. El motivo del resultado va en `error` (un código).
+    metodo: 'POST', patron: /^despachos\/([^/]+)\/reconciliar$/, fn: 'mm_presupuesto_reconciliar_envio', escritura: true, deOperacion: false, nombre: 'despachos/:id/reconciliar',
+    args: (m, b) => ({ p_despacho_id: despachoDe(m[1]), p_token: tokenDe(b), p_mensaje_ref: texto(b && b.mensajeRef), p_evidencia: texto(b && b.evidencia) }),
+  },
   // La recuperación periódica (envíos colgados y borradores vencidos). La pide el servidor de Mood Manager, sin actor.
   { metodo: 'POST', patron: /^envios\/recuperar$/, fn: 'mm_envios_recuperar', escritura: true, deOperacion: false, sinActor: true, nombre: 'envios/recuperar', args: () => ({}) },
 ];

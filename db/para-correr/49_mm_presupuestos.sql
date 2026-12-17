@@ -261,6 +261,10 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
   SELECT jsonb_build_object(
     'id', p.id, 'numero', p.numero::TEXT, 'estado', public.mm__presupuesto_estado(p),
     'envio', p.envio, 'pudoLlegar', p.pudo_llegar, 'intento', p.intento,
+    -- Por qué el último intento terminó como terminó (0.3.0, §7 del entorno aislado): solo un CÓDIGO de la lista (nunca texto
+    -- libre), que la app traduce. Ej.: ventana_cerrada, rechazado_por_meta, sin_respuesta, sin_anotacion, respuesta_tardia.
+    'envioMotivo', (SELECT CASE WHEN i.error ~ '^[a-z][a-z0-9_]{1,39}$' THEN i.error END FROM public.mm_envio_intentos i
+                     WHERE i.presupuesto_id = p.id AND i.intento = p.intento AND i.estado <> 'reclamado'),
     'token', CASE WHEN public.mm__presupuesto_estado(p) = 'vigente' OR p.envio = 'enviado' THEN p.token END,
     'conversacionRef', p.conversacion_ref, 'canal', p.canal,
     'vendedor', (SELECT nombre FROM public.comercial_usuarios WHERE id = p.vendedor_id),
@@ -698,11 +702,11 @@ BEGIN
   SELECT * INTO d FROM public.mm_despachos WHERE presupuesto_id = p.id AND intento = i.intento FOR UPDATE;
   IF d.consumido_en IS NULL AND d.anulado_en IS NULL AND d.vence_en <= now() THEN
     UPDATE public.mm_despachos SET anulado_en = now() WHERE id = d.id;
-    PERFORM public.mm__envio_cerrar(p, i, 'no_salio', NULL, 'permiso vencido sin consumir');
+    PERFORM public.mm__envio_cerrar(p, i, 'no_salio', NULL, 'permiso_vencido');
     v_n := 1;
   ELSIF d.consumido_en IS NOT NULL AND d.anotado_en IS NULL AND d.consumido_en + public.mm__envio_plazo('incierto') <= now() THEN
     UPDATE public.mm_despachos SET anotado_en = now() WHERE id = d.id;
-    PERFORM public.mm__envio_cerrar(p, i, 'incierto', NULL, 'sin anotación después de consumir el permiso');
+    PERFORM public.mm__envio_cerrar(p, i, 'incierto', NULL, 'sin_anotacion');
     v_n := 1;
   END IF;
   RETURN v_n;
@@ -832,7 +836,8 @@ DECLARE u public.comercial_usuarios; d public.mm_despachos; i public.mm_envio_in
 BEGIN
   PERFORM public.mm__entrada(p_secreto, true);
   u := public.mm__actor(p_actor, true);
-  IF p_resultado IS NULL OR p_resultado NOT IN ('enviado', 'fallido', 'incierto') OR (p_resultado = 'enviado' AND COALESCE(btrim(p_mensaje_ref), '') = '') THEN
+  IF p_resultado IS NULL OR p_resultado NOT IN ('enviado', 'fallido', 'incierto') OR (p_resultado = 'enviado' AND COALESCE(btrim(p_mensaje_ref), '') = '')
+     OR (p_error IS NOT NULL AND p_error !~ '^[a-z][a-z0-9_]{1,39}$') THEN   -- el motivo es un código, nunca texto libre
     RETURN public.mm__error(400, 'DATOS_INVALIDOS', 'Resultado de envío mal formado.');
   END IF;
   SELECT * INTO d FROM public.mm_despachos WHERE id = p_despacho_id;
@@ -857,6 +862,47 @@ BEGIN
   -- no se le devuelve el presupuesto.
   IF NOT v_ve THEN RETURN public.mm__error(403, 'NO_AUTORIZADO', 'El resultado quedó anotado, pero tu usuario ya no puede ver este presupuesto.', NULL, jsonb_build_object('anotado', true)); END IF;
   RETURN r;
+END $$;
+
+-- Aceptación tardía (observación D3 de Codex): un envío que quedó INCIERTO y después se supo que Meta lo aceptó (la respuesta
+-- llegó tarde, o Instagram mandó el eco con el link de este presupuesto) pasa a ENVIADO sin mandar nada otra vez. Solo desde
+-- incierto: un fallido (seguro que no salió) nunca cambia, y un enviado con otra referencia es un conflicto. Lo pide el servidor
+-- que despachó, con el token del permiso (prueba de que es ese intento) y en nombre de quien lo mandó. Repetirlo da lo mismo.
+-- Si después hubo un reenvío, el intento viejo queda enviado pero el estado del presupuesto es el del último intento.
+CREATE OR REPLACE FUNCTION public.mm_presupuesto_reconciliar_envio(p_secreto TEXT, p_actor JSONB, p_despacho_id UUID, p_token TEXT,
+    p_mensaje_ref TEXT, p_evidencia TEXT) RETURNS JSONB
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE u public.comercial_usuarios; d public.mm_despachos; i public.mm_envio_intentos; p public.mm_presupuestos;
+        v_ref TEXT := btrim(COALESCE(p_mensaje_ref, ''));
+BEGIN
+  PERFORM public.mm__entrada(p_secreto, true);
+  u := public.mm__actor(p_actor, true);
+  IF v_ref = '' OR length(v_ref) > 200 OR p_evidencia IS NULL OR p_evidencia NOT IN ('respuesta_tardia', 'eco_instagram') THEN
+    RETURN public.mm__error(400, 'DATOS_INVALIDOS', 'Reconciliación mal formada.');
+  END IF;
+  SELECT * INTO d FROM public.mm_despachos WHERE id = p_despacho_id;
+  IF NOT FOUND OR p_token IS NULL OR encode(extensions.digest(p_token, 'sha256'), 'hex') <> d.token_sha256 THEN
+    RETURN public.mm__error(409, 'DESPACHO_INVALIDO', 'Ese permiso de envío no existe.');
+  END IF;
+  SELECT * INTO i FROM public.mm_envio_intentos WHERE presupuesto_id = d.presupuesto_id AND intento = d.intento;
+  IF i.actor_id <> u.id THEN RETURN public.mm__error(409, 'DESPACHO_INVALIDO', 'Ese permiso de envío no existe.'); END IF;
+  -- Mismo orden que marcar: presupuesto, después el intento.
+  SELECT * INTO p FROM public.mm_presupuestos WHERE id = d.presupuesto_id FOR UPDATE;
+  SELECT * INTO i FROM public.mm_envio_intentos WHERE presupuesto_id = d.presupuesto_id AND intento = d.intento FOR UPDATE;
+  IF i.estado = 'enviado' AND i.mensaje_ref = v_ref THEN
+    NULL;   -- ya reconciliado (o anotado enviado con esa misma referencia): lo mismo
+  ELSIF i.estado <> 'incierto' THEN
+    RETURN public.mm__error(409, 'NO_RECONCILIABLE', 'Solo un envío incierto puede pasar a enviado.', NULL,
+      jsonb_build_object('envio', jsonb_build_object('estado', CASE i.estado WHEN 'no_salio' THEN 'fallido' ELSE i.estado END)));
+  ELSE
+    UPDATE public.mm_envio_intentos SET estado = 'enviado', mensaje_ref = v_ref, error = p_evidencia
+     WHERE presupuesto_id = i.presupuesto_id AND intento = i.intento;
+    IF p.intento = i.intento AND p.envio = 'incierto' THEN
+      UPDATE public.mm_presupuestos SET envio = 'enviado', actualizado_en = now() WHERE id = p.id RETURNING * INTO p;
+    END IF;
+  END IF;
+  RETURN jsonb_build_object('status', 200, 'cuerpo', jsonb_build_object('ok', true, 'envio', jsonb_build_object('estado', p.envio),
+    'presupuesto', public.mm__presupuesto_interno(p)));
 END $$;
 
 -- Recuperación general (la llama el servidor de Mood Manager cada minuto): despachos colgados y borradores vencidos (sus
@@ -1021,6 +1067,7 @@ REVOKE ALL ON FUNCTION public.mm_presupuesto_preparar_envio(TEXT, JSONB, UUID, T
 REVOKE ALL ON FUNCTION public.mm_presupuesto_consumir_despacho(TEXT, JSONB, UUID, TEXT)       FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm_presupuesto_marcar_envio(TEXT, JSONB, UUID, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm_envios_recuperar(TEXT)                                       FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.mm_presupuesto_reconciliar_envio(TEXT, JSONB, UUID, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__presupuestos_al_cambiar_canje(UUID, INTEGER, TEXT)          FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__presupuesto_de_version_vencido(UUID, INTEGER)               FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mm__presupuesto_de_version_bloquear(UUID, INTEGER)              FROM PUBLIC, anon, authenticated;
@@ -1034,6 +1081,7 @@ GRANT EXECUTE ON FUNCTION public.mm_presupuesto_preparar_envio(TEXT, JSONB, UUID
 GRANT EXECUTE ON FUNCTION public.mm_presupuesto_consumir_despacho(TEXT, JSONB, UUID, TEXT)       TO anon;
 GRANT EXECUTE ON FUNCTION public.mm_presupuesto_marcar_envio(TEXT, JSONB, UUID, TEXT, TEXT, TEXT, TEXT) TO anon;
 GRANT EXECUTE ON FUNCTION public.mm_envios_recuperar(TEXT)                                       TO anon;
+GRANT EXECUTE ON FUNCTION public.mm_presupuesto_reconciliar_envio(TEXT, JSONB, UUID, TEXT, TEXT, TEXT) TO anon;
 GRANT EXECUTE ON FUNCTION public.mm_presupuesto_por_token(TEXT)                                  TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.stock_precios_historial_listar(UUID)                            TO authenticated;
 
@@ -1070,11 +1118,12 @@ SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
                           WHERE has_table_privilege(r, t, 'SELECT') OR has_table_privilege(r, t, 'INSERT') OR has_table_privilege(r, t, 'UPDATE') OR has_table_privilege(r, t, 'DELETE')) AS ok
   UNION ALL SELECT '49.2', 'El historial de precios del stock está prendido',
          EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.stock'::regclass AND tgname = 'stock_precio_historial_tg' AND tgenabled IN ('O', 'A'))
-  UNION ALL SELECT '49.3', 'Las 8 entradas de Mood Manager las ejecuta solo anon; la página pública anon y authenticated; los ayudantes nadie',
+  UNION ALL SELECT '49.3', 'Las 9 entradas de Mood Manager las ejecuta solo anon; la página pública anon y authenticated; los ayudantes nadie',
          NOT EXISTS (SELECT 1 FROM unnest(ARRAY['public.mm_presupuesto_simular(text, jsonb, text, jsonb)', 'public.mm_presupuesto_crear(text, jsonb, uuid, text, jsonb)',
                        'public.mm_presupuesto_leer(text, jsonb, text, uuid)', 'public.mm_presupuestos_listar(text, jsonb, text, text, text, timestamptz, timestamptz, timestamptz, uuid)',
                        'public.mm_presupuesto_preparar_envio(text, jsonb, uuid, text, uuid, jsonb)', 'public.mm_presupuesto_consumir_despacho(text, jsonb, uuid, text)',
-                       'public.mm_presupuesto_marcar_envio(text, jsonb, uuid, text, text, text, text)', 'public.mm_envios_recuperar(text)']) f
+                       'public.mm_presupuesto_marcar_envio(text, jsonb, uuid, text, text, text, text)', 'public.mm_envios_recuperar(text)',
+                       'public.mm_presupuesto_reconciliar_envio(text, jsonb, uuid, text, text, text)']) f
                       WHERE NOT has_function_privilege('anon', f::regprocedure, 'EXECUTE') OR has_function_privilege('authenticated', f::regprocedure, 'EXECUTE')
                          OR EXISTS (SELECT 1 FROM pg_proc p, aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a WHERE p.oid = f::regprocedure AND a.grantee = 0))
          AND has_function_privilege('anon', 'public.mm_presupuesto_por_token(text)', 'EXECUTE')

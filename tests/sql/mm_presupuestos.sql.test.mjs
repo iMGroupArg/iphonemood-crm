@@ -797,5 +797,82 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
     JSON.stringify([PA?.numero, mio?.usadoEn]));
 }
 
+
+// ── 13 · Envío real (entorno aislado §7): el motivo de cada resultado y la aceptación tardía, sin mandar otra vez ──
+{
+  const ctx = await base();
+  const { db } = ctx;
+  const n1 = await equipo(ctx);
+  const marcarCon = (d, resultado, mref, error, quien = 'lautaro') =>
+    rpcAnon(db, `SELECT public.mm_presupuesto_marcar_envio($1, $2::jsonb, $3::uuid, $4, $5, $6, $7) AS r`, [SECRETO_MM, actor(quien), d.id, d.token, resultado, mref, error]);
+  const reconc = (d, mref, evidencia = 'respuesta_tardia', quien = 'lautaro', token = d.token) =>
+    rpcAnon(db, `SELECT public.mm_presupuesto_reconciliar_envio($1, $2::jsonb, $3::uuid, $4, $5, $6) AS r`, [SECRETO_MM, actor(quien), d.id, token, mref, evidencia]);
+  const nuevo = async (chat) => {
+    const p = (await presupuesto(ctx, { conversacion: conv(chat), unidades: [n1], canjes: [], pago: null })).p;
+    const pr = await preparar(ctx, p.id); await consumir(ctx, pr.cuerpo.despacho);
+    return { p, d: pr.cuerpo.despacho };
+  };
+  // El motivo: un código, nunca texto libre; la app lo lee en envioMotivo.
+  const A = await nuevo(31);
+  const libre = await marcarCon(A.d, 'fallido', null, 'El cliente Juan no escribió');
+  check('13 Un motivo en texto libre se rechaza (400): solo códigos, nunca datos', libre.status === 400 && (await leer(ctx, A.p.id)).cuerpo.presupuesto.envio === 'reclamado', JSON.stringify(libre));
+  const fv = await marcarCon(A.d, 'fallido', null, 'ventana_cerrada');
+  check('13 Fallido por la ventana de 24 h: envioMotivo = ventana_cerrada (en la respuesta y al leerlo)', fv.cuerpo.presupuesto.envioMotivo === 'ventana_cerrada'
+    && (await leer(ctx, A.p.id)).cuerpo.presupuesto.envioMotivo === 'ventana_cerrada', JSON.stringify(fv));
+  const B = await nuevo(32);
+  const inc = await marcarCon(B.d, 'incierto', null, 'sin_respuesta');
+  check('13 Incierto por tiempo agotado: envioMotivo = sin_respuesta', inc.cuerpo.presupuesto.envio === 'incierto' && inc.cuerpo.presupuesto.envioMotivo === 'sin_respuesta', JSON.stringify(inc));
+  const C = await nuevo(33);
+  const ok1 = await marcarCon(C.d, 'enviado', 'wamid.c', null);
+  check('13 Enviado sin motivo: envioMotivo null', ok1.cuerpo.presupuesto.envio === 'enviado' && ok1.cuerpo.presupuesto.envioMotivo === null, JSON.stringify(ok1.cuerpo.presupuesto));
+  // La recuperación también deja un código.
+  const D = await nuevo(34);
+  await db.query(`UPDATE public.mm_despachos SET consumido_en = now() - interval '11 minutes' WHERE id = $1`, [D.d.id]);
+  await recuperar(ctx);
+  check('13 Recuperado sin anotar: incierto con envioMotivo = sin_anotacion', (await leer(ctx, D.p.id)).cuerpo.presupuesto.envioMotivo === 'sin_anotacion');
+  const pE = (await presupuesto(ctx, { conversacion: conv(35), unidades: [n1], canjes: [], pago: null })).p;
+  const prE = await preparar(ctx, pE.id);
+  await db.query(`UPDATE public.mm_despachos SET vence_en = now() - interval '1 second' WHERE id = $1`, [prE.cuerpo.despacho.id]);
+  await recuperar(ctx);
+  check('13 Permiso vencido sin usar: fallido con envioMotivo = permiso_vencido', (await leer(ctx, pE.id)).cuerpo.presupuesto.envioMotivo === 'permiso_vencido');
+
+  // Aceptación tardía: incierto → enviado, sin otro intento ni otro mensaje.
+  const intentos = async (id) => (await db.query(`SELECT count(*)::int n FROM public.mm_envio_intentos WHERE presupuesto_id = $1`, [id])).rows[0].n;
+  const malTok = await reconc(B.d, 'wamid.tarde', 'respuesta_tardia', 'lautaro', 'f'.repeat(64));
+  const ajeno = await reconc(B.d, 'wamid.tarde', 'respuesta_tardia', 'angel');
+  const malEv = await reconc(B.d, 'wamid.tarde', 'me_parece');
+  const sinRef = await reconc(B.d, '  ');
+  check('13 Reconciliar con otro token, desde otro usuario, con otra evidencia o sin referencia: no cambia nada',
+    codigo(malTok) === 'DESPACHO_INVALIDO' && codigo(ajeno) === 'DESPACHO_INVALIDO' && malEv.status === 400 && sinRef.status === 400
+    && (await leer(ctx, B.p.id)).cuerpo.presupuesto.envio === 'incierto', JSON.stringify([malTok, ajeno, malEv, sinRef]));
+  const rc = await reconc(B.d, 'wamid.tarde');
+  const lB = (await leer(ctx, B.p.id)).cuerpo.presupuesto;
+  check('13 Incierto que Meta aceptó tarde: queda ENVIADO (respuesta_tardia), con su referencia, sin otro intento', rc.status === 200 && rc.cuerpo.envio.estado === 'enviado'
+    && lB.envio === 'enviado' && lB.envioMotivo === 'respuesta_tardia' && lB.pudoLlegar === true && await intentos(B.p.id) === 1
+    && (await db.query(`SELECT mensaje_ref FROM public.mm_envio_intentos WHERE presupuesto_id = $1`, [B.p.id])).rows[0].mensaje_ref === 'wamid.tarde', JSON.stringify([rc, lB]));
+  const rc2 = await reconc(B.d, 'wamid.tarde');
+  const rcOtra = await reconc(B.d, 'wamid.otra');
+  check('13 Repetirlo da lo mismo; con otra referencia, NO_RECONCILIABLE', rc2.status === 200 && rc2.cuerpo.envio.estado === 'enviado' && codigo(rcOtra) === 'NO_RECONCILIABLE', JSON.stringify([rc2, rcOtra]));
+  const rcF = await reconc(A.d, 'wamid.x');
+  check('13 Un FALLIDO (seguro que no salió) nunca pasa a enviado: NO_RECONCILIABLE', codigo(rcF) === 'NO_RECONCILIABLE' && (await leer(ctx, A.p.id)).cuerpo.presupuesto.envio === 'fallido', JSON.stringify(rcF));
+  const rcIg = await reconc(D.d, 'mid.eco', 'eco_instagram');
+  check('13 El eco de Instagram con el link también reconcilia (eco_instagram)', rcIg.status === 200 && (await leer(ctx, D.p.id)).cuerpo.presupuesto.envioMotivo === 'eco_instagram', JSON.stringify(rcIg));
+  // Incierto, reenvío a propósito, y DESPUÉS se confirma el viejo: el intento viejo queda enviado, el estado es el del último.
+  const F = await nuevo(36);
+  await marcarCon(F.d, 'incierto', null, 'sin_respuesta');
+  await db.query(`UPDATE public.mm_despachos SET consumido_en = now() - interval '2 minutes' WHERE id = $1`, [F.d.id]);
+  const reF = await preparar(ctx, F.p.id, { reenviar: true, intentoBase: 1 });
+  await consumir(ctx, reF.cuerpo.despacho);
+  await marcarCon(reF.cuerpo.despacho, 'fallido', null, 'rechazado_por_meta');
+  const rcViejo = await reconc(F.d, 'wamid.viejo');
+  const lF = (await leer(ctx, F.p.id)).cuerpo.presupuesto;
+  check('13 Se confirma un intento viejo después de un reenvío: ese intento queda enviado, el presupuesto sigue con el último (fallido) y pudo llegar',
+    rcViejo.status === 200 && lF.envio === 'fallido' && lF.intento === 2 && lF.envioMotivo === 'rechazado_por_meta' && lF.pudoLlegar === true
+    && (await db.query(`SELECT estado FROM public.mm_envio_intentos WHERE presupuesto_id = $1 AND intento = 1`, [F.p.id])).rows[0].estado === 'enviado', JSON.stringify(lF));
+  const priv = await db.query(`SELECT has_function_privilege('anon', 'public.mm_presupuesto_reconciliar_envio(text, jsonb, uuid, text, text, text)', 'EXECUTE') a,
+                                      has_function_privilege('authenticated', 'public.mm_presupuesto_reconciliar_envio(text, jsonb, uuid, text, text, text)', 'EXECUTE') b`);
+  check('13 Reconciliar: solo anon (con el secreto), nunca authenticated', priv.rows[0].a === true && priv.rows[0].b === false);
+}
+
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}\n`);
 process.exit(fail ? 1 : 0);

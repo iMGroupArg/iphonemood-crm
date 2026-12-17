@@ -16,10 +16,16 @@ function entorno() {
   return String(process.env.MM_ENTORNO || '').trim().toLowerCase();
 }
 
-/** true si este proyecto NO es el de producción (MM_ENTORNO cargado y distinto de "produccion"). */
+// Aunque falte MM_ENTORNO: Vercel le da a cada función la dirección de su proyecto (VERCEL_PROJECT_PRODUCTION_URL, VERCEL_URL).
+// La del proyecto de pruebas empieza con iphonemood-crm-pruebas: eso solo ya lo hace pruebas (olvidarse la variable no abre la real).
+const DIRECCION_PRUEBAS = /^(https?:\/\/)?iphonemood-crm-pruebas(-[a-z0-9-]+)?\.vercel\.app\/?$/i;
+
+/** true si este proyecto NO es el de producción: MM_ENTORNO distinto de "produccion", o el proyecto de Vercel de pruebas. */
 function esPruebas() {
   const e = entorno();
-  return e !== '' && e !== 'produccion';
+  if (e !== '' && e !== 'produccion') return true;
+  return [process.env.VERCEL_PROJECT_PRODUCTION_URL, process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL]
+    .some((d) => DIRECCION_PRUEBAS.test(String(d || '').trim()));
 }
 
 /** Una base de Supabase que no es la real: https://<ref de 20 letras>.supabase.co, sin nada más. */

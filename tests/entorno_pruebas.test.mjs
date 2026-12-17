@@ -69,7 +69,7 @@ for (const [n, resp] of malas) {
 
 // ── api/_entorno.js y los módulos que caían a la base real ─────────────────────────────────────────────────────────────
 function cargarLimpio(env) {
-  for (const k of ['MM_ENTORNO', 'SUPABASE_URL', 'SUPABASE_ANON_KEY']) delete process.env[k];
+  for (const k of ['MM_ENTORNO', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VERCEL_PROJECT_PRODUCTION_URL', 'VERCEL_URL', 'VERCEL_BRANCH_URL']) delete process.env[k];
   Object.assign(process.env, env);
   for (const k of Object.keys(require.cache)) if (k.includes(`${'api'}`)) delete require.cache[k];
 }
@@ -85,6 +85,14 @@ let r = respuesta(); ent.config({ method: 'GET' }, r);
 check('sin MM_ENTORNO: /api/catalogo?_f=config da 404', r.code === 404);
 check('sin MM_ENTORNO: _catalogo.js carga con la base real de respaldo (como siempre)', require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === REAL);
 
+for (const [n, env] of [['VERCEL_PROJECT_PRODUCTION_URL', { VERCEL_PROJECT_PRODUCTION_URL: 'iphonemood-crm-pruebas.vercel.app' }],
+  ['VERCEL_URL', { VERCEL_URL: 'iphonemood-crm-pruebas-abc123-imgroup.vercel.app' }],
+  ['VERCEL_URL aunque MM_ENTORNO diga produccion', { MM_ENTORNO: 'produccion', VERCEL_URL: 'iphonemood-crm-pruebas-abc123-imgroup.vercel.app' }]]) {
+  cargarLimpio(env);
+  check(`proyecto de pruebas sin MM_ENTORNO (${n}): igual es pruebas y sin SUPABASE_URL queda SIN base`, require(RAIZ + 'api/_entorno.js').esPruebas() && require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === '');
+}
+cargarLimpio({ VERCEL_PROJECT_PRODUCTION_URL: 'iphonemood-crm.vercel.app', VERCEL_URL: 'iphonemood-crm-git-x-imgroup.vercel.app' });
+check('el proyecto real en Vercel (iphonemood-crm…): no es pruebas', require(RAIZ + 'api/_entorno.js').esPruebas() === false && require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === REAL);
 cargarLimpio({ MM_ENTORNO: 'produccion' });
 ent = require(RAIZ + 'api/_entorno.js'); r = respuesta(); ent.config({ method: 'GET' }, r);
 check('MM_ENTORNO=produccion: no es pruebas; _f=config da 404', ent.esPruebas() === false && r.code === 404);

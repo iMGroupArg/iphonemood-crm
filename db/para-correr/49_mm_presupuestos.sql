@@ -263,7 +263,9 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
     'envio', p.envio, 'pudoLlegar', p.pudo_llegar, 'intento', p.intento,
     -- Por qué el último intento terminó como terminó (0.3.0, §7 del entorno aislado): solo un CÓDIGO de la lista (nunca texto
     -- libre), que la app traduce. Ej.: ventana_cerrada, rechazado_por_meta, sin_respuesta, sin_anotacion, respuesta_tardia.
-    'envioMotivo', (SELECT CASE WHEN i.error ~ '^[a-z][a-z0-9_]{1,39}$' THEN i.error END FROM public.mm_envio_intentos i
+    'envioMotivo', (SELECT CASE WHEN i.error IN ('plantilla', 'respuesta_tardia', 'eco_instagram', 'canal', 'texto', 'texto_largo', 'ventana_cerrada',
+                        'destino', 'sin_configurar', 'sin_conexion', 'rechazado_por_meta', 'permiso_vencido', 'sin_respuesta', 'conexion_cortada',
+                        'respuesta_ambigua', 'sin_anotacion') THEN i.error END FROM public.mm_envio_intentos i
                      WHERE i.presupuesto_id = p.id AND i.intento = p.intento AND i.estado <> 'reclamado'),
     'token', CASE WHEN public.mm__presupuesto_estado(p) = 'vigente' OR p.envio = 'enviado' THEN p.token END,
     'conversacionRef', p.conversacion_ref, 'canal', p.canal,
@@ -837,7 +839,10 @@ BEGIN
   PERFORM public.mm__entrada(p_secreto, true);
   u := public.mm__actor(p_actor, true);
   IF p_resultado IS NULL OR p_resultado NOT IN ('enviado', 'fallido', 'incierto') OR (p_resultado = 'enviado' AND COALESCE(btrim(p_mensaje_ref), '') = '')
-     OR (p_error IS NOT NULL AND p_error !~ '^[a-z][a-z0-9_]{1,39}$') THEN   -- el motivo es un código, nunca texto libre
+     -- El motivo: un código de la lista y coherente con el resultado; nunca texto libre (revisión de Codex: ni un teléfono).
+     OR (p_error IS NOT NULL AND NOT ((p_resultado = 'enviado' AND p_error = 'plantilla')
+        OR (p_resultado = 'fallido' AND p_error IN ('canal', 'texto', 'texto_largo', 'ventana_cerrada', 'destino', 'sin_configurar', 'sin_conexion', 'rechazado_por_meta'))
+        OR (p_resultado = 'incierto' AND p_error IN ('sin_respuesta', 'conexion_cortada', 'respuesta_ambigua')))) THEN
     RETURN public.mm__error(400, 'DATOS_INVALIDOS', 'Resultado de envío mal formado.');
   END IF;
   SELECT * INTO d FROM public.mm_despachos WHERE id = p_despacho_id;

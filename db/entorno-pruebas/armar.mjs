@@ -22,6 +22,7 @@ import readline from 'node:readline';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import tls from 'node:tls';
 
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
 const RAIZ = path.resolve(AQUI, '..', '..');
@@ -47,6 +48,8 @@ export function proyectoDe(uri) {
   const host = u.hostname.toLowerCase();
   if (LOCAL && (host === '127.0.0.1' || host === 'localhost')) return { ref: `local-${u.port}`, local: true };
   if (!u.password) return { error: 'Falta la clave de la base en la dirección (reemplazá [YOUR-PASSWORD] por la clave).' };
+  // Sin ?opciones: una como sslmode=disable pisaría la verificación del certificado.
+  if (u.search || u.hash) return { error: 'La dirección no lleva nada después de /postgres (sacá lo que empieza con ?).' };
   let m = /^postgres\.([a-z0-9]{20})$/.exec(usuario);
   if (m && /\.pooler\.supabase\.com$/.test(host)) return { ref: m[1] };
   m = /^db\.([a-z0-9]{20})\.supabase\.co$/.exec(host);
@@ -54,13 +57,33 @@ export function proyectoDe(uri) {
   return { error: 'No parece una dirección de Supabase (Connect → Session pooler).' };
 }
 
+// TLS VERIFICADO (revisión de Codex): el servidor tiene que mostrar un certificado firmado por la autoridad de Supabase
+// (prod-ca-2021.crt, se baja del panel de Supabase) o por una autoridad pública, y con el nombre de la dirección. Si no,
+// no se conecta: así nadie en el medio puede leer la clave de la base real.
+let CA = null;
+function certificados() {
+  if (CA) return CA;
+  const casa = os.homedir();
+  const candidatos = [process.env.ARMAR_CA, path.join(casa, 'Downloads', 'prod-ca-2021.crt'), path.join(casa, 'Descargas', 'prod-ca-2021.crt')].filter(Boolean);
+  const f = candidatos.find((x) => fs.existsSync(x));
+  if (!f) frenar('falta el certificado de Supabase (prod-ca-2021.crt) en la carpeta Descargas. Bajalo del proyecto de PRUEBAS: Project Settings → Database → SSL Configuration → Download certificate (guía §3.1, paso 4).');
+  const supabase = fs.readFileSync(f, 'utf8');
+  if (!/-----BEGIN CERTIFICATE-----/.test(supabase)) frenar(`${f} no es un certificado.`);
+  const todos = [supabase, ...tls.rootCertificates];
+  // Para pg_dump: un solo archivo con todas (se borra al terminar).
+  const archivo = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mm-ca-')), 'ca.pem');
+  fs.writeFileSync(archivo, todos.join('\n'));
+  process.on('exit', () => { try { fs.rmSync(path.dirname(archivo), { recursive: true, force: true }); } catch { /* nada */ } });
+  CA = { lista: todos, archivo };
+  return CA;
+}
+
 function conexion(uri, { soloLectura = false } = {}) {
   const u = new URL(uri.trim());
   const local = LOCAL && (u.hostname === '127.0.0.1' || u.hostname === 'localhost');
   return new pg.Client({
     connectionString: uri.trim(),
-    // Supabase pide TLS. Sin certificado propio (la guía no lo exige), igual va cifrado.
-    ssl: local ? false : { rejectUnauthorized: false },
+    ssl: local ? false : { ca: certificados().lista, rejectUnauthorized: true, servername: u.hostname },
     options: soloLectura ? '-c default_transaction_read_only=on' : undefined,
     application_name: 'mm-entorno-pruebas',
     statement_timeout: 120000,
@@ -131,6 +154,52 @@ export function limpiarDump(sql) {
 // avisa y se sigue. Todo lo demás (tablas, funciones, políticas, índices…) tiene que entrar, o no entra nada.
 const ACCESORIA = /^(GRANT|REVOKE|ALTER DEFAULT PRIVILEGES|ALTER PUBLICATION|COMMENT ON|SECURITY LABEL)\b/i;
 
+// ── Permisos: los de la base de pruebas quedan IGUALES a los de la real (revisión de Codex) ──────────────────────────────
+// pg_dump escribe los permisos comparando contra los de fábrica de PostgreSQL, pero Supabase les da permisos a anon,
+// authenticated y service_role a todo lo nuevo. Sin esto, una tabla que en la real NO es de anon podría quedar de anon en la
+// de pruebas. Para esos cuatro (PUBLIC, anon, authenticated, service_role) se copia exactamente lo de la real, objeto por
+// objeto, y después se comprueba que quedaron iguales. Si algo no coincide, no entra nada.
+const ROLES_PERMISOS = ['anon', 'authenticated', 'service_role'];
+const SQL_PERMISOS = `
+  WITH o AS (
+    SELECT 'FUNCTION' AS tipo, p.oid::regprocedure::text AS nombre, COALESCE(p.proacl, acldefault('f'::"char", p.proowner)) AS acl
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'public' AND p.prokind IN ('f', 'p')
+       AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+    UNION ALL
+    SELECT CASE WHEN c.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, c.oid::regclass::text,
+           COALESCE(c.relacl, acldefault((CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::"char", c.relowner))
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND c.relname <> 'entorno_pruebas'
+       AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+  )
+  SELECT o.tipo, o.nombre, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END AS rol, a.privilege_type AS priv
+    FROM o CROSS JOIN LATERAL aclexplode(o.acl) a LEFT JOIN pg_roles r ON r.oid = a.grantee
+   WHERE a.grantee = 0 OR r.rolname = ANY($1::text[])`;
+const SQL_OBJETOS = `SELECT tipo, nombre FROM (${SQL_PERMISOS.replace(/SELECT o\.tipo[\s\S]*$/, 'SELECT tipo, nombre FROM o')}) x`;
+
+async function permisosDe(c) {
+  const { rows: objetos } = await c.query(SQL_OBJETOS);
+  const { rows } = await c.query(SQL_PERMISOS, [ROLES_PERMISOS]);
+  return { objetos: new Map(objetos.map((o) => [o.nombre, o.tipo])), permisos: new Set(rows.map((x) => `${x.tipo}|${x.nombre}|${x.rol}|${x.priv}`)) };
+}
+
+export async function igualarPermisos(real, prueba) {
+  const r = await permisosDe(real), p = await permisosDe(prueba);
+  const faltan = [...r.objetos.keys()].filter((n) => !p.objetos.has(n)), sobran = [...p.objetos.keys()].filter((n) => !r.objetos.has(n));
+  if (faltan.length || sobran.length) throw new Error(`los objetos no coinciden con la real (faltan: ${faltan.slice(0, 5).join(', ') || '—'}; sobran: ${sobran.slice(0, 5).join(', ') || '—'})`);
+  const roles = (await prueba.query(`SELECT rolname FROM pg_roles WHERE rolname = ANY($1::text[])`, [ROLES_PERMISOS])).rows.map((x) => pg.escapeIdentifier(x.rolname));
+  for (const [nombre, tipo] of p.objetos) await prueba.query(`REVOKE ALL ON ${tipo} ${nombre} FROM PUBLIC${roles.length ? ', ' + roles.join(', ') : ''}`);
+  for (const k of r.permisos) {
+    const [tipo, nombre, rol, priv] = k.split('|');
+    await prueba.query(`GRANT ${priv} ON ${tipo} ${nombre} TO ${rol === 'PUBLIC' ? 'PUBLIC' : pg.escapeIdentifier(rol)}`);
+  }
+  const despues = await permisosDe(prueba);
+  const distintos = [...r.permisos].filter((k) => !despues.permisos.has(k)).concat([...despues.permisos].filter((k) => !r.permisos.has(k)));
+  if (distintos.length) throw new Error(`los permisos no quedaron iguales a los de la real: ${distintos.slice(0, 5).join('; ')}`);
+  return r.permisos.size;
+}
+
 // ── Paso 1: estructura ──────────────────────────────────────────────────────────────────────────────────────────────────
 function buscarPgDump() {
   if (process.env.PG_DUMP && fs.existsSync(process.env.PG_DUMP)) return process.env.PG_DUMP;
@@ -184,7 +253,7 @@ async function estructura() {
       const u = new URL(real.trim()); const clave = decodeURIComponent(u.password); u.password = '';
       console.log('Leyendo la estructura de la base real (pg_dump --schema-only, solo lectura)…');
       const r = spawnSync(pgDump, ['--schema-only', '--schema=public', '--no-owner', '--file', archivoEstructura, '--dbname', u.toString()], {
-        env: { ...process.env, PGPASSWORD: clave, PGSSLMODE: 'require', PGOPTIONS: '-c default_transaction_read_only=on', PGAPPNAME: 'mm-entorno-pruebas' },
+        env: { ...process.env, PGPASSWORD: clave, PGSSLMODE: 'verify-full', PGSSLROOTCERT: certificados().archivo, PGOPTIONS: '-c default_transaction_read_only=on', PGAPPNAME: 'mm-entorno-pruebas' },
         encoding: 'utf8', windowsHide: true,
       });
       if (r.status !== 0) frenar(`pg_dump no pudo leer la estructura: ${String(r.stderr || r.error || '').split('\n')[0].replace(clave, '***')}`);
@@ -205,6 +274,8 @@ async function estructura() {
           throw new Error(`sentencia ${k + 1}: ${s.split('\n')[0].slice(0, 160)} → ${err.message}`);
         }
       }
+      const n = await igualarPermisos(cr, cp);
+      console.log(`Permisos de anon, authenticated, service_role y PUBLIC: iguales a los de la real (${n}).`);
       // La marca: esta base es la de PRUEBAS (los pasos siguientes la exigen; la real nunca la tiene).
       await cp.query(`CREATE TABLE public.entorno_pruebas (clave TEXT PRIMARY KEY, valor TEXT NOT NULL, creado_en TIMESTAMPTZ NOT NULL DEFAULT now())`);
       await cp.query(`INSERT INTO public.entorno_pruebas (clave, valor) VALUES ('proyecto', $1), ('copiado_de', $2)`, [prueba.ref, pr.ref]);
@@ -270,7 +341,8 @@ async function scripts() {
       const { rows } = await c.query(`SELECT 1 FROM auth.users WHERE lower(email) = $1`, [e]);
       if (!rows.length) frenar(`${e} todavía no entró nunca al CRM de pruebas. Entrá una vez con esa cuenta de Google (guía §3.1, paso 6) y volvé a correr esto.`);
     }
-    const { rows: [yaCorrido] } = await c.query(`SELECT to_regclass('public.comercial_usuarios') IS NOT NULL AS si`);
+    // El stock inventado va una sola vez: se mira si ya está (no si existe una tabla, que puede venir con la estructura).
+    const { rows: [yaCorrido] } = await c.query(`SELECT EXISTS (SELECT 1 FROM public.stock WHERE nombre LIKE '%(PRUEBA%') AS si`);
 
     // Quiénes entran al CRM web de pruebas (antes del 44/46/50, que los necesitan).
     for (const e of [admin, empleado]) {
@@ -306,6 +378,10 @@ async function scripts() {
       console.log('│ Pegalo en Vercel → proyecto iphonemood-crm-pruebas → Settings → Environment Variables.     │');
       console.log('│ No lo pegues en ningún chat. Si lo perdés: correr este paso de nuevo NO lo cambia; avisá.  │');
       console.log('└──────────────────────────────────────────────────────────────────────────────────────────┘');
+      // Que no quede a la vista (ni en el historial de la terminal) después de copiarlo.
+      await preguntar('Cuando lo hayas pegado en Vercel, apretá Enter: se borra de la pantalla. ');
+      if (!RESPUESTAS) process.stdout.write('\x1b[2J\x1b[3J\x1b[H');
+      console.log('(El secreto se borró de la pantalla.)');
     }
     console.log('\n   El 48 NO se corrió: va después de probar los formularios (guía §4, paso 8).');
   } finally { await c.end().catch(() => {}); }

@@ -27,6 +27,7 @@ const P = 'abcdefghijklmnopqrst';
 check('Session pooler de la real → el proyecto real', proyectoDe(`postgresql://postgres.${REF_REAL}:x@aws-0-sa-east-1.pooler.supabase.com:5432/postgres`).ref === REF_REAL);
 check('Session pooler de otro proyecto → ese proyecto', proyectoDe(`postgresql://postgres.${P}:x@aws-0-sa-east-1.pooler.supabase.com:5432/postgres`).ref === P);
 check('Directa → el proyecto', proyectoDe(`postgresql://postgres:x@db.${P}.supabase.co:5432/postgres`).ref === P);
+check('Una dirección con ?sslmode=… (u otra opción) se rechaza: no puede apagar la verificación del certificado', !!proyectoDe(`postgresql://postgres.${P}:clave@aws-0-sa-east-1.pooler.supabase.com:5432/postgres?sslmode=disable`).error);
 check('Sin clave ([YOUR-PASSWORD] sin reemplazar no cuenta como clave vacía, pero sin clave sí frena)', !!proyectoDe(`postgresql://postgres.${P}@aws-0-sa-east-1.pooler.supabase.com:5432/postgres`).error);
 check('Otro servidor (no Supabase) → error', !!proyectoDe(`postgresql://postgres.${P}:x@otro.com:5432/postgres`).error && !!proyectoDe('postgresql://u:x@127.0.0.1:5432/p').error);
 check('Cualquier otra cosa → error', !!proyectoDe('hola').error && !!proyectoDe(`https://${P}.supabase.co`).error);
@@ -79,6 +80,8 @@ try {
   await real.c.query(SUPABASE_NUEVO); await real.c.query(estructuraPublic);
   await real.c.query(`INSERT INTO public.stock (nombre, categoria, cantidad) VALUES ('FILA REAL QUE NO SE COPIA', 'iphone', 1)`);
   await real.c.query(`INSERT INTO public.usuarios_autorizados (email, activo) VALUES ('real@real.invalid', true)`);
+  // La real es más cerrada que lo que Supabase da por defecto a lo nuevo (pg_dump no escribe estos REVOKE).
+  await real.c.query(`REVOKE ALL ON public.stock FROM anon; REVOKE EXECUTE ON FUNCTION public.is_authorized_user() FROM PUBLIC; GRANT EXECUTE ON FUNCTION public.is_authorized_user() TO authenticated`);
   await prueba.c.query(SUPABASE_NUEVO);
   // Las dos cuentas de Google de prueba ya entraron una vez al CRM de pruebas (auth.users las tiene).
   await prueba.c.query(`INSERT INTO auth.users (email) VALUES ('angel.prueba@prueba.invalid'), ('empleado.prueba@prueba.invalid')`);
@@ -97,6 +100,10 @@ try {
   check('Paso 1: ninguna fila de la real (stock y usuarios vacíos)', await cuenta(prueba.c, 'SELECT count(*) n FROM public.stock') === 0 && await cuenta(prueba.c, 'SELECT count(*) n FROM public.usuarios_autorizados') === 0);
   check('Paso 1: la marca de base de pruebas, cerrada para anon/authenticated/service_role', await cuenta(prueba.c, `SELECT count(*) n FROM public.entorno_pruebas WHERE clave='proyecto'`) === 1
     && await cuenta(prueba.c, `SELECT count(*) n FROM information_schema.role_table_grants WHERE table_name='entorno_pruebas' AND grantee IN ('anon','authenticated','service_role')`) === 0);
+  const priv = async (c) => (await c.query(`SELECT has_table_privilege('anon', 'public.stock', 'SELECT') a, has_table_privilege('authenticated', 'public.stock', 'SELECT') b,
+    has_function_privilege('anon', 'public.is_authorized_user()', 'EXECUTE') f, has_function_privilege('authenticated', 'public.is_authorized_user()', 'EXECUTE') g`)).rows[0];
+  check('Paso 1: los permisos de anon/authenticated/PUBLIC quedan IGUALES a los de la real (aunque Supabase dé más por defecto)', JSON.stringify(await priv(prueba.c)) === JSON.stringify(await priv(real.c))
+    && (await priv(prueba.c)).a === false && (await priv(prueba.c)).f === false && /iguales a los de la real/.test(r.out), JSON.stringify([await priv(prueba.c), await priv(real.c)]));
   check('Paso 1: la real no cambió (solo lectura)', await cuenta(real.c, 'SELECT count(*) n FROM public.stock') === 1 && await cuenta(real.c, `SELECT count(*) n FROM pg_tables WHERE tablename='entorno_pruebas'`) === 0);
   r = correr('estructura', [real.uri, prueba.uri]);
   check('Paso 1 otra vez: FRENA (la base de pruebas ya tiene tablas)', r.code === 1 && /ya tiene/.test(r.out));

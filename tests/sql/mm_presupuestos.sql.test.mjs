@@ -815,6 +815,9 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
   // El motivo: un código, nunca texto libre; la app lo lee en envioMotivo.
   const A = await nuevo(31);
   const libre = await marcarCon(A.d, 'fallido', null, 'El cliente Juan no escribió');
+  const telefono = await marcarCon(A.d, 'fallido', null, 'cliente5491123456789');
+  const cruzado = await marcarCon(A.d, 'enviado', 'wamid.x', 'ventana_cerrada');
+  check('13 Un código con forma válida pero fuera de la lista (p. ej. con un teléfono) o de otro resultado: 400', telefono.status === 400 && cruzado.status === 400, JSON.stringify([telefono, cruzado]));
   check('13 Un motivo en texto libre se rechaza (400): solo códigos, nunca datos', libre.status === 400 && (await leer(ctx, A.p.id)).cuerpo.presupuesto.envio === 'reclamado', JSON.stringify(libre));
   const fv = await marcarCon(A.d, 'fallido', null, 'ventana_cerrada');
   check('13 Fallido por la ventana de 24 h: envioMotivo = ventana_cerrada (en la respuesta y al leerlo)', fv.cuerpo.presupuesto.envioMotivo === 'ventana_cerrada'

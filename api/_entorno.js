@@ -57,8 +57,10 @@ function base(urlRespaldo, anonRespaldo) {
 /** GET /api/catalogo?_f=config — solo en el CRM de pruebas. */
 function config(req, res) {
   res.setHeader('Cache-Control', 'no-store');
-  if (!esPruebas()) { res.status(404).json({ error: 'No encontrado' }); return; }
   if (req.method !== 'GET') { res.setHeader('Allow', 'GET'); res.status(405).json({ error: 'Método no permitido' }); return; }
+  // El proyecto real lo dice (sin claves: el navegador usa las de config.js). Así config.js nunca elige la base real por
+  // descarte en una dirección que no conoce.
+  if (!esPruebas()) { res.status(200).json({ ENTORNO: 'produccion' }); return; }
   const url = String(process.env.SUPABASE_URL || '').trim().replace(/\/$/, '');
   const anon = String(process.env.SUPABASE_ANON_KEY || '').trim();
   if (!baseDePruebasValida(url) || !anon) { res.status(503).json({ error: 'El CRM de pruebas no tiene su base configurada.' }); return; }

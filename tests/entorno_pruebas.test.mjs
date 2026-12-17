@@ -43,9 +43,22 @@ function correrConfig(host, respuesta) {
 }
 
 const bien = { status: 200, json: { SUPABASE_URL: PRUEBA, SUPABASE_ANON_KEY: 'anon-pruebas', ENTORNO: 'pruebas' } };
-for (const host of ['crm.iphonemood.com.ar', 'iphonemood-crm.vercel.app', 'iphonemood-crm-git-main-imgroup.vercel.app', 'localhost', 'iphonemood-crm-pruebasx.vercel.app', 'iphonemood-crm-pruebas.vercel.app.evil.com']) {
+for (const host of ['iphonemood.com', 'www.iphonemood.com', 'WWW.IPHONEMOOD.COM']) {
   const r = correrConfig(host, bien);
-  check(`config.js en ${host}: la base real, sin pedir nada ni cartel`, r.cfg.SUPABASE_URL === REAL && r.pedidos.length === 0 && !r.cartel, JSON.stringify(r.cfg));
+  check(`config.js en ${host} (el CRM real): la base real, sin pedir nada ni cartel`, r.cfg.SUPABASE_URL === REAL && r.pedidos.length === 0 && !r.cartel, JSON.stringify(r.cfg));
+}
+const real = { status: 200, json: { ENTORNO: 'produccion' } };
+for (const host of ['iphonemood-crm.vercel.app', 'iphonemood-crm-git-main-imgroup.vercel.app', 'localhost']) {
+  const r = correrConfig(host, real);
+  check(`config.js en ${host}: pregunta, su servidor dice "produccion" → la base real, sin cartel`, r.cfg.SUPABASE_URL === REAL && r.pedidos.length === 1 && !r.cartel, JSON.stringify(r.cfg));
+}
+for (const host of ['pruebas.iphonemood.com.ar', 'iphonemood-crm-pruebasx.vercel.app', 'crm.otro-dominio.com']) {
+  const r = correrConfig(host, bien);
+  check(`config.js en ${host} (un dominio propio del proyecto de pruebas): su servidor dice "pruebas" → la base de PRUEBAS (nunca la real)`, r.cfg.SUPABASE_URL === PRUEBA && !!r.cartel, JSON.stringify(r.cfg));
+}
+for (const [n, resp] of [['404', { status: 404, json: {} }], ['red', new Error('red')], ['produccion con claves', { status: 200, json: { ENTORNO: 'produccion', SUPABASE_URL: PRUEBA, SUPABASE_ANON_KEY: 'x' } }], ['sin ENTORNO', { status: 200, json: { SUPABASE_URL: PRUEBA, SUPABASE_ANON_KEY: 'x' } }]]) {
+  const r = correrConfig('pruebas.iphonemood.com.ar', resp);
+  check(`config.js en una dirección desconocida con ${n}: configuración VACÍA (nunca la real por descarte)`, r.cfg.SUPABASE_URL === '' && /SIN CONFIGURAR/.test(r.cartel?.textContent || ''), JSON.stringify(r.cfg));
 }
 for (const host of ['iphonemood-crm-pruebas.vercel.app', 'iphonemood-crm-pruebas-git-claude-mm-bloque-a-imgroup.vercel.app', 'IPHONEMOOD-CRM-PRUEBAS.vercel.app']) {
   const r = correrConfig(host, bien);
@@ -82,7 +95,7 @@ cargarLimpio({});
 let ent = require(RAIZ + 'api/_entorno.js');
 check('sin MM_ENTORNO (el CRM real de hoy): no es pruebas; la base es la variable o la real de respaldo', ent.esPruebas() === false && ent.base('R', 'A').url === 'R');
 let r = respuesta(); ent.config({ method: 'GET' }, r);
-check('sin MM_ENTORNO: /api/catalogo?_f=config da 404', r.code === 404);
+check('sin MM_ENTORNO: /api/catalogo?_f=config dice "produccion" (sin claves)', r.code === 200 && r.body.ENTORNO === 'produccion' && !r.body.SUPABASE_URL && !r.body.SUPABASE_ANON_KEY);
 check('sin MM_ENTORNO: _catalogo.js carga con la base real de respaldo (como siempre)', require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === REAL);
 
 for (const [n, env] of [['VERCEL_PROJECT_PRODUCTION_URL', { VERCEL_PROJECT_PRODUCTION_URL: 'iphonemood-crm-pruebas.vercel.app' }],
@@ -95,7 +108,7 @@ cargarLimpio({ VERCEL_PROJECT_PRODUCTION_URL: 'iphonemood-crm.vercel.app', VERCE
 check('el proyecto real en Vercel (iphonemood-crm…): no es pruebas', require(RAIZ + 'api/_entorno.js').esPruebas() === false && require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === REAL);
 cargarLimpio({ MM_ENTORNO: 'produccion' });
 ent = require(RAIZ + 'api/_entorno.js'); r = respuesta(); ent.config({ method: 'GET' }, r);
-check('MM_ENTORNO=produccion: no es pruebas; _f=config da 404', ent.esPruebas() === false && r.code === 404);
+check('MM_ENTORNO=produccion: no es pruebas; _f=config dice "produccion" sin claves', ent.esPruebas() === false && r.code === 200 && r.body.ENTORNO === 'produccion' && !r.body.SUPABASE_URL);
 
 for (const [n, env] of [
   ['sin SUPABASE_URL', { MM_ENTORNO: 'pruebas', SUPABASE_ANON_KEY: 'a' }],

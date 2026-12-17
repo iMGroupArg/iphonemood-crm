@@ -855,7 +855,8 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
     && (await db.query(`SELECT mensaje_ref FROM public.mm_envio_intentos WHERE presupuesto_id = $1`, [B.p.id])).rows[0].mensaje_ref === 'wamid.tarde', JSON.stringify([rc, lB]));
   const rc2 = await reconc(B.d, 'wamid.tarde');
   const rcOtra = await reconc(B.d, 'wamid.otra');
-  check('13 Repetirlo da lo mismo; con otra referencia, NO_RECONCILIABLE', rc2.status === 200 && rc2.cuerpo.envio.estado === 'enviado' && codigo(rcOtra) === 'NO_RECONCILIABLE', JSON.stringify([rc2, rcOtra]));
+  check('13 Repetirlo da lo mismo; con otra referencia, NO_RECONCILIABLE con el estado y la referencia que quedaron (para que la Bandeja copie el CRM)', rc2.status === 200 && rc2.cuerpo.envio.estado === 'enviado' && codigo(rcOtra) === 'NO_RECONCILIABLE'
+    && rcOtra.cuerpo.envio?.estado === 'enviado' && rcOtra.cuerpo.envio?.mensajeRef === 'wamid.tarde', JSON.stringify([rc2, rcOtra]));
   const rcF = await reconc(A.d, 'wamid.x');
   check('13 Un FALLIDO (seguro que no salió) nunca pasa a enviado: NO_RECONCILIABLE', codigo(rcF) === 'NO_RECONCILIABLE' && (await leer(ctx, A.p.id)).cuerpo.presupuesto.envio === 'fallido', JSON.stringify(rcF));
   const rcIg = await reconc(D.d, 'mid.eco', 'eco_instagram');

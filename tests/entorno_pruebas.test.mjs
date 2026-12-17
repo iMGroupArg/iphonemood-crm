@@ -82,7 +82,7 @@ for (const [n, resp] of malas) {
 
 // ── api/_entorno.js y los módulos que caían a la base real ─────────────────────────────────────────────────────────────
 function cargarLimpio(env) {
-  for (const k of ['MM_ENTORNO', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VERCEL_PROJECT_PRODUCTION_URL', 'VERCEL_URL', 'VERCEL_BRANCH_URL']) delete process.env[k];
+  for (const k of ['MM_ENTORNO', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VERCEL', 'VERCEL_PROJECT_PRODUCTION_URL', 'VERCEL_URL', 'VERCEL_BRANCH_URL']) delete process.env[k];
   Object.assign(process.env, env);
   for (const k of Object.keys(require.cache)) if (k.includes(`${'api'}`)) delete require.cache[k];
 }
@@ -93,20 +93,29 @@ function respuesta() {
 
 cargarLimpio({});
 let ent = require(RAIZ + 'api/_entorno.js');
-check('sin MM_ENTORNO (el CRM real de hoy): no es pruebas; la base es la variable o la real de respaldo', ent.esPruebas() === false && ent.base('R', 'A').url === 'R');
+check('fuera de Vercel (esta computadora): local; los módulos usan la variable o el respaldo, como siempre', ent.identidad() === 'local' && ent.esPruebas() === false && ent.base('R', 'A').url === 'R');
 let r = respuesta(); ent.config({ method: 'GET' }, r);
-check('sin MM_ENTORNO: /api/catalogo?_f=config dice "produccion" (sin claves)', r.code === 200 && r.body.ENTORNO === 'produccion' && !r.body.SUPABASE_URL && !r.body.SUPABASE_ANON_KEY);
-check('sin MM_ENTORNO: _catalogo.js carga con la base real de respaldo (como siempre)', require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === REAL);
+check('fuera de Vercel: _f=config NO dice "produccion" (503, sin base): config.js nunca elige la real por descarte (Codex 1)', r.code === 503 && !r.body.ENTORNO && !r.body.SUPABASE_URL);
+check('fuera de Vercel: _catalogo.js carga con la base real de respaldo (como siempre)', require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === REAL);
+// Un proyecto de Vercel que no se reconoce (sin MM_ENTORNO, otro dominio; o el real sin sus variables de sistema): NINGUNA base.
+for (const env of [{ VERCEL: '1' }, { VERCEL: '1', VERCEL_PROJECT_PRODUCTION_URL: 'otro-proyecto.vercel.app', VERCEL_URL: 'otro-proyecto-abc.vercel.app' }]) {
+  cargarLimpio(env);
+  ent = require(RAIZ + 'api/_entorno.js'); r = respuesta(); ent.config({ method: 'GET' }, r);
+  check(`proyecto que no se reconoce (${JSON.stringify(env)}): ni producción ni pruebas; sin base, _f=config 503, la Bandeja cerrada (Codex 1)`,
+    ent.identidad() === null && ent.esPruebas() === true && ent.base('R', 'A').url === '' && r.code === 503 && require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === '', JSON.stringify(r.body));
+}
 
 for (const [n, env] of [['VERCEL_PROJECT_PRODUCTION_URL', { VERCEL_PROJECT_PRODUCTION_URL: 'iphonemood-crm-pruebas.vercel.app' }],
   ['VERCEL_URL', { VERCEL_URL: 'iphonemood-crm-pruebas-abc123-imgroup.vercel.app' }],
   ['VERCEL_URL aunque MM_ENTORNO diga produccion', { MM_ENTORNO: 'produccion', VERCEL_URL: 'iphonemood-crm-pruebas-abc123-imgroup.vercel.app' }]]) {
   cargarLimpio(env);
-  check(`proyecto de pruebas sin MM_ENTORNO (${n}): igual es pruebas y sin SUPABASE_URL queda SIN base`, require(RAIZ + 'api/_entorno.js').esPruebas() && require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === '');
+  check(`proyecto de pruebas sin MM_ENTORNO (${n}): nunca producción y sin SUPABASE_URL queda SIN base`, require(RAIZ + 'api/_entorno.js').esPruebas() && require(RAIZ + 'api/_entorno.js').identidad() !== 'produccion' && require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === '');
 }
-cargarLimpio({ VERCEL_PROJECT_PRODUCTION_URL: 'iphonemood-crm.vercel.app', VERCEL_URL: 'iphonemood-crm-git-x-imgroup.vercel.app' });
-check('el proyecto real en Vercel (iphonemood-crm…): no es pruebas', require(RAIZ + 'api/_entorno.js').esPruebas() === false && require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === REAL);
-cargarLimpio({ MM_ENTORNO: 'produccion' });
+cargarLimpio({ VERCEL: '1', VERCEL_PROJECT_PRODUCTION_URL: 'iphonemood.com', VERCEL_URL: 'iphonemood-crm-git-x-imgroup.vercel.app' });
+ent = require(RAIZ + 'api/_entorno.js'); r = respuesta(); ent.config({ method: 'GET' }, r);
+check('el proyecto real en Vercel (su dominio de producción es iphonemood.com, también en una vista previa): producción; _f=config dice "produccion"',
+  ent.identidad() === 'produccion' && ent.esPruebas() === false && require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === REAL && r.code === 200 && r.body.ENTORNO === 'produccion');
+cargarLimpio({ VERCEL: '1', MM_ENTORNO: 'produccion' });
 ent = require(RAIZ + 'api/_entorno.js'); r = respuesta(); ent.config({ method: 'GET' }, r);
 check('MM_ENTORNO=produccion: no es pruebas; _f=config dice "produccion" sin claves', ent.esPruebas() === false && r.code === 200 && r.body.ENTORNO === 'produccion' && !r.body.SUPABASE_URL);
 

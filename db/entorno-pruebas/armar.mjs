@@ -66,7 +66,7 @@ function certificados() {
   const casa = os.homedir();
   const candidatos = [process.env.ARMAR_CA, path.join(casa, 'Downloads', 'prod-ca-2021.crt'), path.join(casa, 'Descargas', 'prod-ca-2021.crt')].filter(Boolean);
   const f = candidatos.find((x) => fs.existsSync(x));
-  if (!f) frenar('falta el certificado de Supabase (prod-ca-2021.crt) en la carpeta Descargas. Bajalo del proyecto de PRUEBAS: Project Settings → Database → SSL Configuration → Download certificate (guía §3.1, paso 4).');
+  if (!f) frenar('falta el certificado de Supabase (prod-ca-2021.crt) en la carpeta Descargas. Bajalo del proyecto de PRUEBAS: Project Settings → Database → SSL Configuration → Download certificate (guía §3, paso 2).');
   const supabase = fs.readFileSync(f, 'utf8');
   if (!/-----BEGIN CERTIFICATE-----/.test(supabase)) frenar(`${f} no es un certificado.`);
   const todos = [supabase, ...tls.rootCertificates];
@@ -94,6 +94,9 @@ function conexion(uri, { soloLectura = false } = {}) {
 // Pruebas automáticas: las respuestas vienen en orden, separadas por saltos de línea (una vacía = Enter). Sin la variable,
 // se pregunta en la terminal.
 const RESPUESTAS = process.env.ARMAR_RESPUESTAS === undefined ? null : process.env.ARMAR_RESPUESTAS.split('\n');
+// Las respuestas automáticas son SOLO para las pruebas de esta herramienta (dos Postgres de mentira en esta computadora): así
+// el secreto nunca se imprime en una ejecución automática contra Supabase (revisión de Codex).
+if (RESPUESTAS && !LOCAL) { console.error('ARMAR_RESPUESTAS es solo para las pruebas automáticas (con ARMAR_LOCAL=1).'); process.exit(1); }
 function preguntar(texto, { oculto = false } = {}) {
   if (RESPUESTAS) {
     const v = RESPUESTAS.shift();
@@ -158,30 +161,42 @@ const ACCESORIA = /^(GRANT|REVOKE|ALTER DEFAULT PRIVILEGES|ALTER PUBLICATION|COM
 // pg_dump escribe los permisos comparando contra los de fábrica de PostgreSQL, pero Supabase les da permisos a anon,
 // authenticated y service_role a todo lo nuevo. Sin esto, una tabla que en la real NO es de anon podría quedar de anon en la
 // de pruebas. Para esos cuatro (PUBLIC, anon, authenticated, service_role) se copia exactamente lo de la real, objeto por
-// objeto, y después se comprueba que quedaron iguales. Si algo no coincide, no entra nada.
+// objeto: tablas, vistas y secuencias (también los permisos por COLUMNA), funciones y procedimientos de public, cada uno con
+// su "puede dar este permiso a otros" (WITH GRANT OPTION). Después se comprueba que quedaron iguales. Si algo no coincide,
+// no entra nada.
 const ROLES_PERMISOS = ['anon', 'authenticated', 'service_role'];
-const SQL_PERMISOS = `
-  WITH o AS (
-    SELECT 'FUNCTION' AS tipo, p.oid::regprocedure::text AS nombre, COALESCE(p.proacl, acldefault('f'::"char", p.proowner)) AS acl
+const SQL_OBJETOS_BASE = `
+    SELECT CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END AS tipo, p.oid::regprocedure::text AS nombre,
+           COALESCE(p.proacl, acldefault('f'::"char", p.proowner)) AS acl, NULL::oid AS rel
       FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
      WHERE n.nspname = 'public' AND p.prokind IN ('f', 'p')
        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
     UNION ALL
     SELECT CASE WHEN c.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, c.oid::regclass::text,
-           COALESCE(c.relacl, acldefault((CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::"char", c.relowner))
+           COALESCE(c.relacl, acldefault((CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::"char", c.relowner)), c.oid
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND c.relname <> 'entorno_pruebas'
-       AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+       AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')`;
+const SQL_OBJETOS = `SELECT tipo, nombre FROM (${SQL_OBJETOS_BASE}) o`;
+const SQL_PERMISOS = `
+  WITH o AS (${SQL_OBJETOS_BASE}),
+  todos AS (
+    SELECT o.tipo, o.nombre, NULL::text AS columna, a.grantee, a.privilege_type, a.is_grantable
+      FROM o CROSS JOIN LATERAL aclexplode(o.acl) a
+    UNION ALL
+    SELECT o.tipo, o.nombre, att.attname::text, a.grantee, a.privilege_type, a.is_grantable
+      FROM o JOIN pg_attribute att ON att.attrelid = o.rel AND att.attnum > 0 AND NOT att.attisdropped AND att.attacl IS NOT NULL
+      CROSS JOIN LATERAL aclexplode(att.attacl) a
   )
-  SELECT o.tipo, o.nombre, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END AS rol, a.privilege_type AS priv
-    FROM o CROSS JOIN LATERAL aclexplode(o.acl) a LEFT JOIN pg_roles r ON r.oid = a.grantee
-   WHERE a.grantee = 0 OR r.rolname = ANY($1::text[])`;
-const SQL_OBJETOS = `SELECT tipo, nombre FROM (${SQL_PERMISOS.replace(/SELECT o\.tipo[\s\S]*$/, 'SELECT tipo, nombre FROM o')}) x`;
+  SELECT t.tipo, t.nombre, t.columna, CASE WHEN t.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END AS rol, t.privilege_type AS priv, t.is_grantable AS da
+    FROM todos t LEFT JOIN pg_roles r ON r.oid = t.grantee
+   WHERE t.grantee = 0 OR r.rolname = ANY($1::text[])`;
 
+const clavePermiso = (x) => JSON.stringify([x.tipo, x.nombre, x.columna || null, x.rol, x.priv, Boolean(x.da)]);
 async function permisosDe(c) {
   const { rows: objetos } = await c.query(SQL_OBJETOS);
   const { rows } = await c.query(SQL_PERMISOS, [ROLES_PERMISOS]);
-  return { objetos: new Map(objetos.map((o) => [o.nombre, o.tipo])), permisos: new Set(rows.map((x) => `${x.tipo}|${x.nombre}|${x.rol}|${x.priv}`)) };
+  return { objetos: new Map(objetos.map((o) => [`${o.tipo} ${o.nombre}`, o])), permisos: new Map(rows.map((x) => [clavePermiso(x), x])) };
 }
 
 export async function igualarPermisos(real, prueba) {
@@ -189,13 +204,15 @@ export async function igualarPermisos(real, prueba) {
   const faltan = [...r.objetos.keys()].filter((n) => !p.objetos.has(n)), sobran = [...p.objetos.keys()].filter((n) => !r.objetos.has(n));
   if (faltan.length || sobran.length) throw new Error(`los objetos no coinciden con la real (faltan: ${faltan.slice(0, 5).join(', ') || '—'}; sobran: ${sobran.slice(0, 5).join(', ') || '—'})`);
   const roles = (await prueba.query(`SELECT rolname FROM pg_roles WHERE rolname = ANY($1::text[])`, [ROLES_PERMISOS])).rows.map((x) => pg.escapeIdentifier(x.rolname));
-  for (const [nombre, tipo] of p.objetos) await prueba.query(`REVOKE ALL ON ${tipo} ${nombre} FROM PUBLIC${roles.length ? ', ' + roles.join(', ') : ''}`);
-  for (const k of r.permisos) {
-    const [tipo, nombre, rol, priv] = k.split('|');
-    await prueba.query(`GRANT ${priv} ON ${tipo} ${nombre} TO ${rol === 'PUBLIC' ? 'PUBLIC' : pg.escapeIdentifier(rol)}`);
+  // REVOKE ALL sobre una tabla también saca los permisos de sus columnas (PostgreSQL): se arranca de cero y se pone lo de la real.
+  for (const o of p.objetos.values()) await prueba.query(`REVOKE ALL ON ${o.tipo} ${o.nombre} FROM PUBLIC${roles.length ? ', ' + roles.join(', ') : ''} CASCADE`);
+  for (const x of r.permisos.values()) {
+    const a = x.rol === 'PUBLIC' ? 'PUBLIC' : pg.escapeIdentifier(x.rol);
+    const cols = x.columna ? ` (${pg.escapeIdentifier(x.columna)})` : '';
+    await prueba.query(`GRANT ${x.priv}${cols} ON ${x.tipo} ${x.nombre} TO ${a}${x.da ? ' WITH GRANT OPTION' : ''}`);
   }
   const despues = await permisosDe(prueba);
-  const distintos = [...r.permisos].filter((k) => !despues.permisos.has(k)).concat([...despues.permisos].filter((k) => !r.permisos.has(k)));
+  const distintos = [...r.permisos.keys()].filter((k) => !despues.permisos.has(k)).concat([...despues.permisos.keys()].filter((k) => !r.permisos.has(k)));
   if (distintos.length) throw new Error(`los permisos no quedaron iguales a los de la real: ${distintos.slice(0, 5).join('; ')}`);
   return r.permisos.size;
 }
@@ -215,7 +232,7 @@ async function estructura() {
   titulo('Paso 1 · Copiar SOLO la estructura de la base real a la de pruebas (ninguna fila)');
   let archivoEstructura = process.env.ARMAR_ESTRUCTURA_DE || null; // pruebas automáticas: una estructura ya hecha
   const pgDump = archivoEstructura ? null : buscarPgDump();
-  if (!archivoEstructura && !pgDump) frenar('falta pg_dump. Instalá las herramientas de PostgreSQL 17 o más nuevo (guía §3.1, paso 3).');
+  if (!archivoEstructura && !pgDump) frenar('falta pg_dump. Instalá las herramientas de PostgreSQL 17 o más nuevo (guía §3, paso 3).');
 
   const real = await preguntar('Dirección de la base REAL (Session pooler, con su clave; solo se LEE): ', { oculto: true });
   const pr = proyectoDe(real);
@@ -292,7 +309,7 @@ async function estructura() {
     const { rows: [t] } = await cp.query(`SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'`);
     console.log(`\n✅ Estructura copiada: ${t.n} tablas en la base de pruebas, sin ninguna fila de la real.`);
     if (avisos.length) { console.log(`   ${avisos.length} permiso(s) o comentario(s) no se pudieron copiar (no impiden seguir):`); avisos.slice(0, 15).forEach((a) => console.log('   · ' + a)); }
-    console.log('   Siguiente: guía §3.1, paso 5 (crear el CRM de pruebas en Vercel y entrar con Google).');
+    console.log('   Siguiente: guía §3, paso 5 (entrar con Google) y paso 6 (el CRM de pruebas en Vercel).');
   } finally {
     await cp.end().catch(() => {}); await cr.end().catch(() => {});
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -339,7 +356,7 @@ async function scripts() {
     if (!idMm(mmAdmin) || (mmVendedor && (!idMm(mmVendedor) || mmVendedor === mmAdmin))) frenar('los ID internos tienen la forma U- y 16 letras o números, y son distintos.');
     for (const e of [admin, empleado]) {
       const { rows } = await c.query(`SELECT 1 FROM auth.users WHERE lower(email) = $1`, [e]);
-      if (!rows.length) frenar(`${e} todavía no entró nunca al CRM de pruebas. Entrá una vez con esa cuenta de Google (guía §3.1, paso 6) y volvé a correr esto.`);
+      if (!rows.length) frenar(`${e} todavía no entró nunca al CRM de pruebas. Entrá una vez con esa cuenta de Google (guía §3, paso 7) y volvé a correr esto.`);
     }
     // El stock inventado va una sola vez: se mira si ya está (no si existe una tabla, que puede venir con la estructura).
     const { rows: [yaCorrido] } = await c.query(`SELECT EXISTS (SELECT 1 FROM public.stock WHERE nombre LIKE '%(PRUEBA%') AS si`);
@@ -368,7 +385,7 @@ async function scripts() {
     for (const f of SCRIPTS.slice(2)) mal += await correrScript(c, f);
     if (!yaCorrido.si) {
       try { await c.query(fs.readFileSync(path.join(AQUI, 'carga-inventada.sql'), 'utf8')); console.log('\n▸ Stock y dólar inventados cargados.'); }
-      catch (err) { console.log(`\n! El stock inventado no entró (${err.message}). Cargalo a mano desde el CRM web de pruebas (guía §3.1, paso 8).`); }
+      catch (err) { console.log(`\n! El stock inventado no entró (${err.message}). Cargalo a mano desde el CRM web de pruebas (guía §3, paso 9).`); }
     }
     console.log(`\n${mal ? `⚠ ${mal} control(es) con ❌: cada uno dice qué falta (los de datos se completan desde el CRM web de pruebas).` : '✅ Todos los controles en ✅.'}`);
     if (secreto) {
@@ -378,10 +395,13 @@ async function scripts() {
       console.log('│ Pegalo en Vercel → proyecto iphonemood-crm-pruebas → Settings → Environment Variables.     │');
       console.log('│ No lo pegues en ningún chat. Si lo perdés: correr este paso de nuevo NO lo cambia; avisá.  │');
       console.log('└──────────────────────────────────────────────────────────────────────────────────────────┘');
-      // Que no quede a la vista (ni en el historial de la terminal) después de copiarlo.
-      await preguntar('Cuando lo hayas pegado en Vercel, apretá Enter: se borra de la pantalla. ');
-      if (!RESPUESTAS) process.stdout.write('\x1b[2J\x1b[3J\x1b[H');
-      console.log('(El secreto se borró de la pantalla.)');
+      // Que no quede a la vista después de copiarlo. Limpiar la pantalla no borra lo que otro programa haya guardado de la
+      // terminal (revisión de Codex): por eso se dice lo que se hizo, nada más.
+      await preguntar('Cuando lo hayas pegado en Vercel, apretá Enter: se limpia la pantalla. ');
+      if (!RESPUESTAS) {
+        process.stdout.write('\x1b[2J\x1b[3J\x1b[H');
+        console.log('(Se limpió la pantalla. Si esta terminal guarda un registro aparte, no lo compartas con nadie.)');
+      }
     }
     console.log('\n   El 48 NO se corrió: va después de probar los formularios (guía §4, paso 8).');
   } finally { await c.end().catch(() => {}); }

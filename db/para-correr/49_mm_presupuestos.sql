@@ -898,7 +898,9 @@ BEGIN
     NULL;   -- ya reconciliado (o anotado enviado con esa misma referencia): lo mismo
   ELSIF i.estado <> 'incierto' THEN
     RETURN public.mm__error(409, 'NO_RECONCILIABLE', 'Solo un envío incierto puede pasar a enviado.', NULL,
-      jsonb_build_object('envio', jsonb_build_object('estado', CASE i.estado WHEN 'no_salio' THEN 'fallido' ELSE i.estado END)));
+      jsonb_build_object('envio', jsonb_build_object('estado', CASE i.estado WHEN 'no_salio' THEN 'fallido' ELSE i.estado END,
+        -- Para que la Bandeja copie lo del CRM (revisión de Codex): la referencia de Meta de ese intento, si salió.
+        'mensajeRef', CASE WHEN i.estado = 'enviado' THEN i.mensaje_ref END)));
   ELSE
     UPDATE public.mm_envio_intentos SET estado = 'enviado', mensaje_ref = v_ref, error = p_evidencia
      WHERE presupuesto_id = i.presupuesto_id AND intento = i.intento;

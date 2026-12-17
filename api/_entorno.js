@@ -1,6 +1,6 @@
 // ¿En qué entorno corre este proyecto de Vercel? (Mood Manager 0.3.0, entorno aislado de pruebas)
 //
-// El CRM real no tiene MM_ENTORNO, o lo tiene en "produccion": para él nada de esto cambia.
+// El CRM real se reconoce por su dominio (iphonemood.com) o por MM_ENTORNO=produccion: para él nada de esto cambia.
 // El CRM de PRUEBAS (proyecto de Vercel `iphonemood-crm-pruebas`) tiene MM_ENTORNO=pruebas y tiene que hablar SOLO con la base de
 // pruebas. Varios archivos caían a la base real si les faltaba SUPABASE_URL (_catalogo.js, compartir.js), y la Bandeja apunta fija
 // al servidor real (bandeja.js). Acá se corta: en un entorno que no es producción, sin su propia base NO hay base (dirección y
@@ -19,13 +19,30 @@ function entorno() {
 // Aunque falte MM_ENTORNO: Vercel le da a cada función la dirección de su proyecto (VERCEL_PROJECT_PRODUCTION_URL, VERCEL_URL).
 // La del proyecto de pruebas empieza con iphonemood-crm-pruebas: eso solo ya lo hace pruebas (olvidarse la variable no abre la real).
 const DIRECCION_PRUEBAS = /^(https?:\/\/)?iphonemood-crm-pruebas(-[a-z0-9-]+)?\.vercel\.app\/?$/i;
+// El proyecto REAL se reconoce por su dominio de producción (Vercel elige el dominio propio más corto: iphonemood.com) o por
+// MM_ENTORNO=produccion. Nunca "por descarte" (revisión de Codex): lo que no se reconoce no es producción.
+const DOMINIOS_PRODUCCION = new Set(['iphonemood.com', 'www.iphonemood.com']);
 
-/** true si este proyecto NO es el de producción: MM_ENTORNO distinto de "produccion", o el proyecto de Vercel de pruebas. */
-function esPruebas() {
+/**
+ * 'produccion' | 'pruebas' | 'local' (fuera de Vercel: esta computadora) | null (un proyecto que no se reconoce, o señales de
+ * los dos lados a la vez). Solo 'produccion' (y 'local') usan la base real de respaldo; null no usa ninguna base.
+ */
+function identidad() {
   const e = entorno();
-  if (e !== '' && e !== 'produccion') return true;
-  return [process.env.VERCEL_PROJECT_PRODUCTION_URL, process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL]
-    .some((d) => DIRECCION_PRUEBAS.test(String(d || '').trim()));
+  const urls = [process.env.VERCEL_PROJECT_PRODUCTION_URL, process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL].map((d) => String(d || '').trim());
+  const dePruebas = (e !== '' && e !== 'produccion') || urls.some((d) => DIRECCION_PRUEBAS.test(d));
+  const deProduccion = e === 'produccion' || DOMINIOS_PRODUCCION.has(urls[0].toLowerCase().replace(/^https?:\/\//, '').replace(/\/$/, ''));
+  if (dePruebas && deProduccion) return null;
+  if (dePruebas) return 'pruebas';
+  if (deProduccion) return 'produccion';
+  if (!String(process.env.VERCEL || '').trim() && urls.every((d) => !d)) return 'local';
+  return null;
+}
+
+/** true si este proyecto NO es (seguro) el de producción: el de pruebas o uno que no se reconoce. */
+function esPruebas() {
+  const i = identidad();
+  return i !== 'produccion' && i !== 'local';
 }
 
 /** Una base de Supabase que no es la real: https://<ref de 20 letras>.supabase.co, sin nada más. */
@@ -43,12 +60,15 @@ function esLocal(url) {
 }
 
 /**
- * La base con la que hablan los módulos del servidor del CRM. En producción (o sin MM_ENTORNO): la variable o, si falta, el
- * respaldo de siempre (la real). En pruebas: SOLO otra base de Supabase (o esta computadora) con su clave; si no, VACÍAS.
+ * La base con la que hablan los módulos del servidor del CRM. En producción (o en esta computadora): la variable o, si falta,
+ * el respaldo de siempre (la real). En pruebas: SOLO otra base de Supabase (o esta computadora) con su clave; si no, VACÍAS.
+ * En un proyecto que no se reconoce: VACÍAS (no habla con ninguna base).
  */
 function base(urlRespaldo, anonRespaldo) {
   const url = process.env.SUPABASE_URL, anon = process.env.SUPABASE_ANON_KEY;
-  if (!esPruebas()) return { url: url || urlRespaldo, anon: anon || anonRespaldo };
+  const i = identidad();
+  if (i === 'produccion' || i === 'local') return { url: url || urlRespaldo, anon: anon || anonRespaldo };
+  if (i === null) { console.error('CRM sin identificar (ni el proyecto real ni el de pruebas): no habla con ninguna base.'); return { url: '', anon: '' }; }
   const bien = (baseDePruebasValida(url) || esLocal(url)) && String(anon || '').trim() !== '';
   if (!bien) console.error('CRM de pruebas sin su propia base: falta SUPABASE_URL (otra base, nunca la real) o SUPABASE_ANON_KEY.');
   return bien ? { url, anon } : { url: '', anon: '' };
@@ -58,13 +78,15 @@ function base(urlRespaldo, anonRespaldo) {
 function config(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'GET') { res.setHeader('Allow', 'GET'); res.status(405).json({ error: 'Método no permitido' }); return; }
-  // El proyecto real lo dice (sin claves: el navegador usa las de config.js). Así config.js nunca elige la base real por
-  // descarte en una dirección que no conoce.
-  if (!esPruebas()) { res.status(200).json({ ENTORNO: 'produccion' }); return; }
+  // Solo el proyecto real RECONOCIDO dice "produccion" (sin claves: el navegador usa las de config.js). Uno que no se
+  // reconoce (o esta computadora) no da ninguna base: config.js deja el CRM sin base, nunca elige la real por descarte.
+  const i = identidad();
+  if (i === 'produccion') { res.status(200).json({ ENTORNO: 'produccion' }); return; }
+  if (i !== 'pruebas') { res.status(503).json({ error: 'No se pudo confirmar qué CRM es este: no se da ninguna base.' }); return; }
   const url = String(process.env.SUPABASE_URL || '').trim().replace(/\/$/, '');
   const anon = String(process.env.SUPABASE_ANON_KEY || '').trim();
   if (!baseDePruebasValida(url) || !anon) { res.status(503).json({ error: 'El CRM de pruebas no tiene su base configurada.' }); return; }
   res.status(200).json({ SUPABASE_URL: url, SUPABASE_ANON_KEY: anon, ENTORNO: 'pruebas' });
 }
 
-module.exports = { REF_PRODUCCION, esPruebas, baseDePruebasValida, base, config };
+module.exports = { REF_PRODUCCION, identidad, esPruebas, baseDePruebasValida, base, config };

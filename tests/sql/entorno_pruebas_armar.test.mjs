@@ -54,7 +54,7 @@ const SUPABASE_NUEVO = `
   CREATE TABLE IF NOT EXISTS auth.users (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), email TEXT UNIQUE);`;
 // La estructura de public "leída" de la real: el esquema mínimo sin lo que ya trae Supabase, más stock_a_pedido (corrido en la real).
 const estructuraPublic = sentencias(ESQUEMA_MINIMO).filter((x) => !/^(CREATE ROLE|CREATE SCHEMA|GRANT USAGE|ALTER DEFAULT|INSERT|DO )|^CREATE (OR REPLACE )?(FUNCTION|TABLE)( IF NOT EXISTS)? auth\./i.test(x.replace(/--[^\n]*\n/g, '').trim()))
-  .join('\n') + '\n' + SQL('stock_a_pedido.sql');
+  .join('\n') + '\n' + SQL('stock_a_pedido.sql') + '\nCREATE PROCEDURE public.proc_prueba() LANGUAGE sql AS $$ SELECT 1 $$;\n';
 
 async function levantar() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-armar-')); const port = 62000 + Math.floor(Math.random() * 3000);
@@ -82,6 +82,9 @@ try {
   await real.c.query(`INSERT INTO public.usuarios_autorizados (email, activo) VALUES ('real@real.invalid', true)`);
   // La real es más cerrada que lo que Supabase da por defecto a lo nuevo (pg_dump no escribe estos REVOKE).
   await real.c.query(`REVOKE ALL ON public.stock FROM anon; REVOKE EXECUTE ON FUNCTION public.is_authorized_user() FROM PUBLIC; GRANT EXECUTE ON FUNCTION public.is_authorized_user() TO authenticated`);
+  // Permisos por columna, con "puede darlo a otros" y un procedimiento (revisión de Codex, vuelta 2).
+  await real.c.query(`GRANT SELECT (nombre) ON public.stock TO anon; GRANT SELECT ON public.usuarios_autorizados TO authenticated WITH GRANT OPTION;
+    REVOKE ALL ON PROCEDURE public.proc_prueba() FROM PUBLIC; GRANT EXECUTE ON PROCEDURE public.proc_prueba() TO service_role`);
   await prueba.c.query(SUPABASE_NUEVO);
   // Las dos cuentas de Google de prueba ya entraron una vez al CRM de pruebas (auth.users las tiene).
   await prueba.c.query(`INSERT INTO auth.users (email) VALUES ('angel.prueba@prueba.invalid'), ('empleado.prueba@prueba.invalid')`);
@@ -104,6 +107,12 @@ try {
     has_function_privilege('anon', 'public.is_authorized_user()', 'EXECUTE') f, has_function_privilege('authenticated', 'public.is_authorized_user()', 'EXECUTE') g`)).rows[0];
   check('Paso 1: los permisos de anon/authenticated/PUBLIC quedan IGUALES a los de la real (aunque Supabase dé más por defecto)', JSON.stringify(await priv(prueba.c)) === JSON.stringify(await priv(real.c))
     && (await priv(prueba.c)).a === false && (await priv(prueba.c)).f === false && /iguales a los de la real/.test(r.out), JSON.stringify([await priv(prueba.c), await priv(real.c)]));
+  const priv2 = async (c) => (await c.query(`SELECT has_column_privilege('anon', 'public.stock', 'nombre', 'SELECT') col, has_column_privilege('anon', 'public.stock', 'cantidad', 'SELECT') otra,
+    has_table_privilege('authenticated', 'public.usuarios_autorizados', 'SELECT WITH GRANT OPTION') da, has_table_privilege('anon', 'public.usuarios_autorizados', 'SELECT') anonu,
+    has_function_privilege('service_role', 'public.proc_prueba()', 'EXECUTE') proc, has_function_privilege('anon', 'public.proc_prueba()', 'EXECUTE') procanon`)).rows[0];
+  const p2 = await priv2(prueba.c);
+  check('Paso 1: también iguales los permisos por COLUMNA, el WITH GRANT OPTION y los de un PROCEDIMIENTO (Codex 13, N4)', JSON.stringify(p2) === JSON.stringify(await priv2(real.c))
+    && p2.col === true && p2.otra === false && p2.da === true && p2.proc === true && p2.procanon === false, JSON.stringify([p2, await priv2(real.c)]));
   check('Paso 1: la real no cambió (solo lectura)', await cuenta(real.c, 'SELECT count(*) n FROM public.stock') === 1 && await cuenta(real.c, `SELECT count(*) n FROM pg_tables WHERE tablename='entorno_pruebas'`) === 0);
   r = correr('estructura', [real.uri, prueba.uri]);
   check('Paso 1 otra vez: FRENA (la base de pruebas ya tiene tablas)', r.code === 1 && /ya tiene/.test(r.out));

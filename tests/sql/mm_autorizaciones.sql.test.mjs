@@ -207,8 +207,24 @@ console.log('\n══ Mood Manager: foto de lo vendido (C16) y autorizaciones (C
   const sv = (await db.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, estado_producto, estado_funcional, bateria_pct) VALUES ('x','iphone','iPhone 12','128GB','Excelente','Funciona todo',90) RETURNING id`)).rows[0].id;
   const it = (await db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, precio_usd) VALUES ($1,$2,'x',300) RETURNING vendido_foto_origen o, vendido_referencia_motivo m`, [vieja, sv])).rows[0];
   const c12 = await alta(ctx, { valor: 100, equipo: { modelo: 'iPhone 12', capacidad: '128GB' } });
-  check('2 Renglón agregado más de 24 h después de registrar la venta: foto guardada con "foto_posterior_a_la_venta", no es referencia',
-    it.o === 'alta' && it.m === 'foto_posterior_a_la_venta' && c12.referencia === null, JSON.stringify([it, c12]));
+  check('2 Renglón agregado más de 24 h después de registrar la venta: SIN foto (no se reconstruye) y con "foto_posterior_a_la_venta"; no es referencia',
+    it.o === null && it.m === 'foto_posterior_a_la_venta' && c12.referencia === null, JSON.stringify([it, c12]));
+  // Desempate con la hora de carga FOTOGRAFIADA: dos ventas del mismo día a precios distintos; cambiar después la hora de
+  // carga de la venta viva no cambia cuál gana (revisión integral, vuelta 2).
+  const d1 = await vender(ctx, { modelo: 'iPhone 11', cap: '128GB', precio: 500, dias: 0 });
+  const d2 = await vender(ctx, { modelo: 'iPhone 11', cap: '128GB', precio: 520, dias: 0 });
+  const ref11 = async () => (await alta(ctx, { valor: 100, equipo: { modelo: 'iPhone 11', capacidad: '128GB' } })).referencia?.valor;
+  const gana0 = await ref11();
+  await db.query(`UPDATE public.ventas SET creado_en = now() + interval '1 hour' WHERE id = $1`, [d1.venta]);
+  const gana1 = await ref11();
+  check('2 El desempate entre ventas del mismo día usa la hora de carga fotografiada: cambiarla en la venta no cambia la referencia', gana0 === 520 && gana1 === 520, JSON.stringify([gana0, gana1]));
+  // Con un vínculo contemporáneo válido en la base, la verificación del 47 sigue toda ✅.
+  const vOk = await vender(ctx, { sinStock: true, modelo: 'iPhone 11', cap: '256GB', precio: 400, dias: 0 });
+  await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [vOk.stock, vOk.item]);
+  const fOk = (await db.query(`SELECT vendido_foto_origen o, vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [vOk.item])).rows[0];
+  check('2 (previo) hay un vínculo válido: foto "vinculo" sin motivo', fOk.o === 'vinculo' && fOk.m === null, JSON.stringify(fOk));
+  const ver = (await db.exec(SQL('mm_autorizaciones.sql'))).at(-1).rows;
+  check('2 Con un vínculo dentro de las 24 h (foto válida), volver a correr el 47 da todo ✅ (47.2 lo admite)', ver.every((r) => r.resultado === '✅'), JSON.stringify(ver));
 
   // Batería rara: vacía, no "corregida".
   const rara = await vender(ctx, { bateria: 0, modelo: 'iPhone 12', cap: '64GB' });

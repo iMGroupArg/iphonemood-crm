@@ -935,10 +935,13 @@ END $$;
 -- Los canjes AUTORIZADOS por un admin siguen valiendo (la autorización fue sobre ese valor y esa versión).
 CREATE OR REPLACE FUNCTION public.mm__presupuestos_al_cambiar_config(p_marca TEXT) RETURNS VOID
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
-DECLARE p public.mm_presupuestos; cfg public.canje_configuracion;
+DECLARE p public.mm_presupuestos; cfg public.canje_configuracion; v_ids UUID[]; v_id UUID;
 BEGIN
   SELECT * INTO cfg FROM public.canje_configuracion WHERE marca = p_marca;
-  FOR p IN SELECT pr.* FROM public.mm_presupuestos pr
+  -- Primero se juntan TODOS los afectados; después se bloquean (presupuestos por id, luego sus autorizaciones por id) y
+  -- recién entonces se procesa. Un FOR … FOR UPDATE bloquearía de a tramos (cursor) y podría tomar autorizaciones antes
+  -- que el resto de los presupuestos (revisión integral, vuelta 2).
+  v_ids := ARRAY(SELECT pr.id FROM public.mm_presupuestos pr
             WHERE pr.marca = p_marca AND pr.estado IN ('borrador_pendiente', 'vigente')
               AND EXISTS (SELECT 1 FROM jsonb_array_elements(pr.resumen -> 'canjes') e JOIN public.canje_versiones v
                             ON v.canje_id = (e ->> 'canjeId')::UUID AND v.version = (e ->> 'version')::INTEGER
@@ -948,7 +951,14 @@ BEGIN
                                         AND (CASE WHEN v.moneda = 'USD' THEN round(v.valor_centavos * COALESCE((pr.resumen #>> '{cotizacion,valor}')::NUMERIC, v.cotizacion)) ELSE v.valor_centavos END) * 100
                                             > cfg.umbral_porcentaje * round(v.referencia_usd_cent * COALESCE((pr.resumen #>> '{cotizacion,valor}')::NUMERIC, v.cotizacion)))
                                                                  OR (v.sin_referencia_motivo IN ('referencia_vencida', 'estado_sin_registrar') AND cfg.dias_referencia > v.dias_referencia)))))
-            ORDER BY pr.id FOR UPDATE LOOP
+            ORDER BY pr.id);
+  PERFORM 1 FROM public.mm_presupuestos WHERE id = ANY (v_ids) ORDER BY id FOR UPDATE;
+  PERFORM 1 FROM public.autorizaciones a, public.mm_presupuestos pr, jsonb_array_elements(pr.resumen -> 'canjes') e
+   WHERE pr.id = ANY (v_ids) AND a.objeto_tipo = 'canje' AND a.objeto_id = (e ->> 'canjeId')::UUID AND a.objeto_version = (e ->> 'version')::INTEGER
+   ORDER BY a.id FOR UPDATE OF a;
+  FOREACH v_id IN ARRAY v_ids LOOP
+    SELECT * INTO p FROM public.mm_presupuestos WHERE id = v_id;
+    CONTINUE WHEN p.estado NOT IN ('borrador_pendiente', 'vigente');
     UPDATE public.autorizaciones a SET estado = 'anulada', anulada_motivo = 'cambio de configuración del Plan Canje'
       FROM jsonb_array_elements(p.resumen -> 'canjes') e
      WHERE a.objeto_tipo = 'canje' AND a.objeto_id = (e ->> 'canjeId')::UUID AND a.objeto_version = (e ->> 'version')::INTEGER AND a.estado = 'pedida';

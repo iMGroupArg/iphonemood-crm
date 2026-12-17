@@ -721,5 +721,36 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
     !sr.a && !sr.b && !sr.c && !sr.d && !sr.e && !sr.f && sr.g, JSON.stringify(sr));
 }
 
+
+// ── 12 · Auditoría integral, vuelta 2 ───────────────────────────────────────────
+{
+  const ctx = await base();
+  const { db } = ctx;
+  await ventaReferencia(ctx, 600);
+  // El gancho de configuración junta todos los afectados, bloquea presupuestos y después autorizaciones, y recién procesa.
+  const g = (await db.query(`SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__presupuestos_al_cambiar_config(text)'::regprocedure`)).rows[0].prosrc;
+  const iP = g.indexOf('FROM public.mm_presupuestos WHERE id = ANY (v_ids) ORDER BY id FOR UPDATE'), iA = g.indexOf('ORDER BY a.id FOR UPDATE OF a'), iL = g.indexOf('FOREACH v_id IN ARRAY v_ids');
+  check('12 Cambio de configuración: bloquea TODOS los presupuestos afectados, después sus autorizaciones y recién entonces procesa (sin FOR … FOR UPDATE por tramos)',
+    iP > 0 && iP < iA && iA < iL && !/LOOP[\s\S]*FOR UPDATE LOOP/.test(g) && !/ORDER BY pr\.id FOR UPDATE LOOP/.test(g));
+  // Y sigue funcionando con varios presupuestos: bajar el umbral desactualiza los que corresponde.
+  const cfgVersion = async () => (await db.query(`SELECT version FROM public.canje_configuracion WHERE marca = 'im'`)).rows[0].version;
+  const ps = [];
+  for (const n of [41, 42, 43]) {
+    const c = await canje(ctx, { valor: 420, chat: n });                  // 70 %: aceptado con 75
+    ps.push((await presupuesto(ctx, { conversacion: conv(n), unidades: [await equipo(ctx)], canjes: [{ canjeId: c.id, version: 1 }], pago: null })).p);
+  }
+  { const cvv = await cfgVersion(); await comoWeb(db, 'authenticated', 'angel@prueba.invalid', () => db.query(`SELECT public.canje_configuracion_cambiar('im', 60, 30, $1)`, [cvv])); }
+  const est = [];
+  for (const p of ps) est.push((await leer(ctx, p.id)).cuerpo.presupuesto.estado);
+  check('12 Bajar el umbral con varios presupuestos afectados: los tres quedan desactualizados', est.every((e) => e === 'desactualizado'), JSON.stringify(est));
+  // usadoEn: si un admin usó el canje de un vendedor en un presupuesto propio, el vendedor ve "otro" (sin el número).
+  const cV = await canje(ctx, { valor: 300, chat: 44 }, 'lautaro');
+  const PA = (await presupuesto(ctx, { conversacion: conv(44), unidades: [await equipo(ctx)], canjes: [{ canjeId: cV.id, version: 1 }], pago: null }, 'angel')).p;
+  const lista = await rpcAnon(db, `SELECT public.mm_canjes_listar($1, $2::jsonb, 'im', $3, NULL) AS r`, [SECRETO_MM, actor('lautaro'), ref(44)]);
+  const mio = (lista?.cuerpo?.canjes || []).find((x) => x.id === cV.id);
+  check('12 usadoEn: un admin usó el canje del vendedor en un presupuesto propio → el vendedor ve "otro", nunca el número', PA && mio && mio.usadoEn === 'otro' && !JSON.stringify(lista).includes(String(PA.numero)),
+    JSON.stringify([PA?.numero, mio?.usadoEn]));
+}
+
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}\n`);
 process.exit(fail ? 1 : 0);

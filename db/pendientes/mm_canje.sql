@@ -394,15 +394,16 @@ BEGIN
 END $$;
 
 -- Lo que ve Mood Manager de un canje (§8.3). Nunca quién autorizó ni datos de la venta de referencia (solo precio y fecha).
--- usadoEn: el número del presupuesto que ya usa esta versión (la misma conversación: el canje solo se usa en presupuestos
--- de su chat). Se lee recién cuando existe la tabla (script 49); antes, siempre vacío.
+-- usadoEn: el número del presupuesto que ya usa esta versión, SOLO si es del mismo vendedor que el canje (quien ve el
+-- canje es su dueño o un admin; los dos ven ese presupuesto). Si es de otro (un admin usó el canje de un vendedor), dice
+-- "otro" sin el número. Se lee recién cuando existe la tabla (script 49); antes, siempre vacío.
 CREATE OR REPLACE FUNCTION public.mm__canje_publico(c public.canjes, v public.canje_versiones) RETURNS JSONB
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE a public.autorizaciones; v_usado TEXT;
 BEGIN
   SELECT * INTO a FROM public.autorizaciones WHERE objeto_tipo = 'canje' AND objeto_id = c.id AND objeto_version = v.version ORDER BY pedida_en DESC, id DESC LIMIT 1;
   IF v.presupuesto_id IS NOT NULL AND to_regclass('public.mm_presupuestos') IS NOT NULL THEN
-    EXECUTE 'SELECT numero::TEXT FROM public.mm_presupuestos WHERE id = $1 AND conversacion_ref = $2' INTO v_usado USING v.presupuesto_id, c.conversacion_ref;
+    EXECUTE 'SELECT numero::TEXT FROM public.mm_presupuestos WHERE id = $1 AND conversacion_ref = $2 AND vendedor_id = $3' INTO v_usado USING v.presupuesto_id, c.conversacion_ref, c.vendedor_id;
     v_usado := COALESCE(v_usado, 'otro');
   END IF;
   RETURN jsonb_build_object(

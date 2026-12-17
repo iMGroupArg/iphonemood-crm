@@ -75,6 +75,12 @@ BEGIN
 END $$;
 
 REVOKE ALL ON FUNCTION public.stock__estado_usado_estricto() FROM PUBLIC, anon, authenticated;
+-- Como en los scripts 44 a 49: tampoco service_role (Supabase se la da por defecto a toda función nueva).
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    REVOKE ALL ON FUNCTION public.stock__estado_usado_estricto() FROM service_role;
+  END IF;
+END $$;
 
 DROP TRIGGER IF EXISTS stock_estado_usado_estricto ON public.stock;
 CREATE TRIGGER stock_estado_usado_estricto

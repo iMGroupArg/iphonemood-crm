@@ -83,7 +83,9 @@ ALTER TABLE public.venta_items
   -- Lo que la venta decía al tomar la foto (revisión integral): si después cambia la fecha o se marca/desmarca regalo,
   -- la foto deja de valer en vez de pasar a ganar o a contar.
   ADD COLUMN IF NOT EXISTS vendido_venta_fecha DATE,
-  ADD COLUMN IF NOT EXISTS vendido_es_regalo   BOOLEAN;
+  ADD COLUMN IF NOT EXISTS vendido_es_regalo   BOOLEAN,
+  -- La hora de carga de la venta al fotografiar: desempata ventas del mismo día sin depender de la venta viva.
+  ADD COLUMN IF NOT EXISTS vendido_venta_creada TIMESTAMPTZ;
 -- El equipo fotografiado (mismo tipo que stock_id): volver a vincular ESE equipo conserva la foto; otro equipo la renueva.
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'venta_items' AND column_name = 'vendido_stock_id') THEN
@@ -149,6 +151,7 @@ BEGIN
       NEW.vendido_categoria := NULL; NEW.vendido_modelo := NULL; NEW.vendido_capacidad := NULL; NEW.vendido_estetico := NULL;
       NEW.vendido_funcional := NULL; NEW.vendido_bateria := NULL; NEW.vendido_precio_usd := NULL; NEW.vendido_stock_id := NULL;
       NEW.vendido_foto_en := NULL; NEW.vendido_foto_origen := NULL; NEW.vendido_venta_fecha := NULL; NEW.vendido_es_regalo := NULL;
+      NEW.vendido_venta_creada := NULL;
       NEW.vendido_referencia_motivo := COALESCE(OLD.vendido_referencia_motivo, 'foto_posterior_a_la_venta');
       RETURN NEW;
     END IF;
@@ -159,7 +162,7 @@ BEGIN
     NEW.vendido_precio_usd := OLD.vendido_precio_usd; NEW.vendido_stock_id := OLD.vendido_stock_id;
     NEW.vendido_foto_en := OLD.vendido_foto_en; NEW.vendido_foto_origen := OLD.vendido_foto_origen;
     NEW.vendido_referencia_motivo := OLD.vendido_referencia_motivo;
-    NEW.vendido_venta_fecha := OLD.vendido_venta_fecha; NEW.vendido_es_regalo := OLD.vendido_es_regalo;
+    NEW.vendido_venta_fecha := OLD.vendido_venta_fecha; NEW.vendido_es_regalo := OLD.vendido_es_regalo; NEW.vendido_venta_creada := OLD.vendido_venta_creada;
     -- Pasar el renglón a OTRA venta conserva la foto, pero ya no prueba esa venta: deja de valer como referencia.
     IF NEW.venta_id IS DISTINCT FROM OLD.venta_id AND OLD.vendido_foto_en IS NOT NULL THEN
       NEW.vendido_referencia_motivo := COALESCE(OLD.vendido_referencia_motivo, 'renglon_movido');
@@ -173,7 +176,15 @@ BEGIN
   NEW.vendido_funcional := NULL; NEW.vendido_bateria := NULL; NEW.vendido_precio_usd := NULL; NEW.vendido_stock_id := NULL;
   NEW.vendido_foto_en := NULL; NEW.vendido_foto_origen := NULL; NEW.vendido_referencia_motivo := 'sin_equipo_de_stock';
   NEW.vendido_venta_fecha := NULL; NEW.vendido_es_regalo := NULL;
+  NEW.vendido_venta_creada := NULL;
   IF NEW.stock_id IS NOT NULL THEN
+    -- Una venta registrada hace más de 24 h no se fotografía (alta o vínculo): el stock de hoy no prueba cómo era el
+    -- equipo vendido. Queda SIN foto y con el motivo (revisión integral, vuelta 2).
+    SELECT v.creado_en, v.fecha_venta INTO v_venta, v_fecha FROM public.ventas v WHERE v.id = NEW.venta_id;
+    IF v_venta IS NULL OR clock_timestamp() > v_venta + interval '24 hours' THEN
+      NEW.vendido_referencia_motivo := 'foto_posterior_a_la_venta';
+      RETURN NEW;
+    END IF;
     NEW.vendido_referencia_motivo := 'equipo_no_encontrado';
     SELECT st.categoria, st.modelo, st.storage, st.estado_producto, st.estado_funcional, st.bateria_pct INTO s
       FROM public.stock st WHERE st.id = NEW.stock_id;
@@ -190,6 +201,7 @@ BEGIN
       NEW.vendido_foto_origen := CASE TG_OP WHEN 'INSERT' THEN 'alta' ELSE 'vinculo' END;
       SELECT v.creado_en, v.fecha_venta INTO v_venta, v_fecha FROM public.ventas v WHERE v.id = NEW.venta_id;
       NEW.vendido_venta_fecha := v_fecha;
+      NEW.vendido_venta_creada := v_venta;
       NEW.vendido_es_regalo := COALESCE(NEW.es_regalo, FALSE);
       NEW.vendido_referencia_motivo := CASE WHEN v_venta IS NULL OR clock_timestamp() > v_venta + interval '24 hours'
                                               THEN 'foto_posterior_a_la_venta'
@@ -227,7 +239,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
   -- Vale la foto sin motivo y cuya venta sigue diciendo lo mismo que al fotografiarla (fecha, no regalo). La fecha y el
   -- orden salen de la foto, no de la venta viva: un cambio posterior la deja sin valor, nunca la hace ganar.
   WITH f AS (
-    SELECT vi.*, v.creado_en AS v_creado,
+    SELECT vi.*, vi.vendido_venta_creada AS v_creado,
            (vi.vendido_referencia_motivo IS NULL AND vi.vendido_venta_fecha IS NOT NULL AND v.fecha_venta = vi.vendido_venta_fecha
             AND vi.vendido_es_regalo IS FALSE AND COALESCE(vi.es_regalo, FALSE) = FALSE AND vi.venta_id = v.id) AS vale
       FROM public.venta_items vi
@@ -520,12 +532,14 @@ COMMIT;
 -- ── Verificación (✅ / ❌) ────────────────────────────────────────────────────
 SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
   SELECT '47.1' AS id, 'venta_items tiene las columnas de la foto y el disparador que la toma está prendido' AS control,
-         (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'venta_items' AND column_name LIKE 'vendido\_%') = 13
+         (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'venta_items' AND column_name LIKE 'vendido\_%') = 14
          AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.venta_items'::regclass AND tgname = 'venta_items_foto_tg' AND tgenabled IN ('O', 'A')) AS ok
   UNION ALL SELECT '47.2', 'Cada renglón tiene foto válida o el motivo por el que no vale; las ventas viejas, sin foto (no se reconstruyen con el stock de hoy)',
          NOT EXISTS (SELECT 1 FROM public.venta_items WHERE vendido_foto_en IS NULL AND vendido_referencia_motivo IS NULL)
          AND NOT EXISTS (SELECT 1 FROM public.venta_items WHERE vendido_foto_en IS NOT NULL AND vendido_stock_id IS NULL)
-         AND NOT EXISTS (SELECT 1 FROM public.venta_items WHERE vendido_foto_origen IN ('migracion', 'vinculo') AND vendido_referencia_motivo IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM public.venta_items WHERE vendido_foto_origen = 'migracion' AND vendido_referencia_motivo IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM public.venta_items WHERE vendido_foto_en IS NOT NULL AND vendido_referencia_motivo IS NULL
+                          AND (vendido_venta_creada IS NULL OR vendido_foto_en > vendido_venta_creada + interval '24 hours'))
          AND (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) LIKE '%vendido_referencia_motivo IS NULL%'
   UNION ALL SELECT '47.3', 'La referencia del Plan Canje usa la foto (equipo, precio y fecha), nunca el estado del stock en vivo',
          (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) LIKE '%vendido_modelo%'

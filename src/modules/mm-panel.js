@@ -22,6 +22,7 @@ const PanelMM = {
     if (/NO_AUTORIZADO/.test(m)) return 'Solo un admin comercial (con su cuenta vinculada) puede ver y cambiar esto.';
     if (/RUBRO_CAMBIADO/.test(m)) return 'Otro admin cambió ese rubro recién. Volvé a intentar.';
     if (/rubros_marca_0_3_0_ck/.test(m)) return 'En esta versión solo se puede presupuestar el rubro iphone.';
+    if (/rubros_marca_iphone_im_ck/.test(m)) return 'El rubro iphone es de iPhone Mood: en esta versión no se puede pasar a otra marca.';
     if (/herramienta/.test(m)) return 'Las herramientas del taller son de uso interno: nunca se presupuestan.';
     if (/mm_costos_valor_ck/.test(m)) return 'Revisá el valor: un porcentaje va de 0 a 100 y un fijo, de 0 a 100.000 USD.';
     if (/mm_costos_contado_ck/.test(m)) return 'Contado no lleva cantidad de cuotas.';

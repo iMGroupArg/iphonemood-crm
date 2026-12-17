@@ -102,6 +102,8 @@ console.log('\n══ Mood Manager: bloque B (rubros, cotización, financiación
   const habilitarAndroid = await falla(() => comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.rubro_marca_guardar('android', 'im', true)`)));
   const herrVend = await falla(() => comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.rubro_marca_guardar('herramienta', 'im', false, true)`)));
   check('2 Ni un admin puede habilitar otro rubro en 0.3.0 ni hacer vendible una herramienta (lo impide la tabla)', /rubros_marca_0_3_0_ck/.test(habilitarAndroid || '') && /rubros_marca_herramienta_ck/.test(herrVend || ''), `${habilitarAndroid} | ${herrVend}`);
+  const iphoneParfum = await falla(() => comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.rubro_marca_guardar('iphone', 'parfum', true)`)));
+  check('2 Ni un admin pasa el rubro iphone a IM Parfum en 0.3.0 (la misma regla que el servidor; lo impide la tabla)', /rubros_marca_iphone_im_ck/.test(iphoneParfum || ''), iphoneParfum);
   const empleado = await falla(() => comoWeb(db, 'authenticated', 'empleado@prueba.invalid', () => db.query(`SELECT public.rubro_marca_guardar('drones', 'im', false)`)));
   check('2 Quien no es admin comercial no toca los rubros (NO_AUTORIZADO)', /NO_AUTORIZADO/.test(empleado || ''), empleado);
   await comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`SELECT public.rubro_marca_guardar('drones', 'im', false)`));

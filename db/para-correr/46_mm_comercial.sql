@@ -55,6 +55,13 @@ CREATE TABLE IF NOT EXISTS public.rubros_marca (
   -- 0.3.0 habilita SOLO iphone (cambiarlo es un cambio de versión, no de configuración).
   CONSTRAINT rubros_marca_0_3_0_ck CHECK (rubro = 'iphone' OR NOT presupuestable_mm)
 );
+-- La marca del rubro iphone es iPhone Mood (como en el servidor, rubros.js): un admin no la puede pasar a IM Parfum en
+-- 0.3.0 (revisión integral: dos reglas de marca distintas dejaban simular con la otra marca).
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'rubros_marca_iphone_im_ck') THEN
+    ALTER TABLE public.rubros_marca ADD CONSTRAINT rubros_marca_iphone_im_ck CHECK (rubro <> 'iphone' OR marca = 'im');
+  END IF;
+END $$;
 ALTER TABLE public.rubros_marca ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.rubros_marca FROM PUBLIC, anon, authenticated;
 INSERT INTO public.rubros_marca (rubro, marca, presupuestable_mm, actualizado_por) VALUES

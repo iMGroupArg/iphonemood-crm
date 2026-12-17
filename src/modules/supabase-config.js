@@ -849,8 +849,9 @@ const DB = {
       esim: !!obj.esim, tiene_caja: !!obj.tieneCaja, numero_serie: obj.numeroSerie || null,
       destacado: !!obj.destacado, estado_inventario: obj.estadoInventario || 'disponible',
       imagen_url: obj.imagenUrl || null, combo_items: obj.comboItems || null,
-      // "a pedido" (script stock_a_pedido; iPhone con el 51). Siempre explícito para no perderlo al editar.
-      a_pedido: obj.aPedido === true
+      // "a pedido" (script stock_a_pedido; iPhone con el 51). Solo si el objeto lo trae: un objeto incompleto
+      // no le saca la marca a una ficha (en un alta sin el dato queda el valor de la base: no).
+      ...(typeof obj.aPedido === 'boolean' ? { a_pedido: obj.aPedido } : {})
     };
     if (idExistente) {
       let { error, count } = await supa.from('stock').update(row).eq('id', idExistente).select('id');

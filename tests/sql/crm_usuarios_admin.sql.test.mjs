@@ -53,7 +53,7 @@ const fila = async (db, email) => (await db.query(`SELECT * FROM public.usuarios
 
   const db = await base();
   const ver = (await db.exec(SQL('crm_usuarios_admin.sql'))).at(-1).rows;
-  check('1 Instalación: todos los controles ✅', ver.length === 4 && ver.every((r) => r.resultado === '✅'), JSON.stringify(ver));
+  check('1 Instalación: todos los controles ✅', ver.length === 5 && ver.every((r) => r.resultado === '✅'), JSON.stringify(ver));
   const admins = (await db.query(`SELECT email FROM public.usuarios_autorizados WHERE es_admin ORDER BY email`)).rows.map((r) => r.email);
   check('1 Quedan como administradores del CRM los admins comerciales vinculados (Angel y Franco), nadie más', JSON.stringify(admins) === JSON.stringify(['angel@prueba.invalid', 'franco@prueba.invalid']), JSON.stringify(admins));
   const ver2 = (await db.exec(SQL('crm_usuarios_admin.sql'))).at(-1).rows;
@@ -66,7 +66,7 @@ const fila = async (db, email) => (await db.query(`SELECT * FROM public.usuarios
 
   // ── 2 · Un empleado (autorizado, no admin) ──────────────────────────────────────────────────────────────────────
   const eAlta = await falla(() => web(db, 'empleado@prueba.invalid', `INSERT INTO public.usuarios_autorizados (email, nombre) VALUES ('nuevo@prueba.invalid', 'x')`));
-  check('2 Un empleado NO da acceso a nadie (lo frena la base)', /row-level security|violates/i.test(eAlta || ''), eAlta);
+  check('2 Un empleado NO da acceso a nadie (lo frena la base)', /row-level security|violates|USUARIOS_SOLO_ADMIN/i.test(eAlta || ''), eAlta);
   const nCambio = (await web(db, 'empleado@prueba.invalid', `UPDATE public.usuarios_autorizados SET activo = false WHERE email = 'otro@prueba.invalid' RETURNING id`)).rows.length;
   const nBaja = (await web(db, 'empleado@prueba.invalid', `DELETE FROM public.usuarios_autorizados WHERE email = 'otro@prueba.invalid' RETURNING id`)).rows.length;
   check('2 Un empleado NO desactiva ni borra a otro (0 filas afectadas)', nCambio === 0 && nBaja === 0 && (await fila(db, 'otro@prueba.invalid')).activo === true, `${nCambio} ${nBaja}`);
@@ -117,6 +117,53 @@ const fila = async (db, email) => (await db.query(`SELECT * FROM public.usuarios
     (await web(db, 'empleado@prueba.invalid', `SELECT public.is_authorized_user() a, public.is_crm_admin() b`)).rows[0].a === true
     && (await web(db, 'empleado@prueba.invalid', `SELECT public.is_crm_admin() b`)).rows[0].b === false);
   check('5 is_crm_admin() no la puede llamar anon', !!(await falla(() => comoWeb(db, 'anon', null, () => db.query(`SELECT public.is_crm_admin()`)))));
+}
+
+// ── 6 · Revisión de Codex (vuelta 1 de lo nuevo): A2, B1, B2, B3, B4 ───────────────────────────────────────────────
+{
+  const db = await base();
+  await db.exec(SQL('crm_usuarios_admin.sql'));
+  // A2: una función privilegiada que escribe la tabla en nombre de un empleado igual exige que sea administrador.
+  await db.exec(`CREATE FUNCTION public.prueba_privilegiada(p_email TEXT) RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
+    UPDATE public.usuarios_autorizados SET nombre = 'cambiado' WHERE email = p_email $$;
+    GRANT EXECUTE ON FUNCTION public.prueba_privilegiada(TEXT) TO authenticated;`);
+  const ePriv = await falla(() => web(db, 'empleado@prueba.invalid', `SELECT public.prueba_privilegiada('otro@prueba.invalid')`));
+  check('6 (A2) Una función privilegiada llamada por un empleado no le cambia nada a otro usuario (USUARIOS_SOLO_ADMIN)',
+    /USUARIOS_SOLO_ADMIN/.test(ePriv || '') && (await fila(db, 'otro@prueba.invalid')).nombre === 'Otro', ePriv);
+  // B1: TRUNCATE no pasa por las políticas: queda revocado.
+  const eTrunc = await falla(() => web(db, 'angel@prueba.invalid', `TRUNCATE public.usuarios_autorizados`));
+  const eTruncEmp = await falla(() => web(db, 'empleado@prueba.invalid', `TRUNCATE public.usuarios_autorizados CASCADE`));
+  check('6 (B1) Nadie vacía la tabla de usuarios desde la web (TRUNCATE revocado), ni un administrador',
+    /permission denied/i.test(eTrunc || '') && /permission denied/i.test(eTruncEmp || '') && (await db.query(`SELECT count(*)::int n FROM public.usuarios_autorizados`)).rows[0].n === 4, `${eTrunc} | ${eTruncEmp}`);
+  // B4: el historial se anota después del cambio: un "on conflict do nothing" no deja un alta falsa; un "do update", un solo cambio.
+  const antesH = (await db.query(`SELECT count(*)::int n FROM public.usuarios_autorizados_historial`)).rows[0].n;
+  await web(db, 'angel@prueba.invalid', `INSERT INTO public.usuarios_autorizados (email, nombre) VALUES ('otro@prueba.invalid', 'x') ON CONFLICT (email) DO NOTHING`);
+  const trasNada = (await db.query(`SELECT count(*)::int n FROM public.usuarios_autorizados_historial`)).rows[0].n;
+  await web(db, 'angel@prueba.invalid', `INSERT INTO public.usuarios_autorizados (email, nombre) VALUES ('otro@prueba.invalid', 'x') ON CONFLICT (email) DO UPDATE SET nombre = 'Otro 2'`);
+  const trasUpd = (await db.query(`SELECT accion FROM public.usuarios_autorizados_historial ORDER BY id`)).rows.slice(trasNada).map((r) => r.accion);
+  check('6 (B4) "On conflict do nothing" no deja un alta en el historial; "do update" deja un solo cambio',
+    trasNada === antesH && JSON.stringify(trasUpd) === JSON.stringify(['cambio']), JSON.stringify([antesH, trasNada, trasUpd]));
+  // B2: si por SQL se sacan TODOS los administradores, volver a correr el 50 no nombra a nadie (y el 50.1 lo muestra).
+  await db.query(`UPDATE public.usuarios_autorizados SET es_admin = false`);
+  const ver = (await db.exec(SQL('crm_usuarios_admin.sql'))).at(-1).rows;
+  check('6 (B2) Sin ningún administrador, volver a correr el 50 no nombra a nadie y el 50.1 queda en ❌ (lo demás ✅)',
+    (await db.query(`SELECT count(*)::int n FROM public.usuarios_autorizados WHERE es_admin`)).rows[0].n === 0
+    && ver.find((r) => r.id === '50.1').resultado === '❌' && ver.filter((r) => r.id !== '50.1').every((r) => r.resultado === '✅'), JSON.stringify(ver));
+}
+{
+  // B3: correos repetidos escritos distinto: la primera instalación no sigue y no cambia nada.
+  const dup = await base();
+  await dup.query(`INSERT INTO public.usuarios_autorizados (email, nombre) VALUES ('Angel@prueba.invalid ', 'Angel bis')`);
+  const eDup = await falla(() => dup.exec(SQL('crm_usuarios_admin.sql')));
+  await dup.exec('ROLLBACK');
+  const col = (await dup.query(`SELECT count(*)::int n FROM information_schema.columns WHERE table_name = 'usuarios_autorizados' AND column_name = 'es_admin'`)).rows[0].n;
+  check('6 (B3) Correos repetidos escritos distinto: el 50 no sigue, dice cómo verlos y no cambia nada', /repetidos/.test(eDup || '') && col === 0, eDup);
+  // B3: un correo con mayúsculas no queda como administrador (nunca coincidiría con la cuenta) y el 50 no sigue si no queda otro.
+  const may = await base();
+  await may.query(`UPDATE public.usuarios_autorizados SET email = upper(email) WHERE email IN ('angel@prueba.invalid', 'franco@prueba.invalid')`);
+  const eMay = await falla(() => may.exec(SQL('crm_usuarios_admin.sql')));
+  await may.exec('ROLLBACK');
+  check('6 (B3) Con los correos de los admins en mayúsculas no nombra a nadie y no sigue', /No hay ningún administrador comercial/.test(eMay || ''), eMay);
 }
 
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`);

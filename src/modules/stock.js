@@ -1342,8 +1342,12 @@ const Stock = {
 
   // ===== FORMULARIO =====
 
+  // Una ficha con unidades reales (IMEI o cantidad) no pasa a "a pedido": se crea una ficha nueva a pedido.
+  _tieneUnidadesReales(p) { return !!p && !p.aPedido && ((p.imeis || []).length > 0 || this.stockReal(p) > 0); },
+
   openDrawer(mode, id) {
     const existing = mode === 'edit' ? State.stock.find(x => x.id === id) : null;
+    this._fichaEditada = existing || null;
     const p = existing || {
       cat: 'iphone', nombre: '', costoUSD: '', cotiz: State.refBlue, precioARS: '', proveedor: 'Gonza', custodio: '', notas: '',
       imeis: [], cantidad: 0, cantidadDeclarada: 1, precioReventa: null, precioMayorista: null, costoReparacion: 0,
@@ -1966,11 +1970,17 @@ const Stock = {
     const marcado = cat === 'iphone' && !!document.getElementById('f-apedido')?.checked;
     const imeiWrap = document.getElementById('f-imei-wrap');
     if (imeiWrap) imeiWrap.style.display = marcado ? 'none' : (this.CATS_IMEI.includes(cat) ? 'block' : 'none');
+    if (marcado && this._tieneUnidadesReales(this._fichaEditada)) {
+      document.getElementById('f-apedido').checked = false;
+      if (imeiWrap) imeiWrap.style.display = this.CATS_IMEI.includes(cat) ? 'block' : 'none';
+      toast('Este producto tiene unidades reales: no puede pasar a pedido. Creá una ficha nueva a pedido.');
+      return;
+    }
     if (marcado) {
       if (this.pendingImeis.length) { toast('Un iPhone a pedido no lleva IMEI: se sacaron los cargados.'); this.pendingImeis = []; this.renderImeiChips(); }
       this._setCantidad(0);
       const est = document.getElementById('f-estado');
-      if (est && !/nuevo|sellado/i.test(est.value || '')) est.value = 'Nuevo / Sellado';
+      if (est && est.value !== 'Nuevo / Sellado') est.value = 'Nuevo / Sellado';
     }
   },
 
@@ -2283,9 +2293,10 @@ const Stock = {
     // A pedido: solo iPhone desde este formulario. En otro rubro se conserva lo que ya tenía la fila (no se pisa).
     const aPedido = cat === 'iphone' ? !!document.getElementById('f-apedido')?.checked : !!(id && State.stock.find(x => x.id === id)?.aPedido);
     if (cat === 'iphone' && aPedido) {
+      if (this._tieneUnidadesReales(id ? State.stock.find(x => x.id === id) : null)) { toast('Este producto tiene unidades reales: no puede pasar a pedido. Creá una ficha nueva a pedido.'); restoreBtn(); return; }
       if (this.pendingImeis.length) { toast('Un iPhone a pedido no lleva IMEI.'); restoreBtn(); return; }
       if (cantidadNueva !== 0) { toast('Un iPhone a pedido va con 0 unidades (no hay unidad física).'); restoreBtn(); return; }
-      if (!/nuevo|sellado/i.test(estadoProducto)) { toast('Solo un iPhone nuevo / sellado puede estar a pedido.'); restoreBtn(); return; }
+      if (estadoProducto !== 'Nuevo / Sellado') { toast('Solo un iPhone nuevo / sellado puede estar a pedido.'); restoreBtn(); return; }
     }
 
     const existing = id ? State.stock.find(x => x.id === id) : null;

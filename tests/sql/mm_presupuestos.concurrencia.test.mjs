@@ -286,6 +286,45 @@ try {
     check('6 Pasados los 10 minutos queda incierto (pudo llegar), la operación hecha y NO hay un segundo intento automático',
       r1.cuerpo.envios === 1 && l.envio === 'incierto' && l.pudoLlegar === true && (await reconciliar(a, opE)).cuerpo.estado === 'hecha' && intentos === 1, JSON.stringify([r1, l]));
   }
+
+  // ── 7 · iPhone a pedido (script 51, revisión de Codex C2): venta y conversión simultáneas ──────────────
+  {
+    await admin.query(SQL('stock_a_pedido.sql'));
+    await admin.query(SQL('stock_iphone_a_pedido.sql'));
+    const ficha = async () => (await admin.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, color, estado_producto, precio_ars, cotizacion, costo_usd, cantidad, estado_inventario)
+        VALUES ('iPhone 16 128GB','iphone','iPhone 16','128GB','Negro','Nuevo / Sellado',1200000,1200,700,0,'disponible') RETURNING id`)).rows[0].id;
+    const venta = async () => (await admin.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('x','cerrada', current_date) RETURNING id`)).rows[0].id;
+    const renglon = (c, v, s) => c.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, costo_usd, precio_usd, es_regalo) VALUES ($1,$2,'x',700,1000,false)`, [v, s]);
+
+    // La venta llega primero (sin confirmar): la conversión espera y, al confirmarse la venta, se rechaza.
+    const x = await ficha(); const v1 = await venta();
+    await a.query('BEGIN'); await renglon(a, v1, x);
+    const conv1 = sinError(b.query(`UPDATE public.stock SET a_pedido = true WHERE id = $1`, [x]));
+    const espero1 = await esperaBloqueo(admin, b.pid);
+    await a.query('COMMIT');
+    const r1 = await conv1;
+    check('7 Venta primero: la conversión a pedido ESPERA y después se rechaza (IPHONE_VENDIDO_NO_PASA_A_PEDIDO)',
+      espero1 && !r1.ok && /IPHONE_VENDIDO_NO_PASA_A_PEDIDO/.test(r1.e), JSON.stringify([espero1, r1]));
+
+    // La conversión llega primero (sin confirmar): la venta espera y, al confirmarse la conversión, se rechaza.
+    const y = await ficha(); const v2 = await venta();
+    await b.query('BEGIN'); await b.query(`UPDATE public.stock SET a_pedido = true WHERE id = $1`, [y]);
+    const vend2 = sinError(renglon(a, v2, y));
+    const espero2 = await esperaBloqueo(admin, a.pid);
+    await b.query('COMMIT');
+    const r2 = await vend2;
+    const n2 = (await admin.query(`SELECT count(*)::int n FROM public.venta_items WHERE stock_id = $1`, [y])).rows[0].n;
+    check('7 Conversión primero: la venta ESPERA y después se rechaza (IPHONE_A_PEDIDO_NO_SE_VENDE); ningún renglón',
+      espero2 && !r2.ok && /IPHONE_A_PEDIDO_NO_SE_VENDE/.test(r2.e) && n2 === 0, JSON.stringify([espero2, r2, n2]));
+
+    // Dos ventas simultáneas del mismo producto no se esperan entre sí (la traba es compartida).
+    const z = await ficha(); const v3 = await venta();
+    await a.query('BEGIN'); await b.query('BEGIN');
+    await renglon(a, v3, z);
+    const t0 = Date.now(); const r3 = await sinError(renglon(b, v3, z)); const ms = Date.now() - t0;
+    await a.query('COMMIT'); await b.query('COMMIT');
+    check('7 Dos renglones del mismo producto a la vez: ninguno espera al otro', r3.ok && ms < 2000, JSON.stringify([r3, ms]));
+  }
 } catch (e) {
   fail++;
   console.log(' FALLA │ el banco se cortó: ' + String(e.stack || e).slice(0, 900));

@@ -220,6 +220,29 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
     /IPHONE_A_PEDIDO_NO_SE_VENDE/.test(venderAp || '') && /IPHONE_A_PEDIDO_NO_SE_VENDE/.test(cambiarAAp || '') && !!renglon, `${venderAp} | ${cambiarAAp}`);
   const unidadesAp = (await db.query(`SELECT cantidad, imeis FROM public.stock WHERE id = $1`, [ap])).rows[0];
   check('3 El equipo a pedido sigue con 0 unidades y sin IMEI (ninguna unidad ficticia)', unidadesAp.cantidad === 0 && (unidadesAp.imeis || []).length === 0, JSON.stringify(unidadesAp));
+  // Revisión de Codex (C1): estado exacto, rubro sin espacios, cantidad explícita.
+  const ambiguos = [];
+  for (const est of ['Usado como nuevo', 'No sellado', 'Reacondicionado como nuevo', 'nuevo']) {
+    ambiguos.push(await falla(() => db.query(`INSERT INTO public.stock (nombre, categoria, estado_producto, cantidad, a_pedido) VALUES ('iPhone 16', 'iphone', $1, 0, true)`, [est])));
+  }
+  const conEspacios = await falla(() => db.query(`INSERT INTO public.stock (nombre, categoria, estado_producto, cantidad, a_pedido) VALUES ('iPhone 16', ' iPhone ', 'Usado', 1, true)`));
+  const androidEsp = await falla(() => db.query(`INSERT INTO public.stock (nombre, categoria, estado_producto, cantidad, a_pedido) VALUES ('Galaxy', 'Android ', 'Nuevo / Sellado', 0, true)`));
+  const sinCantidad = await falla(() => db.query(`INSERT INTO public.stock (nombre, categoria, estado_producto, cantidad, a_pedido) VALUES ('iPhone 16', 'iphone', 'Nuevo / Sellado', NULL, true)`));
+  const espaciosOk = (await db.query(`INSERT INTO public.stock (nombre, categoria, estado_producto, cantidad, a_pedido) VALUES ('iPhone 16e', 'iPhone ', ' Nuevo / Sellado ', 0, true) RETURNING id`)).rows[0]?.id;
+  check('3 (C1) Estados que solo "contienen" nuevo/sellado, rubros con espacios y cantidad vacía: rechazados; "iPhone " nuevo / sellado con 0: admitido',
+    [...ambiguos, conEspacios, androidEsp, sinCantidad].every((e) => /stock_a_pedido_sin_imei/.test(e || '')) && !!espaciosOk, JSON.stringify([...ambiguos, conEspacios, androidEsp, sinCantidad]));
+  // Revisión de Codex (C2): lo vendido no pasa a pedido (marcándolo ni cambiando el rubro); lo no vendido sí.
+  await db.query(`UPDATE public.stock SET cantidad = 0, imeis = '{}' WHERE id = $1`, [real]);
+  const vendidoAp = await falla(() => db.query(`UPDATE public.stock SET a_pedido = true WHERE id = $1`, [real]));
+  const otroRubro = (await db.query(`INSERT INTO public.stock (nombre, categoria, estado_producto, cantidad, a_pedido) VALUES ('Funda', 'accesorio', 'Nuevo / Sellado', 0, true) RETURNING id`)).rows[0].id;
+  await db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, precio_usd) VALUES ($1, $2, 'x', 10)`, [vta, otroRubro]);
+  const rubroAIphone = await falla(() => db.query(`UPDATE public.stock SET categoria = 'iphone' WHERE id = $1`, [otroRubro]));
+  const libre = await equipo(ctx, { nombre: 'iPhone 17 128GB', modelo: 'iPhone 17', cantidad: 0 });
+  const libreAp = await falla(() => db.query(`UPDATE public.stock SET a_pedido = true WHERE id = $1`, [libre]));
+  const apSigue = await falla(() => db.query(`UPDATE public.stock SET precio_ars = precio_ars + 1, a_pedido = true WHERE id = $1`, [ap]));
+  check('3 (C2) Una ficha ya vendida no pasa a iPhone a pedido (marca o rubro); una sin ventas sí; editar un a pedido sigue andando',
+    /IPHONE_VENDIDO_NO_PASA_A_PEDIDO/.test(vendidoAp || '') && /IPHONE_VENDIDO_NO_PASA_A_PEDIDO/.test(rubroAIphone || '') && libreAp === null && apSigue === null,
+    JSON.stringify([vendidoAp, rubroAIphone, libreAp, apSigue]));
   const ag = await equipo(ctx, { nombre: 'iPhone 14 128GB', modelo: 'iPhone 14', cantidad: 0 });
   const cat = await rpcAnon(db, `SELECT public.mm_catalogo($1, $2::jsonb, 'im') AS r`, [SECRETO_MM, actor('lautaro')]);
   const enCat = cat.cuerpo.unidades.find((u) => u.id === ap);

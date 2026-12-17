@@ -87,7 +87,7 @@ const DB = {
         estadoProducto: s.estado_producto || '', estadoFuncional: s.estado_funcional || null, grado: s.grado || 'Sin grado',
         esim: !!s.esim, tieneCaja: !!s.tiene_caja, numeroSerie: s.numero_serie || '',
         destacado: !!s.destacado, estadoInventario: s.estado_inventario || 'disponible',
-        imagenUrl: s.imagen_url || '', comboItems: s.combo_items || ''
+        imagenUrl: s.imagen_url || '', comboItems: s.combo_items || '', aPedido: s.a_pedido === true
       };
     });
 
@@ -848,7 +848,9 @@ const DB = {
       estado_funcional: obj.estadoFuncional || null,
       esim: !!obj.esim, tiene_caja: !!obj.tieneCaja, numero_serie: obj.numeroSerie || null,
       destacado: !!obj.destacado, estado_inventario: obj.estadoInventario || 'disponible',
-      imagen_url: obj.imagenUrl || null, combo_items: obj.comboItems || null
+      imagen_url: obj.imagenUrl || null, combo_items: obj.comboItems || null,
+      // "a pedido" (script stock_a_pedido; iPhone con el 51). Siempre explícito para no perderlo al editar.
+      a_pedido: obj.aPedido === true
     };
     if (idExistente) {
       let { error, count } = await supa.from('stock').update(row).eq('id', idExistente).select('id');
@@ -1840,12 +1842,16 @@ const Auth = {
     return { data, error };
   },
 
+  // La base (script 50) solo deja a un administrador, y nunca sobre sí mismo ni sobre otro administrador: si no lo
+  // permite, no se afecta ninguna fila o vuelve un error. Las dos cosas se informan como error.
   async quitarUsuarioAutorizado(id) {
-    await supa.from('usuarios_autorizados').delete().eq('id', id);
+    const { data, error } = await supa.from('usuarios_autorizados').delete().eq('id', id).select('id');
+    return { error: error || (!data || !data.length ? { message: 'NO_AUTORIZADO' } : null) };
   },
 
   async toggleUsuarioActivo(id, activo) {
-    await supa.from('usuarios_autorizados').update({ activo }).eq('id', id);
+    const { data, error } = await supa.from('usuarios_autorizados').update({ activo }).eq('id', id).select('id');
+    return { error: error || (!data || !data.length ? { message: 'NO_AUTORIZADO' } : null) };
   },
 
   escucharCambiosDeSesion(callback) {

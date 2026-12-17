@@ -28,8 +28,8 @@
 --  DISPONIBILIDAD (decisión 2.2): un equipo "a pedido" es una fila con stock.a_pedido = true (la clasificación que ya
 --  tiene el CRM). Se presupuesta con stock 0, se marca "a_pedido" en el presupuesto y el cliente ve que está sujeto a
 --  confirmación de disponibilidad y plazo. Con unidades en stock es entrega inmediata aunque tenga la marca. Un agotado
---  SIN a_pedido no se presupuesta. HOY el CRM no deja marcar un iPhone
---  como a pedido (CHECK stock_a_pedido_sin_imei): hasta que Angel apruebe cómo, ningún iPhone aparece a pedido.
+--  SIN a_pedido no se presupuesta. Un iPhone a pedido existe recién con el script 51 (opción A de Angel): sin IMEI, 0
+--  unidades, nuevo/sellado, y nunca se vende (se vende la unidad real cuando llega). Un presupuesto no reserva ni vende.
 --
 --  CAMBIOS QUE INVALIDAN UN PRESUPUESTO (no se puede mandar más; su link deja de andar; los pedidos de autorización de
 --  TODOS sus canjes se anulan): un canje revalorado o rechazado; un cambio de configuración del Plan Canje que haría pedir

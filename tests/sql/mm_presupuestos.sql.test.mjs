@@ -196,8 +196,30 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
 {
   const ctx = await base();
   const { db } = ctx;
-  await db.query(`ALTER TABLE public.stock DROP CONSTRAINT IF EXISTS stock_a_pedido_sin_imei`);   // la propuesta para iPhone (pendiente de Angel)
+  // La regla de "a pedido" del CRM tal cual (sin iPhone) y después el 51 (opción A de Angel).
+  await db.exec(SQL('stock_a_pedido.sql'));
+  const antes51 = await falla(() => equipo(ctx, { nombre: 'iPhone 17 Pro 256GB', modelo: 'iPhone 17 Pro', aPedido: true, cantidad: 0, usd: 1500 }));
+  check('3 Sin el 51, el CRM no deja marcar un iPhone a pedido (la regla anterior)', /stock_a_pedido_sin_imei/.test(antes51 || ''), antes51);
+  const v51 = (await db.exec(SQL('stock_iphone_a_pedido.sql'))).at(-1).rows;
+  check('3 El 51 se instala con todos los controles ✅ (y se puede correr dos veces)', v51.every((r) => r.resultado === '✅')
+    && (await db.exec(SQL('stock_iphone_a_pedido.sql'))).at(-1).rows.every((r) => r.resultado === '✅'), JSON.stringify(v51));
+  const conUnidad = await falla(() => equipo(ctx, { nombre: 'iPhone 17 256GB', modelo: 'iPhone 17', aPedido: true, cantidad: 1 }));
+  const usado = await falla(() => equipo(ctx, { nombre: 'iPhone 13 128GB', modelo: 'iPhone 13', aPedido: true, cantidad: 0, estado: 'Excelente', funcional: 'Funciona todo', bateria: 88 }));
+  const conImei = await falla(() => db.query(`INSERT INTO public.stock (nombre, categoria, estado_producto, cantidad, imeis, a_pedido) VALUES ('iPhone 16', 'iphone', 'Nuevo / Sellado', 0, ARRAY['356000000000001'], true)`));
+  const android = await falla(() => db.query(`INSERT INTO public.stock (nombre, categoria, estado_producto, cantidad, a_pedido) VALUES ('Galaxy', 'android', 'Nuevo / Sellado', 0, true)`));
+  check('3 Un iPhone a pedido solo sin IMEI, con 0 unidades y nuevo/sellado; Android sigue sin poder estar a pedido',
+    [conUnidad, usado, conImei, android].every((e) => /stock_a_pedido_sin_imei/.test(e || '')), JSON.stringify([conUnidad, usado, conImei, android]));
   const ap = await equipo(ctx, { nombre: 'iPhone 17 Pro 256GB', modelo: 'iPhone 17 Pro', aPedido: true, cantidad: 0, usd: 1500 });
+  // Nunca se vende una unidad que no existe: ni al cargar la venta ni cambiando el equipo de un renglón.
+  const vta = (await db.query(`INSERT INTO public.ventas (cliente, estado, fecha_venta) VALUES ('x', 'cerrada', current_date) RETURNING id`)).rows[0].id;
+  const venderAp = await falla(() => db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, precio_usd) VALUES ($1, $2, 'x', 1500)`, [vta, ap]));
+  const real = await equipo(ctx, { nombre: 'iPhone 15 128GB', modelo: 'iPhone 15' });
+  const renglon = (await db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, precio_usd) VALUES ($1, $2, 'x', 1000) RETURNING id`, [vta, real])).rows[0].id;
+  const cambiarAAp = await falla(() => db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [ap, renglon]));
+  check('3 Un iPhone a pedido no se puede vender (alta del renglón ni cambio de equipo); un iPhone con unidad sí',
+    /IPHONE_A_PEDIDO_NO_SE_VENDE/.test(venderAp || '') && /IPHONE_A_PEDIDO_NO_SE_VENDE/.test(cambiarAAp || '') && !!renglon, `${venderAp} | ${cambiarAAp}`);
+  const unidadesAp = (await db.query(`SELECT cantidad, imeis FROM public.stock WHERE id = $1`, [ap])).rows[0];
+  check('3 El equipo a pedido sigue con 0 unidades y sin IMEI (ninguna unidad ficticia)', unidadesAp.cantidad === 0 && (unidadesAp.imeis || []).length === 0, JSON.stringify(unidadesAp));
   const ag = await equipo(ctx, { nombre: 'iPhone 14 128GB', modelo: 'iPhone 14', cantidad: 0 });
   const cat = await rpcAnon(db, `SELECT public.mm_catalogo($1, $2::jsonb, 'im') AS r`, [SECRETO_MM, actor('lautaro')]);
   const enCat = cat.cuerpo.unidades.find((u) => u.id === ap);

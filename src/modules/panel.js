@@ -1155,13 +1155,16 @@ const Panel = {
   },
 
   usuariosView() {
+    const esAdmin = !!(window.Auth && Auth.usuario && Auth.usuario.esAdmin);
     return `
       <h3 style="font-size:13px;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:.4px;margin-bottom:12px;border-bottom:1px solid var(--border);padding-bottom:8px">Usuarios y accesos</h3>
       <div style="background:var(--blue-light);border-radius:8px;padding:10px 12px;margin-bottom:14px;font-size:11.5px;color:var(--blue)">
         <i class="ti ti-info-circle"></i> Solo las cuentas de Gmail listadas acá pueden iniciar sesión en la app. Si alguien intenta entrar con un email que no está en esta lista, va a ver un mensaje de acceso denegado.
       </div>
       <div id="usuarios-list" style="margin-bottom:14px"><div class="empty-state"><i class="ti ti-loader-2"></i>Cargando usuarios...</div></div>
-      <div class="card">
+      ${esAdmin ? '' : `<div style="background:var(--bg-elevated);border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-size:11.5px;color:var(--text-secondary)">
+        <i class="ti ti-lock"></i> Solo los administradores (Angel y Franco) pueden dar, modificar o quitar accesos.</div>`}
+      <div class="card" style="${esAdmin ? '' : 'display:none'}">
         <div class="card-title" style="margin-bottom:10px"><i class="ti ti-user-plus"></i> Agregar acceso</div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px">
           <div><label style="font-size:11px;color:var(--text-secondary);font-weight:600">Email de Gmail</label><input type="email" id="new-user-email" placeholder="persona@gmail.com" style="width:100%;font-size:12px;padding:7px 10px;border:1px solid var(--border-strong);border-radius:8px;margin-top:4px"></div>
@@ -1177,15 +1180,22 @@ const Panel = {
     const host = document.getElementById('usuarios-list');
     if (!host) return;
     if (!usuarios.length) { host.innerHTML = `<div class="empty-state"><i class="ti ti-user-off"></i>Todavía no hay usuarios autorizados cargados</div>`; return; }
+    // Solo un administrador ve los controles, y nunca sobre sí mismo ni sobre otro administrador (la base lo exige igual).
+    const yo = String((Auth.usuario && Auth.usuario.email) || '').toLowerCase();
+    const puede = (u) => !!(Auth.usuario && Auth.usuario.esAdmin) && !u.es_admin && String(u.email || '').toLowerCase() !== yo
+      && /^[0-9A-Za-z-]{1,64}$/.test(String(u.id));   // el id va dentro de un onclick: solo letras, números y guiones
+    const esc = State.esc;
     host.innerHTML = usuarios.map(u => `
       <div style="display:flex;align-items:center;gap:10px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:10px;padding:10px 14px;margin-bottom:8px">
-        <div class="av">${(u.nombre || u.email).substring(0,2).toUpperCase()}</div>
+        <div class="av">${esc((u.nombre || u.email || '').substring(0,2).toUpperCase())}</div>
         <div style="flex:1;min-width:0">
-          <div style="font-size:12.5px;font-weight:600">${u.nombre || '(sin nombre)'}</div>
-          <div style="font-size:11px;color:var(--text-secondary);word-break:break-all">${u.email}</div>
+          <div style="font-size:12.5px;font-weight:600">${esc(u.nombre || '(sin nombre)')}${u.es_admin ? ' <span class="badge b-blue">Admin</span>' : ''}</div>
+          <div style="font-size:11px;color:var(--text-secondary);word-break:break-all">${esc(u.email)}</div>
         </div>
-        <span class="badge ${u.activo ? 'b-green' : 'b-gray'}" style="cursor:pointer" onclick="Panel.toggleUsuario('${u.id}', ${!u.activo})">${u.activo ? 'Activo' : 'Inactivo'}</span>
-        <button class="btn btn-sm" style="color:var(--red)" onclick="Panel.quitarUsuario('${u.id}','${u.email}')">🗑️</button>
+        ${puede(u)
+          ? `<span class="badge ${u.activo ? 'b-green' : 'b-gray'}" style="cursor:pointer" onclick="Panel.toggleUsuario('${esc(u.id)}', ${!u.activo})">${u.activo ? 'Activo' : 'Inactivo'}</span>
+             <button class="btn btn-sm" style="color:var(--red)" onclick="Panel.quitarUsuario('${esc(u.id)}')">🗑️</button>`
+          : `<span class="badge ${u.activo ? 'b-green' : 'b-gray'}">${u.activo ? 'Activo' : 'Inactivo'}</span>`}
       </div>
     `).join('');
   },
@@ -1200,6 +1210,7 @@ const Panel = {
     const { error } = await Auth.agregarUsuarioAutorizado(email, nombre);
     if (error) {
       if (error.code === '23505') alert('Ese email ya tiene acceso autorizado.');
+      else if (error.code === '42501' || /row-level security/i.test(error.message || '')) alert('Solo los administradores pueden dar acceso.');
       else { alert('Hubo un problema agregando el usuario.'); console.error(error); }
       return;
     }
@@ -1209,14 +1220,24 @@ const Panel = {
     toast(`${email} ya puede iniciar sesión en la app con su cuenta de Google.`);
   },
 
+  mensajeUsuarios(error) {
+    const m = String((error && error.message) || '');
+    if (/USUARIOS_PROPIO/.test(m)) return 'No podés modificarte ni quitarte el acceso a vos mismo.';
+    if (/USUARIOS_OTRO_ADMIN/.test(m)) return 'Un administrador no se modifica ni se quita desde acá.';
+    if (/USUARIOS_ADMIN_SOLO_SQL/.test(m)) return 'Los administradores se nombran desde la base, no desde acá.';
+    return 'Solo los administradores pueden modificar o quitar accesos.';
+  },
+
   async toggleUsuario(id, nuevoEstado) {
-    await Auth.toggleUsuarioActivo(id, nuevoEstado);
+    const { error } = await Auth.toggleUsuarioActivo(id, nuevoEstado);
+    if (error) alert(this.mensajeUsuarios(error));
     this.cargarUsuarios();
   },
 
-  async quitarUsuario(id, email) {
-    if (!confirm(`¿Quitar el acceso de ${email}? Esa persona ya no va a poder iniciar sesión.`)) return;
-    await Auth.quitarUsuarioAutorizado(id);
+  async quitarUsuario(id) {
+    if (!confirm('¿Quitar este acceso? Esa persona ya no va a poder iniciar sesión.')) return;
+    const { error } = await Auth.quitarUsuarioAutorizado(id);
+    if (error) alert(this.mensajeUsuarios(error));
     this.cargarUsuarios();
   },
 

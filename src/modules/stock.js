@@ -1428,7 +1428,14 @@ const Stock = {
                   <div class="hint" style="font-size:10px;color:var(--text-secondary);margin-top:3px">Se marca "Vendido" automáticamente cuando una venta agota el stock. Podés ajustarlo manualmente si lo necesitás (ej: marcar como Reservado).</div>
                 </div>
 
-                <div id="f-imei-wrap" style="margin-bottom:12px;display:${esIMEI?'block':'none'}">
+                <div id="f-apedido-wrap" style="margin-bottom:12px;display:${p.cat==='iphone'?'block':'none'};background:var(--blue-light);border-radius:8px;padding:10px 12px">
+                  <label style="display:flex;align-items:flex-start;gap:8px;font-size:12px;cursor:pointer">
+                    <input type="checkbox" id="f-apedido" ${p.aPedido?'checked':''} onchange="Stock.onAPedidoChange()" style="width:14px;height:14px;margin-top:2px">
+                    <span><b>A pedido</b>: no hay unidad física. Mood Manager lo ofrece "sujeto a confirmación de disponibilidad y plazo de entrega".
+                    Solo iPhone nuevo / sellado, sin IMEI y con 0 unidades. No se puede vender: cuando llega, se carga como unidad con su IMEI.</span>
+                  </label>
+                </div>
+                <div id="f-imei-wrap" style="margin-bottom:12px;display:${esIMEI && !(p.cat==='iphone' && p.aPedido)?'block':'none'}">
                   <label style="font-size:11px;color:var(--text-secondary);font-weight:600;display:block;margin-bottom:4px">IMEI <span style="font-weight:400">(opcional)</span> <span style="font-weight:400" id="imei-count">(${(p.imeis||[]).length} cargados)</span></label>
                   <div id="imei-chips-wrap" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px"></div>
                   <div style="display:flex;gap:6px">
@@ -1953,7 +1960,22 @@ const Stock = {
     }
   },
 
+  // iPhone a pedido (decisión 2.2, opción A; la base lo exige con el script 51): sin IMEI, 0 unidades, nuevo/sellado.
+  onAPedidoChange() {
+    const cat = document.getElementById('f-cat')?.value;
+    const marcado = cat === 'iphone' && !!document.getElementById('f-apedido')?.checked;
+    const imeiWrap = document.getElementById('f-imei-wrap');
+    if (imeiWrap) imeiWrap.style.display = marcado ? 'none' : (this.CATS_IMEI.includes(cat) ? 'block' : 'none');
+    if (marcado) {
+      if (this.pendingImeis.length) { toast('Un iPhone a pedido no lleva IMEI: se sacaron los cargados.'); this.pendingImeis = []; this.renderImeiChips(); }
+      this._setCantidad(0);
+      const est = document.getElementById('f-estado');
+      if (est && !/nuevo|sellado/i.test(est.value || '')) est.value = 'Nuevo / Sellado';
+    }
+  },
+
   addImei() {
+    if (document.getElementById('f-cat')?.value === 'iphone' && document.getElementById('f-apedido')?.checked) { toast('Un iPhone a pedido no lleva IMEI.'); return; }
     const input = document.getElementById('f-imei-input');
     if (!input) return;
     const valor = input.value.trim();
@@ -2162,6 +2184,9 @@ const Stock = {
     set('f-specs-grid', tieneStorageColor ? 'grid' : 'none');
     set('f-bateria-wrap', tieneBateria ? 'block' : 'none');
     set('f-funcional-wrap', cat === 'iphone' ? 'block' : 'none');
+    set('f-apedido-wrap', cat === 'iphone' ? 'block' : 'none');
+    if (cat !== 'iphone' && document.getElementById('f-apedido')) document.getElementById('f-apedido').checked = false;
+    if (cat === 'iphone' && document.getElementById('f-apedido')?.checked) set('f-imei-wrap', 'none');
     set('f-mac-extra-wrap', esMac ? 'block' : 'none');
     set('f-caracteristicas-wrap', esIMEI ? 'block' : 'none');
     const enPesos = this.esPrecioEnPesos(cat);
@@ -2255,6 +2280,13 @@ const Stock = {
     const esim = document.getElementById('f-esim')?.checked || false;
     const tieneCaja = document.getElementById('f-caja')?.checked || false;
     const numeroSerie = document.getElementById('f-numero-serie')?.value.trim() || '';
+    // A pedido: solo iPhone desde este formulario. En otro rubro se conserva lo que ya tenía la fila (no se pisa).
+    const aPedido = cat === 'iphone' ? !!document.getElementById('f-apedido')?.checked : !!(id && State.stock.find(x => x.id === id)?.aPedido);
+    if (cat === 'iphone' && aPedido) {
+      if (this.pendingImeis.length) { toast('Un iPhone a pedido no lleva IMEI.'); restoreBtn(); return; }
+      if (cantidadNueva !== 0) { toast('Un iPhone a pedido va con 0 unidades (no hay unidad física).'); restoreBtn(); return; }
+      if (!/nuevo|sellado/i.test(estadoProducto)) { toast('Solo un iPhone nuevo / sellado puede estar a pedido.'); restoreBtn(); return; }
+    }
 
     const existing = id ? State.stock.find(x => x.id === id) : null;
     const cantidadAntes = existing ? this.stockReal(existing) : 0;
@@ -2268,7 +2300,7 @@ const Stock = {
       precioReventa, precioMayorista, costoReparacion,
       cantidad: cantidadNueva, cantidadDeclarada: cantidadNueva,
       modelo, storage, color, bateriaPct, ciclosBateria, ram, estadoProducto, estadoFuncional, grado,
-      esim, tieneCaja, numeroSerie, destacado: !!this._destacado, estadoInventario,
+      esim, tieneCaja, numeroSerie, destacado: !!this._destacado, estadoInventario, aPedido,
       imagenUrl: document.getElementById('f-imagen-url')?.value.trim() || '',
       // Solo tiene sentido en combos; en el resto se guarda vacío.
       comboItems: cat === 'combo' ? (document.getElementById('f-combo-items')?.value.trim() || '') : ''

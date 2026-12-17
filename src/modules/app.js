@@ -105,7 +105,9 @@ const App = {
     Auth.usuario = {
       email,
       nombre: autorizado.nombre || session.user.user_metadata?.full_name || email.split('@')[0],
-      avatarUrl: session.user.user_metadata?.avatar_url || ''
+      avatarUrl: session.user.user_metadata?.avatar_url || '',
+      // Administrador del CRM (script 50): solo ellos administran usuarios. La base lo exige igual; esto solo ordena la pantalla.
+      esAdmin: autorizado.es_admin === true
     };
 
     document.getElementById('login-screen').style.display = 'none';

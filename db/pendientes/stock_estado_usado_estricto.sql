@@ -42,7 +42,8 @@ DECLARE
   e TEXT;
   b NUMERIC;
 BEGIN
-  IF NEW.categoria IS DISTINCT FROM 'iphone' THEN
+  -- El rubro se compara como lo hace el catálogo (46): sin mayúsculas ni espacios ("iPhone ", "IPHONE" también son iPhone).
+  IF lower(btrim(COALESCE(NEW.categoria, ''))) IS DISTINCT FROM 'iphone' THEN
     RETURN NEW;
   END IF;
   -- Un usado cargado antes de esta regla puede venderse, reservarse o cambiar de precio sin
@@ -95,7 +96,7 @@ SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
          pg_get_functiondef('public.stock__estado_usado_estricto()'::regprocedure) ~ 'estado_usado_estetico'
          AND pg_get_functiondef('public.stock__estado_usado_estricto()'::regprocedure) ~ 'estado_funcional IS NULL'
          AND pg_get_functiondef('public.stock__estado_usado_estricto()'::regprocedure) ~ 'b < 1 OR b > 100'
-         AND pg_get_functiondef('public.stock__estado_usado_estricto()'::regprocedure) ~ 'IS DISTINCT FROM ''iphone'''
+         AND pg_get_functiondef('public.stock__estado_usado_estricto()'::regprocedure) ~ 'lower\(btrim\(COALESCE\(NEW.categoria'
   UNION ALL
   SELECT '48.3', 'Los usados anteriores incompletos no se tocan y siguen pudiendo venderse o cambiar de precio',
          pg_get_functiondef('public.stock__estado_usado_estricto()'::regprocedure) ~ 'OLD.bateria_pct IS NOT DISTINCT FROM NEW.bateria_pct'
@@ -108,5 +109,5 @@ SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
 -- Para información (no es un control): cuántos iPhone usados quedaron incompletos de antes.
 SELECT count(*) AS iphone_usados_incompletos_anteriores
 FROM public.stock s
-WHERE s.categoria = 'iphone' AND COALESCE(btrim(s.estado_producto), '') <> 'Nuevo / Sellado'
+WHERE lower(btrim(COALESCE(s.categoria, ''))) = 'iphone' AND COALESCE(btrim(s.estado_producto), '') <> 'Nuevo / Sellado'
   AND (NULLIF(btrim(s.estado_producto), '') IS NULL OR s.estado_funcional IS NULL OR s.bateria_pct IS NULL);

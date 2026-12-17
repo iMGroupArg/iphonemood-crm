@@ -342,7 +342,7 @@ DECLARE
   v_ids UUID[]; v_pares JSONB; v_cot JSONB; v_dolar NUMERIC; v_pag JSONB; v_plan JSONB; cfg public.canje_configuracion;
   s public.stock; v_usd INTEGER; v_pre JSONB; v_base NUMERIC; v_items JSONB := '[]'::jsonb; v_costos JSONB := '[]'::jsonb;
   v_sub_cent NUMERIC := 0; v_base_total NUMERIC := 0; v_sub_usd NUMERIC := 0;
-  par JSONB; c public.canjes; v public.canje_versiones; v_otro BIGINT; v_cj JSONB := '[]'::jsonb; v_cj_cent NUMERIC := 0; v_cj_usd NUMERIC := 0;
+  par JSONB; c public.canjes; v public.canje_versiones; v_cj JSONB := '[]'::jsonb; v_cj_cent NUMERIC := 0; v_cj_usd NUMERIC := 0;
   v_pesos_cent NUMERIC; v_total_cent NUMERIC; v_opciones JSONB := '[]'::jsonb; v_elegida JSONB; b TEXT; x JSONB; v_lista NUMERIC; v_tot NUMERIC; v_monto NUMERIC;
   v_pendiente BOOLEAN := false; v_dinero_usd NUMERIC; i JSONB; v_comp JSONB; k TEXT; v_por_concepto JSONB := '{}'::jsonb;
   v_componentes JSONB := '[]'::jsonb; v_faltan JSONB := '[]'::jsonb; v_cargado NUMERIC := 0; v_precio NUMERIC; v_rent JSONB; v_resumen JSONB;
@@ -420,15 +420,20 @@ BEGIN
     END IF;
     SELECT * INTO v FROM public.canje_versiones WHERE canje_id = c.id AND version = c.version_actual;
     IF v.presupuesto_id IS NOT NULL THEN
-      SELECT numero INTO v_otro FROM public.mm_presupuestos WHERE id = v.presupuesto_id;
+      -- Sin el número: el otro presupuesto puede ser de otro vendedor (revisión integral).
       RETURN jsonb_build_object('error', public.mm__error(409, 'CANJE_EN_OTRO_PRESUPUESTO',
-        'Esta versión del canje ya se usó en el presupuesto N° ' || COALESCE(v_otro::TEXT, '') || ': cambiala (con un motivo) para usarla en otro; si pasa del porcentaje configurado, se pide otra autorización.'));
+        'Esta versión del canje ya se usó en otro presupuesto: cambiala (con un motivo) para usarla en otro; si pasa del porcentaje configurado, se pide otra autorización.'));
     END IF;
     IF v.estado = 'rechazada' THEN RETURN jsonb_build_object('error', public.mm__error(409, 'CANJE_RECHAZADO', 'Ese canje fue rechazado: cambiá el valor o sacalo.')); END IF;
     IF cfg.version IS NULL OR v.config_version <> cfg.version THEN
       RETURN jsonb_build_object('error', public.mm__error(409, 'CANJE_DESACTUALIZADO', 'Cambió la configuración del Plan Canje: guardá el canje de nuevo (con un motivo) para que el CRM lo vuelva a controlar.'));
     END IF;
     v_pesos_cent := CASE WHEN v.moneda = 'USD' THEN round(v.valor_centavos * v_dolar) ELSE v.valor_centavos END;
+    -- El umbral se controla también con la cotización de ESTE presupuesto, en centavos enteros como el 45 (revisión
+    -- integral): un canje aceptado con otra cotización que con la de hoy pasaría el porcentaje no se usa sin volver a evaluarlo.
+    IF v.estado = 'aceptada' AND v.referencia_usd_cent IS NOT NULL AND v_pesos_cent * 100 > v.umbral * round(v.referencia_usd_cent * v_dolar) THEN
+      RETURN jsonb_build_object('error', public.mm__error(409, 'CANJE_DESACTUALIZADO', 'Con la cotización de hoy el canje pasa el porcentaje configurado: guardalo de nuevo (con un motivo) para que el CRM lo vuelva a controlar.'));
+    END IF;
     v_pendiente := v_pendiente OR v.estado = 'pendiente';
     v_cj := v_cj || jsonb_build_object('canjeId', c.id, 'version', v.version, 'estado', v.estado,
       'valorPesos', v_pesos_cent / 100,
@@ -787,6 +792,10 @@ BEGIN
   SELECT * INTO i FROM public.mm_envio_intentos WHERE presupuesto_id = d.presupuesto_id AND intento = d.intento;
   IF i.actor_id <> u.id THEN RETURN public.mm__error(409, 'DESPACHO_INVALIDO', 'Ese permiso de envío no existe.'); END IF;
   p := public.mm__presupuesto_bloquear(d.presupuesto_id);
+  -- Orden común: canjes → configuración → presupuesto → autorizaciones → despacho (revisión integral).
+  PERFORM 1 FROM public.autorizaciones a, jsonb_array_elements(p.resumen -> 'canjes') e
+   WHERE a.objeto_tipo = 'canje' AND a.objeto_id = (e ->> 'canjeId')::UUID AND a.objeto_version = (e ->> 'version')::INTEGER
+   ORDER BY a.id FOR UPDATE OF a;
   SELECT * INTO d FROM public.mm_despachos WHERE id = p_despacho_id FOR UPDATE;
   SELECT * INTO i FROM public.mm_envio_intentos WHERE presupuesto_id = d.presupuesto_id AND intento = d.intento;
   IF d.consumido_en IS NOT NULL OR d.anulado_en IS NOT NULL OR i.estado <> 'reclamado' THEN
@@ -868,6 +877,14 @@ BEGIN
                                              WHERE pr.id = ANY (v_envios || v_borradores)) ORDER BY id FOR UPDATE;
   PERFORM 1 FROM public.canje_configuracion WHERE marca IN (SELECT marca FROM public.mm_presupuestos WHERE id = ANY (v_envios || v_borradores))
     ORDER BY marca FOR SHARE;
+  -- Y después, para TODO el lote: presupuestos, autorizaciones y despachos, cada uno ordenado (revisión integral). Ningún
+  -- despacho queda tomado mientras se espera el presupuesto o las autorizaciones de otro.
+  PERFORM 1 FROM public.mm_presupuestos WHERE id = ANY (v_envios || v_borradores) ORDER BY id FOR UPDATE;
+  PERFORM 1 FROM public.autorizaciones a, public.mm_presupuestos pr, jsonb_array_elements(pr.resumen -> 'canjes') e
+   WHERE pr.id = ANY (v_envios || v_borradores)
+     AND a.objeto_tipo = 'canje' AND a.objeto_id = (e ->> 'canjeId')::UUID AND a.objeto_version = (e ->> 'version')::INTEGER
+   ORDER BY a.id FOR UPDATE OF a;
+  PERFORM 1 FROM public.mm_despachos WHERE presupuesto_id = ANY (v_envios) ORDER BY id FOR UPDATE;
   FOREACH v_id IN ARRAY v_envios LOOP
     p := public.mm__presupuesto_bloquear(v_id);
     v_n := v_n + public.mm__envio_recuperar_uno(p);
@@ -927,7 +944,9 @@ BEGIN
                             ON v.canje_id = (e ->> 'canjeId')::UUID AND v.version = (e ->> 'version')::INTEGER
                            WHERE v.config_version <> cfg.version
                              AND (v.estado = 'pendiente'
-                                  OR (v.estado = 'aceptada' AND ((v.porcentaje IS NOT NULL AND v.porcentaje > cfg.umbral_porcentaje)
+                                  OR (v.estado = 'aceptada' AND ((v.referencia_usd_cent IS NOT NULL
+                                        AND (CASE WHEN v.moneda = 'USD' THEN round(v.valor_centavos * COALESCE((pr.resumen #>> '{cotizacion,valor}')::NUMERIC, v.cotizacion)) ELSE v.valor_centavos END) * 100
+                                            > cfg.umbral_porcentaje * round(v.referencia_usd_cent * COALESCE((pr.resumen #>> '{cotizacion,valor}')::NUMERIC, v.cotizacion)))
                                                                  OR (v.sin_referencia_motivo IN ('referencia_vencida', 'estado_sin_registrar') AND cfg.dias_referencia > v.dias_referencia)))))
             ORDER BY pr.id FOR UPDATE LOOP
     UPDATE public.autorizaciones a SET estado = 'anulada', anulada_motivo = 'cambio de configuración del Plan Canje'
@@ -1008,6 +1027,29 @@ GRANT EXECUTE ON FUNCTION public.mm_envios_recuperar(TEXT)                      
 GRANT EXECUTE ON FUNCTION public.mm_presupuesto_por_token(TEXT)                                  TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.stock_precios_historial_listar(UUID)                            TO authenticated;
 
+-- ── Cierre de permisos (revisión integral; igual en los scripts 44, 45, 46, 47 y 49) ──────────────────────────────
+-- Supabase da por defecto permisos a anon, authenticated y service_role sobre todo lo nuevo. Las tablas y secuencias de
+-- Mood Manager no son de nadie (solo las funciones las leen y escriben), y ninguna función de Mood Manager es de
+-- service_role: _mm.js entra con anon y el secreto, y el CRM web con authenticated, cada uno solo por sus entradas.
+DO $cierre$
+DECLARE o RECORD; v_roles TEXT;
+BEGIN
+  SELECT string_agg(quote_ident(r), ', ') INTO v_roles FROM unnest(ARRAY['anon', 'authenticated', 'service_role']) r
+   WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r);
+  FOR o IN SELECT c.oid::regclass AS n, c.relkind FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace
+            WHERE s.nspname = 'public' AND c.relkind IN ('r', 'S')
+              AND c.relname ~ '^(mm_|canjes$|canje_versiones|canje_configuracion|autorizaciones$|comercial_usuarios|rubros_marca|cotizacion_historial|stock_precios_historial)' LOOP
+    EXECUTE format('REVOKE ALL ON %s %s FROM PUBLIC%s', CASE WHEN o.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, o.n, COALESCE(', ' || v_roles, ''));
+  END LOOP;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    FOR o IN SELECT p.oid::regprocedure AS n FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace
+              WHERE s.nspname = 'public'
+                AND p.proname ~ '^(mm_|canje_configuracion|canjes_|autorizacion|stock_precios_historial|stock__precio_historial|comercial_usuario|rubro|venta_items__foto|stock__estado_usado)' LOOP
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM service_role', o.n);
+    END LOOP;
+  END IF;
+END $cierre$;
+
 COMMIT;
 
 -- ── Verificación (✅ / ❌) ────────────────────────────────────────────────────
@@ -1035,4 +1077,14 @@ SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
          AND COALESCE((SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure('public.mm__objeto_visible(public.comercial_usuarios, text, text, text)')), '') LIKE '%mm__presupuesto_visible%'
   UNION ALL SELECT '49.5', 'La proyección pública no nombra costos, rentabilidad, referencias, umbrales, vendedor ni ids internos',
          (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__presupuesto_publico(public.mm_presupuestos)'::regprocedure) !~* '(costo|rentabilidad|referencia|umbral|vendedor|conversacion|canjeId|''id''|token|huella|marca)'
+  UNION ALL SELECT '49.6', 'Permisos cerrados: ninguna tabla ni secuencia de Mood Manager es de anon, authenticated ni service_role, y ninguna función de Mood Manager es de service_role',
+         NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace, (SELECT rolname AS r FROM pg_roles WHERE rolname IN ('anon', 'authenticated', 'service_role')) rr
+                      WHERE s.nspname = 'public' AND c.relkind IN ('r', 'S')
+                        AND c.relname ~ '^(mm_|canjes$|canje_versiones|canje_configuracion|autorizaciones$|comercial_usuarios|rubros_marca|cotizacion_historial|stock_precios_historial)'
+                        AND (CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(r, c.oid, 'USAGE,SELECT,UPDATE')
+                                  ELSE has_table_privilege(r, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') END))
+         AND NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace, (SELECT rolname AS r FROM pg_roles WHERE rolname = 'service_role') rr
+                          WHERE s.nspname = 'public'
+                            AND p.proname ~ '^(mm_|canje_configuracion|canjes_|autorizacion|stock_precios_historial|stock__precio_historial|comercial_usuario|rubro|venta_items__foto|stock__estado_usado)'
+                            AND has_function_privilege(rr.r, p.oid, 'EXECUTE'))
 ) c ORDER BY id;

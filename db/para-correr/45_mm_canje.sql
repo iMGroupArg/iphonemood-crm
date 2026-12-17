@@ -23,8 +23,8 @@
 --      'Nuevo / Sellado', como en el script 8) que coincide EXACTAMENTE en modelo, capacidad, estado estético, estado
 --      funcional y batería, en una venta no anulada, línea no regalada, con precio > 0, dentro de los días configurados.
 --      Sin rangos ni tolerancias. Un usado vendido sin estado registrado nunca es referencia.
---    · Sin referencia: 'nunca_vendido' | 'referencia_vencida' (con la fecha de la última) | 'estado_sin_registrar' (solo hay
---      ventas de ese modelo y capacidad sin el estado cargado). Valoración libre, aceptada.
+--    · Sin referencia: 'nunca_vendido' | 'referencia_vencida' (con la fecha de la última) | 'estado_sin_registrar' (hay
+--      ventas de ese modelo y capacidad sin un estado verificable y ninguna igual). Valoración libre, aceptada.
 --    · Control en enteros: valor × 100 > umbral × referencia, los dos en CENTAVOS DE PESO ENTEROS: USD × ref_blue
 --      redondeado al centavo (mitad hacia arriba) ANTES de comparar → pendiente (se pide autorización); exactamente el
 --      umbral → aceptada. El porcentaje es solo para mostrar (1 decimal).
@@ -32,8 +32,7 @@
 --      iPhone, no 'Nuevo / Sellado', venta no anulada, línea no regalada, precio > 0, con fecha y no posterior a mañana
 --      (la misma tolerancia de zona horaria que el script 8). La más reciente por fecha de venta, después por hora de
 --      carga de la venta (ventas.creado_en) y por último por id. Un pedido 'Nuevo / Sellado' nunca tiene referencia.
---      Límite conocido: el estado se lee del stock vendido tal como está hoy (si alguien lo edita después de la venta,
---      cambia la referencia). Congelarlo al vender va con C16 completo.
+--      El estado sale SOLO de la foto de lo vendido (script 47); sin el 47 no hay referencia (nunca el stock de hoy).
 --    · Sin cotización ref_blue: rechazo DEFINITIVO y guardado (503 NO_DISPONIBLE): repetir devuelve lo mismo, aunque
 --      la cotización ya esté cargada (la persona confirma de nuevo con otra operación).
 --    · El pedido nunca trae referencia, sinReferencia ni porcentaje (CAMPO_NO_PERMITIDO). Estado fuera de la lista →
@@ -242,8 +241,9 @@ BEGIN
   RETURN v;
 END $$;
 
--- Las ventas de iPhones USADOS de un modelo y capacidad que pueden servir de referencia, con el estado del equipo vendido
--- tal como está cargado (puede faltar en los históricos). UN SOLO criterio para la referencia y para "estado sin registrar".
+-- Las ventas de iPhones USADOS de un modelo y capacidad. ANTES del 47 no hay foto de lo vendido: el estado del stock de
+-- hoy no prueba cómo estaba el equipo al venderse (decisión 2.3), así que esta versión NUNCA da estado: sin el 47 no hay
+-- referencia ("estado_sin_registrar") y todo canje se valora libre. UN SOLO criterio para la referencia y para "estado sin registrar".
 -- Si el script 47 ya está (venta_items tiene la foto de lo vendido), la referencia es la suya, que lee la foto: volver a
 -- correr este script NO la reemplaza por la lectura en vivo del stock (revisión de Codex, bloque C).
 DO $do$
@@ -255,7 +255,7 @@ BEGIN
 CREATE OR REPLACE FUNCTION public.mm__ventas_usadas(p_modelo TEXT, p_capacidad TEXT)
 RETURNS TABLE (precio_cent BIGINT, fecha DATE, cargada TIMESTAMPTZ, venta_id BIGINT, item_id BIGINT, estetico TEXT, funcional TEXT, bateria INTEGER)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $q$
-  SELECT round(vi.precio_usd * 100)::BIGINT, v.fecha_venta, v.creado_en, v.id, vi.id, s.estado_producto, s.estado_funcional, s.bateria_pct
+  SELECT round(vi.precio_usd * 100)::BIGINT, v.fecha_venta, v.creado_en, v.id, vi.id, NULL::TEXT, NULL::TEXT, NULL::INTEGER
     FROM public.venta_items vi
     JOIN public.ventas v ON v.id = vi.venta_id
     JOIN public.stock  s ON s.id = vi.stock_id
@@ -338,12 +338,11 @@ BEGIN
   END IF;
 
   IF v_ref_cent IS NULL THEN
-    -- ¿Las ventas de ese modelo y capacidad (MISMO universo) son todas sin el estado completo (históricas, antes de C16)?
+    -- ¿Hay ventas de ese modelo y capacidad (MISMO universo) sin el estado verificable? Entonces lo cierto es que falta
+    -- evidencia (pudo venderse uno igual), no que nunca se vendió (revisión integral de Codex).
     IF e ->> 'estadoEstetico' <> 'Nuevo / Sellado'
        AND EXISTS (SELECT 1 FROM public.mm__ventas_usadas(e ->> 'modelo', e ->> 'capacidad') x
-                    WHERE x.estetico IS NULL OR x.funcional IS NULL OR x.bateria IS NULL)
-       AND NOT EXISTS (SELECT 1 FROM public.mm__ventas_usadas(e ->> 'modelo', e ->> 'capacidad') x
-                    WHERE x.estetico IS NOT NULL AND x.funcional IS NOT NULL AND x.bateria IS NOT NULL) THEN
+                    WHERE x.estetico IS NULL OR x.funcional IS NULL OR x.bateria IS NULL) THEN
       v_motivo := 'estado_sin_registrar';
     ELSE
       v_motivo := 'nunca_vendido';
@@ -395,12 +394,17 @@ BEGIN
 END $$;
 
 -- Lo que ve Mood Manager de un canje (§8.3). Nunca quién autorizó ni datos de la venta de referencia (solo precio y fecha).
--- C8 reemplaza esta función para completar usadoEn con el número del presupuesto.
+-- usadoEn: el número del presupuesto que ya usa esta versión (la misma conversación: el canje solo se usa en presupuestos
+-- de su chat). Se lee recién cuando existe la tabla (script 49); antes, siempre vacío.
 CREATE OR REPLACE FUNCTION public.mm__canje_publico(c public.canjes, v public.canje_versiones) RETURNS JSONB
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
-DECLARE a public.autorizaciones;
+DECLARE a public.autorizaciones; v_usado TEXT;
 BEGIN
   SELECT * INTO a FROM public.autorizaciones WHERE objeto_tipo = 'canje' AND objeto_id = c.id AND objeto_version = v.version ORDER BY pedida_en DESC, id DESC LIMIT 1;
+  IF v.presupuesto_id IS NOT NULL AND to_regclass('public.mm_presupuestos') IS NOT NULL THEN
+    EXECUTE 'SELECT numero::TEXT FROM public.mm_presupuestos WHERE id = $1 AND conversacion_ref = $2' INTO v_usado USING v.presupuesto_id, c.conversacion_ref;
+    v_usado := COALESCE(v_usado, 'otro');
+  END IF;
   RETURN jsonb_build_object(
     'id', c.id, 'version', v.version, 'estado', v.estado,
     'equipo', jsonb_build_object('modelo', v.modelo, 'capacidad', v.capacidad, 'estadoEstetico', v.estado_estetico, 'estadoFuncional', v.estado_funcional, 'bateria', v.bateria),
@@ -408,7 +412,7 @@ BEGIN
     'referencia', CASE WHEN v.referencia_usd_cent IS NULL THEN NULL ELSE jsonb_build_object('valor', v.referencia_usd_cent / 100.0, 'fecha', to_char(v.referencia_fecha, 'YYYY-MM-DD')) END,
     'sinReferencia', CASE WHEN v.sin_referencia_motivo IS NULL THEN NULL ELSE jsonb_build_object('motivo', v.sin_referencia_motivo, 'ultimaVenta', to_char(v.ultima_venta, 'YYYY-MM-DD')) END,
     'porcentaje', v.porcentaje, 'umbral', v.umbral, 'diasReferencia', v.dias_referencia, 'configVersion', v.config_version,
-    'usadoEn', NULL,
+    'usadoEn', v_usado,
     'autorizacion', CASE WHEN a.id IS NULL THEN NULL ELSE jsonb_build_object('id', a.id, 'estado', a.estado) END);
 END $$;
 
@@ -490,17 +494,18 @@ BEGIN
          actualizada_en = now(), actualizada_por = v_email WHERE marca = p_marca;
   INSERT INTO public.canje_configuracion_historial (marca, version, umbral_anterior, umbral_nuevo, dias_anterior, dias_nuevo, por)
   VALUES (p_marca, v_nueva, cfg.umbral_porcentaje, p_umbral, cfg.dias_referencia, p_dias, v_email);
+  -- Primero los presupuestos (script 49, si existe) y DESPUÉS las autorizaciones: el orden común es configuración →
+  -- presupuesto → autorizaciones (revisión integral). Un presupuesto que esperaba una autorización evaluada con la
+  -- configuración anterior, o uno aceptado que con la nueva la pediría, queda desactualizado.
+  IF to_regprocedure('public.mm__presupuestos_al_cambiar_config(text)') IS NOT NULL THEN
+    PERFORM public.mm__presupuestos_al_cambiar_config(p_marca);
+  END IF;
   -- Revalidación: las autorizaciones pedidas o aprobadas de versiones TODAVÍA NO USADAS en un presupuesto quedan anuladas
   -- (una versión ya usada mantiene la suya: sin retroactividad).
   UPDATE public.autorizaciones a SET estado = 'anulada', anulada_motivo = 'cambio de configuración ' || cfg.version || ' → ' || v_nueva
     FROM public.canje_versiones v
    WHERE a.objeto_tipo = 'canje' AND a.objeto_id = v.canje_id AND a.objeto_version = v.version AND a.marca = p_marca
      AND a.estado IN ('pedida', 'aprobada') AND v.presupuesto_id IS NULL;
-  -- Un presupuesto en borrador que esperaba una autorización evaluada con la configuración anterior ya no se puede autorizar:
-  -- queda desactualizado (script 49, si existe). Uno vigente conserva lo suyo (sin retroactividad).
-  IF to_regprocedure('public.mm__presupuestos_al_cambiar_config(text)') IS NOT NULL THEN
-    PERFORM public.mm__presupuestos_al_cambiar_config(p_marca);
-  END IF;
   RETURN v_nueva;
 END $$;
 
@@ -665,6 +670,29 @@ GRANT EXECUTE ON FUNCTION public.mm_canje_registrar(TEXT, JSONB, UUID, TEXT, JSO
 GRANT EXECUTE ON FUNCTION public.mm_canje_revalorar(TEXT, JSONB, UUID, TEXT, UUID, JSONB) TO anon;
 GRANT EXECUTE ON FUNCTION public.mm_canjes_listar(TEXT, JSONB, TEXT, TEXT, TEXT)     TO anon;
 GRANT EXECUTE ON FUNCTION public.canje_configuracion_cambiar(TEXT, INTEGER, INTEGER, INTEGER) TO authenticated;
+
+-- ── Cierre de permisos (revisión integral; igual en los scripts 44, 45, 46, 47 y 49) ──────────────────────────────
+-- Supabase da por defecto permisos a anon, authenticated y service_role sobre todo lo nuevo. Las tablas y secuencias de
+-- Mood Manager no son de nadie (solo las funciones las leen y escriben), y ninguna función de Mood Manager es de
+-- service_role: _mm.js entra con anon y el secreto, y el CRM web con authenticated, cada uno solo por sus entradas.
+DO $cierre$
+DECLARE o RECORD; v_roles TEXT;
+BEGIN
+  SELECT string_agg(quote_ident(r), ', ') INTO v_roles FROM unnest(ARRAY['anon', 'authenticated', 'service_role']) r
+   WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r);
+  FOR o IN SELECT c.oid::regclass AS n, c.relkind FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace
+            WHERE s.nspname = 'public' AND c.relkind IN ('r', 'S')
+              AND c.relname ~ '^(mm_|canjes$|canje_versiones|canje_configuracion|autorizaciones$|comercial_usuarios|rubros_marca|cotizacion_historial|stock_precios_historial)' LOOP
+    EXECUTE format('REVOKE ALL ON %s %s FROM PUBLIC%s', CASE WHEN o.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, o.n, COALESCE(', ' || v_roles, ''));
+  END LOOP;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    FOR o IN SELECT p.oid::regprocedure AS n FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace
+              WHERE s.nspname = 'public'
+                AND p.proname ~ '^(mm_|canje_configuracion|canjes_|autorizacion|stock_precios_historial|stock__precio_historial|comercial_usuario|rubro|venta_items__foto|stock__estado_usado)' LOOP
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM service_role', o.n);
+    END LOOP;
+  END IF;
+END $cierre$;
 
 COMMIT;
 

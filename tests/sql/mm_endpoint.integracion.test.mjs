@@ -130,7 +130,7 @@ try {
   await db.query(`INSERT INTO public.venta_items (venta_id, stock_id, nombre, precio_usd) VALUES ($1,$2,'x',600)`, [vt, st]);
   await db.query(`UPDATE public.ventas SET fecha_venta = current_date - 3, creado_en = now() - interval '3 days' WHERE id = $1`, [vt]);
   await db.query(`ALTER TABLE public.venta_items DISABLE TRIGGER venta_items_foto_tg`);
-  await db.query(`UPDATE public.venta_items SET vendido_foto_en = vendido_foto_en - interval '3 days' WHERE venta_id = $1`, [vt]);
+  await db.query(`UPDATE public.venta_items SET vendido_foto_en = vendido_foto_en - interval '3 days', vendido_venta_fecha = vendido_venta_fecha - 3 WHERE venta_id = $1`, [vt]);
   await db.query(`ALTER TABLE public.venta_items ENABLE TRIGGER venta_items_foto_tg`);
   const chatC = 'c1_' + crypto.createHash('sha256').update('chat-autorizacion').digest('hex');
   const ap = await pedir('POST', 'canjes', { cuerpo: { negocio: 'im', operacionId: crypto.randomUUID(), conversacion: { ref: chatC, canal: 'whatsapp' }, equipo: eq, valor: 500, moneda: 'USD' } });

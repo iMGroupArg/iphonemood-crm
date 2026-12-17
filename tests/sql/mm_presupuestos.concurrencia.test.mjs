@@ -106,7 +106,7 @@ try {
     // La venta es de hace 2 días (cargada ese día): se corren las fechas hacia atrás.
     await admin.query(`UPDATE public.ventas SET fecha_venta = current_date - 2, creado_en = now() - interval '2 days' WHERE id = $1`, [v.id]);
     await admin.query(`ALTER TABLE public.venta_items DISABLE TRIGGER venta_items_foto_tg`);
-    await admin.query(`UPDATE public.venta_items SET vendido_foto_en = vendido_foto_en - interval '2 days' WHERE venta_id = $1`, [v.id]);
+    await admin.query(`UPDATE public.venta_items SET vendido_foto_en = vendido_foto_en - interval '2 days', vendido_venta_fecha = vendido_venta_fecha - 2 WHERE venta_id = $1`, [v.id]);
     await admin.query(`ALTER TABLE public.venta_items ENABLE TRIGGER venta_items_foto_tg`);
   }
   const { rows: [eq] } = await admin.query(`INSERT INTO public.stock (nombre, categoria, modelo, storage, color, estado_producto, precio_ars, cotizacion, costo_usd, cantidad, estado_inventario)

@@ -45,7 +45,7 @@ async function envejecer(db, ventaId, dias) {
   await db.query(`UPDATE public.ventas SET fecha_venta = current_date - $2::int, creado_en = now() - make_interval(days => $2::int) WHERE id = $1`, [ventaId, dias]);
   if (!(await db.query(`SELECT 1 FROM pg_trigger WHERE tgname = 'venta_items_foto_tg'`)).rows.length) return;   // antes del 47: no hay foto
   await db.query(`ALTER TABLE public.venta_items DISABLE TRIGGER venta_items_foto_tg`);
-  try { await db.query(`UPDATE public.venta_items SET vendido_foto_en = vendido_foto_en - make_interval(days => $2::int) WHERE venta_id = $1`, [ventaId, dias]); }
+  try { await db.query(`UPDATE public.venta_items SET vendido_foto_en = vendido_foto_en - make_interval(days => $2::int), vendido_venta_fecha = vendido_venta_fecha - $2::int WHERE venta_id = $1`, [ventaId, dias]); }
   finally { await db.query(`ALTER TABLE public.venta_items ENABLE TRIGGER venta_items_foto_tg`); }
 }
 async function vender(ctx, o = {}) {
@@ -112,7 +112,8 @@ console.log('\n══ Mood Manager: foto de lo vendido (C16) y autorizaciones (C
   check('2 Ventas que ya existían: SIN foto (el stock de hoy no prueba cómo estaban) y con el motivo "venta_anterior_a_la_foto"',
     migradas.length === 2 && migradas.every((x) => x.o === null && x.f === null && x.e === null && x.b === null && x.m === null && x.p === null && x.mot === 'venta_anterior_a_la_foto'), JSON.stringify(migradas));
   const c0 = await alta(ctx, { valor: 400 });
-  check('2 … y no son referencia (la venta vieja de 610 con el mismo equipo no cuenta: "nunca_vendido")', c0.referencia === null && c0.sinReferencia?.motivo === 'nunca_vendido', JSON.stringify(c0));
+  // Revisión integral: hubo ventas de ese modelo sin estado verificable, así que lo cierto es "estado_sin_registrar" (no "nunca_vendido").
+  check('2 … y no son referencia (la venta vieja de 610 con el mismo equipo no cuenta: "estado_sin_registrar", falta evidencia)', c0.referencia === null && c0.sinReferencia?.motivo === 'estado_sin_registrar', JSON.stringify(c0));
   // Editar una venta vieja (sin cambiar el equipo) conserva su motivo; volver a correr el 47 no le inventa una foto.
   await db.query(`UPDATE public.venta_items SET imei = '999' WHERE id = (SELECT min(id) FROM public.venta_items)`);
   await db.exec(SQL('mm_autorizaciones.sql'));
@@ -129,7 +130,7 @@ console.log('\n══ Mood Manager: foto de lo vendido (C16) y autorizaciones (C
   const c1 = await alta(ctx, { valor: 400 });
   check('2 Editar el stock después de vender no cambia la referencia (sigue 600, con el estado del día de la venta)', c1.referencia?.valor === 600, JSON.stringify(c1));
   const c2 = await alta(ctx, { valor: 400, equipo: { estadoEstetico: 'Bueno', bateria: 70 } });
-  check('2 … y el estado editado no "aparece" como vendido (sin referencia para Bueno/70)', c2.referencia === null && c2.sinReferencia?.motivo === 'nunca_vendido', JSON.stringify(c2));
+  check('2 … y el estado editado no "aparece" como vendido (sin referencia para Bueno/70; hay ventas viejas sin estado → "estado_sin_registrar")', c2.referencia === null && c2.sinReferencia?.motivo === 'estado_sin_registrar', JSON.stringify(c2));
   await db.query(`DELETE FROM public.stock WHERE id = $1`, [v.stock]);
   const c3 = await alta(ctx, { valor: 400 });
   check('2 Borrar la fila de stock tampoco: la venta sigue siendo referencia', c3.referencia?.valor === 600, JSON.stringify(c3));
@@ -159,19 +160,37 @@ console.log('\n══ Mood Manager: foto de lo vendido (C16) y autorizaciones (C
     falso.vendido_estetico === 'Muy bueno' && falso.vendido_bateria === 85 && falso.vendido_foto_origen === 'alta' && editado.vendido_estetico === 'Excelente' && editado.vendido_bateria === 90 && editado.vendido_precio === 600 && editado.imei === '123',
     JSON.stringify([falso, editado]));
 
-  // Un renglón cargado a mano (sin stock) no tiene foto; al vincularlo, la toma ("vinculo").
+  // Un renglón cargado a mano (sin stock) no tiene foto. Vinculado DESPUÉS de las 24 h de la venta, sigue sin foto: el
+  // stock de hoy no reconstruye la evidencia (revisión integral). Dentro de las 24 h, la toma ("vinculo") y vale.
   const manual = await vender(ctx, { sinStock: true, precio: 555 });
   const antes = (await db.query(`SELECT vendido_foto_en FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0].vendido_foto_en;
   const motAntes = (await db.query(`SELECT vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0].m;
   await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [manual.stock, manual.item]);
   const vinc = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e, vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0];
-  check('2 Sin equipo de stock no hay foto ("sin_equipo_de_stock"); al vincularlo se toma ("vinculo") pero NO vale: "foto_posterior_a_la_venta"',
-    antes === null && motAntes === 'sin_equipo_de_stock' && vinc.o === 'vinculo' && vinc.e === 'Excelente' && vinc.m === 'foto_posterior_a_la_venta', JSON.stringify([antes, motAntes, vinc]));
-  // Cambiarlo a OTRO equipo no pisa la foto (es inalterable): queda la original y no vale.
+  check('2 Sin equipo de stock no hay foto ("sin_equipo_de_stock"); vinculado a una venta de hace días sigue SIN foto y con su motivo',
+    antes === null && motAntes === 'sin_equipo_de_stock' && vinc.o === null && vinc.e === null && vinc.m === 'sin_equipo_de_stock', JSON.stringify([antes, motAntes, vinc]));
+  const reciente = await vender(ctx, { sinStock: true, precio: 556, dias: 0 });
+  await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [reciente.stock, reciente.item]);
+  const vr = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e, vendido_referencia_motivo m, vendido_venta_fecha::text f FROM public.venta_items WHERE id = $1`, [reciente.item])).rows[0];
+  check('2 Vinculado dentro de las 24 h de la venta: toma la foto ("vinculo") y vale, con la fecha de la venta', vr.o === 'vinculo' && vr.e === 'Excelente' && vr.m === null && vr.f !== null, JSON.stringify(vr));
+  // Cambiarlo a OTRO equipo no pisa la foto (es inalterable): queda la original y deja de valer.
   const otroEq = await vender(ctx, { estetico: 'Muy bueno', bateria: 80 });
-  await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [otroEq.stock, manual.item]);
-  const corr = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e, vendido_bateria b, vendido_stock_id s, vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [manual.item])).rows[0];
-  check('2 Cambiar el renglón a otro equipo de stock conserva la foto original (no la pisa)', corr.o === 'vinculo' && corr.e === 'Excelente' && corr.s === manual.stock && corr.m === 'foto_posterior_a_la_venta', JSON.stringify(corr));
+  await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [otroEq.stock, reciente.item]);
+  const corr = (await db.query(`SELECT vendido_foto_origen o, vendido_estetico e, vendido_bateria b, vendido_stock_id s, vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [reciente.item])).rows[0];
+  check('2 Cambiar el renglón a otro equipo de stock conserva la foto original (no la pisa) y la marca equipo_cambiado', corr.o === 'vinculo' && corr.e === 'Excelente' && corr.s === reciente.stock && corr.m === 'equipo_cambiado', JSON.stringify(corr));
+  // Una foto válida cuya venta cambia de fecha después, o se marca regalo, deja de valer (nunca pasa a ganar).
+  const fv = await vender(ctx, { modelo: 'iPhone 15', cap: '256GB', precio: 700, dias: 0 });
+  const ref15 = async () => alta(ctx, { valor: 400, equipo: { modelo: 'iPhone 15', capacidad: '256GB' } });
+  const r15a = await ref15();
+  await db.query(`UPDATE public.ventas SET fecha_venta = current_date + 1 WHERE id = $1`, [fv.venta]);
+  const r15b = await ref15();
+  await db.query(`UPDATE public.ventas SET fecha_venta = current_date WHERE id = $1`, [fv.venta]);
+  await db.query(`UPDATE public.venta_items SET es_regalo = true WHERE id = $1`, [fv.item]);
+  await db.query(`UPDATE public.venta_items SET es_regalo = false WHERE id = $1`, [fv.item]);
+  const r15c = await ref15();
+  const fr = (await db.query(`SELECT vendido_es_regalo r FROM public.venta_items WHERE id = $1`, [fv.item])).rows[0];
+  check('2 La foto guarda la fecha de la venta y si era regalo: cambiar la fecha la invalida; volverla a la original la recupera',
+    r15a.referencia?.valor === 700 && r15b.referencia === null && r15c.referencia?.valor === 700 && fr.r === false, JSON.stringify([r15a.referencia, r15b.sinReferencia, r15c.referencia, fr]));
   const valida = await vender(ctx, { modelo: 'iPhone 14', cap: '128GB', dias: 0 });
   await db.query(`UPDATE public.venta_items SET stock_id = $1 WHERE id = $2`, [otroEq.stock, valida.item]);
   const cv = (await db.query(`SELECT vendido_modelo mo, vendido_stock_id s, vendido_referencia_motivo m FROM public.venta_items WHERE id = $1`, [valida.item])).rows[0];
@@ -361,6 +380,24 @@ console.log('\n══ Mood Manager: foto de lo vendido (C16) y autorizaciones (C
     antes.length === 1 && antes[0].estetico === 'Excelente' && despues.length === 1 && despues[0].estetico === null, JSON.stringify([antes, despues]));
   const ck = (await db.query(`SELECT pg_get_constraintdef(oid) d FROM pg_constraint WHERE conname = 'venta_items_referencia_motivo_ck'`)).rows[0].d;
   check('9 La lista de motivos tiene los nuevos (venta_cargada_tarde, renglon_movido)', /venta_cargada_tarde/.test(ck) && /renglon_movido/.test(ck), ck);
+}
+
+
+// ── Auditoría integral: el alcance del vendedor en las autorizaciones es el dueño del canje ────────
+{
+  const ctx = await base();
+  const { db } = ctx;
+  await vender(ctx, { precio: 600, dias: 2 });
+  const c = await alta(ctx, { valor: 400 });                                           // de Lautaro, aceptado
+  const rv = await revalorar(ctx, 'franco', c.id, { versionBase: 1, valor: 500, moneda: 'USD', motivo: 'ajuste del admin', equipo: equipo(ctx) });
+  await db.query(`UPDATE public.comercial_usuarios SET rol = 'vendedor', actualizado_por = 'prueba' WHERE mm_usuario_id = $1`, [ACTORES.franco.mm]);
+  const deFranco = await listar(ctx, 'franco', 'pedida');
+  const deLautaro = await listar(ctx, 'lautaro', 'pedida');
+  await db.query(`UPDATE public.comercial_usuarios SET rol = 'admin', actualizado_por = 'prueba' WHERE mm_usuario_id = $1`, [ACTORES.franco.mm]);
+  const ids = (r) => (r?.cuerpo?.autorizaciones || []).map((a) => a.objeto?.id || a.objetoId || a.canjeId || JSON.stringify(a));
+  check('Un admin que revaloró el canje de otro y pasa a vendedor NO ve esa autorización; el dueño del canje sí',
+    rv?.cuerpo?.canje?.estado === 'pendiente' && (deFranco?.cuerpo?.autorizaciones || []).length === 0 && (deLautaro?.cuerpo?.autorizaciones || []).length === 1,
+    JSON.stringify([rv?.cuerpo?.canje?.estado, ids(deFranco), ids(deLautaro)]));
 }
 
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`);

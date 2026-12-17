@@ -103,7 +103,7 @@ async function envejecer(db, ventaId, dias) {
   if (!dias) return;
   await db.query(`UPDATE public.ventas SET fecha_venta = current_date - $2::int, creado_en = now() - make_interval(days => $2::int) WHERE id = $1`, [ventaId, dias]);
   await db.query(`ALTER TABLE public.venta_items DISABLE TRIGGER venta_items_foto_tg`);
-  try { await db.query(`UPDATE public.venta_items SET vendido_foto_en = vendido_foto_en - make_interval(days => $2::int) WHERE venta_id = $1`, [ventaId, dias]); }
+  try { await db.query(`UPDATE public.venta_items SET vendido_foto_en = vendido_foto_en - make_interval(days => $2::int), vendido_venta_fecha = vendido_venta_fecha - $2::int WHERE venta_id = $1`, [ventaId, dias]); }
   finally { await db.query(`ALTER TABLE public.venta_items ENABLE TRIGGER venta_items_foto_tg`); }
 }
 // Una venta de referencia (usado igual, 600 USD) para que un canje tenga referencia.
@@ -124,7 +124,7 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
 // ── 1 · Corre limpio, dos veces; sin los enganches del 45/47, frena ───────────────
 {
   const ctx = await base();
-  check('1 La verificación 49.1–49.5 da todo ✅', ctx.verificacion.length === 5 && ctx.verificacion.every((r) => r.resultado === '✅'), JSON.stringify(ctx.verificacion));
+  check('1 La verificación 49.1–49.6 da todo ✅ (49.6: permisos cerrados también para service_role)', ctx.verificacion.length === 6 && ctx.verificacion.every((r) => r.resultado === '✅'), JSON.stringify(ctx.verificacion));
   const e2 = await falla(() => ctx.db.exec(SQL('mm_presupuestos.sql')));
   check('1 Corre otra vez sin romper (idempotente)', e2 === null, e2);
   const e45 = await falla(async () => { await ctx.db.exec(SQL('mm_canje.sql')); await ctx.db.exec(SQL('mm_autorizaciones.sql')); });
@@ -283,7 +283,7 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
     rent.canjes === 500 && Math.abs(rent.precio - (rent.dinero + 500)) < 0.01 && Math.abs(rent.dinero - 500) < 0.01 && rent.componentes.find((c) => c.concepto === 'costo_producto').monto === 700,
     JSON.stringify(rent));
   const reuso = await simular(ctx, { conversacion: conv(), unidades: [n1], canjes: [{ canjeId: dentro.id, version: 1 }], pago: null });
-  check('5 Una versión de canje ya usada en otro presupuesto: 409 CANJE_EN_OTRO_PRESUPUESTO con el número', codigo(reuso) === 'CANJE_EN_OTRO_PRESUPUESTO' && reuso.cuerpo.error.includes(a.p.numero), JSON.stringify(reuso));
+  check('5 Una versión de canje ya usada en otro presupuesto: 409 CANJE_EN_OTRO_PRESUPUESTO, SIN el número (puede ser de otro vendedor)', codigo(reuso) === 'CANJE_EN_OTRO_PRESUPUESTO' && !reuso.cuerpo.error.includes(String(a.p.numero)) && /otro presupuesto/.test(reuso.cuerpo.error), JSON.stringify(reuso));
   const b = await presupuesto(ctx, { conversacion: conv(), unidades: [n1], canjes: [{ canjeId: limite.id, version: 1 }], pago: null });
   check('5 Canje justo en el límite: vigente', b.p?.estado === 'vigente', JSON.stringify(b.c));
   const c = await presupuesto(ctx, { conversacion: conv(), unidades: [n1], canjes: [{ canjeId: sobre.id, version: 1 }], pago: null });
@@ -656,6 +656,69 @@ console.log('\n══ Mood Manager: presupuestos, proyección pública, historia
   check('10 Bloqueos: resolver y revalorar toman el presupuesto ANTES que las autorizaciones',
     srcRes.indexOf('mm__presupuesto_de_version_bloquear') > 0 && srcRes.indexOf('mm__presupuesto_de_version_bloquear') < srcRes.indexOf('FROM public.autorizaciones WHERE id = p_autorizacion_id FOR UPDATE')
     && srcRev.indexOf('mm__presupuesto_de_version_bloquear') > 0 && srcRev.indexOf('mm__presupuesto_de_version_bloquear') < srcRev.indexOf('UPDATE public.autorizaciones'));
+}
+
+
+// ── 11 · Auditoría integral de Codex (los 4 bloques juntos) ─────────────────────
+{
+  const ctx = await base();
+  const { db } = ctx;
+  await ventaReferencia(ctx, 600);
+  const estado = async (id) => (await leer(ctx, id)).cuerpo.presupuesto.estado;
+  const dolar = (v) => comoWeb(db, 'authenticated', 'franco@prueba.invalid', () => db.query(`UPDATE public.configuracion SET valor = $1 WHERE clave = 'ref_blue'`, [String(v)]));
+  const cfgVersion = async () => (await db.query(`SELECT version FROM public.canje_configuracion WHERE marca = 'im'`)).rows[0].version;
+  // (3) Un canje en pesos aceptado con un dólar (630.000 = 70 % de 600 USD a 1.500) pasaría el umbral con el de hoy (87,5 % a 1.200).
+  const cA = await canje(ctx, { valor: 630000, moneda: 'ARS', chat: 31 });
+  const nA = await equipo(ctx);
+  await dolar(1200);
+  const sA = await simular(ctx, { conversacion: conv(31), unidades: [nA], canjes: [{ canjeId: cA.id, version: 1 }], pago: null });
+  await dolar(DOLAR);
+  const sA2 = await simular(ctx, { conversacion: conv(31), unidades: [nA], canjes: [{ canjeId: cA.id, version: 1 }], pago: null });
+  check('11 Umbral con la cotización del presupuesto: un canje aceptado con otro dólar que hoy pasaría el porcentaje → CANJE_DESACTUALIZADO; con el mismo dólar, sí',
+    cA.estado === 'aceptada' && codigo(sA) === 'CANJE_DESACTUALIZADO' && sA2.status === 200, JSON.stringify([cA.estado, sA, sA2.status]));
+  // (3) Bajar el umbral compara en centavos, no el porcentaje redondeado: 75,04 % (mostrado 75,0) con umbral 80 → aceptado; bajar a 75 lo invalida.
+  { const cvv = await cfgVersion(); await comoWeb(db, 'authenticated', 'angel@prueba.invalid', () => db.query(`SELECT public.canje_configuracion_cambiar('im', 80, 30, $1)`, [cvv])); }
+  const c7504 = await canje(ctx, { valor: 450.24, chat: 32 });
+  const nB = await equipo(ctx);
+  const PB = (await presupuesto(ctx, { conversacion: conv(32), unidades: [nB], canjes: [{ canjeId: c7504.id, version: 1 }], pago: null })).p;
+  const eB0 = await estado(PB.id);
+  { const cvv = await cfgVersion(); await comoWeb(db, 'authenticated', 'angel@prueba.invalid', () => db.query(`SELECT public.canje_configuracion_cambiar('im', 75, 30, $1)`, [cvv])); }
+  check('11 Bajar el umbral de 80 a 75 con un canje de 75,04 % (se muestra 75,0): el presupuesto queda desactualizado (comparación exacta)',
+    c7504.estado === 'aceptada' && Number(c7504.porcentaje) === 75 && eB0 === 'vigente' && await estado(PB.id) === 'desactualizado', JSON.stringify([c7504.estado, c7504.porcentaje, eB0, await estado(PB.id)]));
+  // usadoEn: un canje ya usado lo dice (el número del presupuesto de ese mismo chat).
+  const pubC = (await db.query(`SELECT public.mm__canje_publico(c, v) AS r FROM public.canjes c JOIN public.canje_versiones v ON v.canje_id = c.id AND v.version = c.version_actual WHERE c.id = $1`, [c7504.id])).rows[0].r;
+  const pubLibre = (await db.query(`SELECT public.mm__canje_publico(c, v) AS r FROM public.canjes c JOIN public.canje_versiones v ON v.canje_id = c.id AND v.version = c.version_actual WHERE c.id = $1`, [cA.id])).rows[0].r;
+  check('11 usadoEn: el canje ya usado dice el número de su presupuesto; uno libre, vacío', pubC.usadoEn === String(PB.numero) && pubLibre.usadoEn === null, JSON.stringify([pubC.usadoEn, PB.numero, pubLibre.usadoEn]));
+  // Autorización de un borrador vencido resuelta desde el Panel: devuelve el error como dato y la anulación QUEDA.
+  const cV = await canje(ctx, { valor: 500, chat: 33 });            // 83 %: pide autorización
+  const nV = await equipo(ctx);
+  const PV = (await presupuesto(ctx, { conversacion: conv(33), unidades: [nV], canjes: [{ canjeId: cV.id, version: 1 }], pago: null })).p;
+  await sinTrigger(db, 'mm_presupuestos', () => db.query(`UPDATE public.mm_presupuestos SET vence_en = now() - interval '1 minute', creado_en = now() - interval '3 days' WHERE id = $1`, [PV.id]));
+  const aV = (await db.query(`SELECT id, huella FROM public.autorizaciones WHERE objeto_id = $1`, [cV.id])).rows[0];
+  const rV = (await comoWeb(db, 'authenticated', 'angel@prueba.invalid', () => db.query(`SELECT public.autorizacion_resolver_web($1, 1, $2, 'aprobar') AS r`, [aV.id, aV.huella]))).rows[0].r;
+  const eV = (await db.query(`SELECT estado, anulada_motivo FROM public.autorizaciones WHERE id = $1`, [aV.id])).rows[0];
+  check('11 Panel: aprobar el canje de un borrador vencido → {ok:false, AUTORIZACION_DESACTUALIZADA} y el pedido queda anulado (no se deshace)',
+    rV?.ok === false && rV.codigo === 'AUTORIZACION_DESACTUALIZADA' && eV.estado === 'anulada' && eV.anulada_motivo === 'presupuesto vencido', JSON.stringify([rV, eV]));
+  // Orden de bloqueos en los tres recorridos que señaló la auditoría.
+  const src = async (f) => (await db.query(`SELECT prosrc FROM pg_proc WHERE oid = $1::regprocedure`, [f])).rows[0].prosrc;
+  const cons = await src('public.mm_presupuesto_consumir_despacho(text, jsonb, uuid, text)');
+  const recu = await src('public.mm_envios_recuperar(text)');
+  const conf = await src('public.canje_configuracion_cambiar(text, integer, integer, integer)');
+  check('11 Orden de bloqueos: consumir toma las autorizaciones antes del despacho; recuperar toma presupuestos, autorizaciones y despachos de TODO el lote antes de procesar; cambiar la configuración bloquea presupuestos antes de autorizaciones',
+    cons.indexOf('FROM public.autorizaciones a') > 0 && cons.indexOf('FROM public.autorizaciones a') < cons.indexOf('mm_despachos WHERE id = p_despacho_id FOR UPDATE')
+    && recu.indexOf('FROM public.mm_presupuestos WHERE id = ANY (v_envios || v_borradores) ORDER BY id FOR UPDATE') > 0
+    && recu.indexOf('FROM public.mm_presupuestos WHERE id = ANY (v_envios || v_borradores) ORDER BY id FOR UPDATE') < recu.indexOf('FROM public.autorizaciones a')
+    && recu.indexOf('FROM public.autorizaciones a') < recu.indexOf('mm_despachos WHERE presupuesto_id = ANY (v_envios) ORDER BY id FOR UPDATE')
+    && recu.indexOf('mm_despachos WHERE presupuesto_id = ANY (v_envios) ORDER BY id FOR UPDATE') < recu.indexOf('FOREACH')
+    && conf.indexOf('mm__presupuestos_al_cambiar_config') > 0 && conf.indexOf('mm__presupuestos_al_cambiar_config') < conf.indexOf('UPDATE public.autorizaciones'));
+  // Permisos: con los privilegios por defecto de Supabase, service_role no ejecuta ayudantes ni entradas ni lee las tablas.
+  const sr = (await db.query(`SELECT has_function_privilege('service_role', 'public.mm__presupuesto_calcular(public.comercial_usuarios, text, jsonb)', 'EXECUTE') a,
+      has_function_privilege('service_role', 'public.mm_presupuesto_crear(text, jsonb, uuid, text, jsonb)', 'EXECUTE') b,
+      has_table_privilege('service_role', 'public.mm_presupuestos', 'SELECT') c, has_table_privilege('service_role', 'public.canje_versiones', 'UPDATE') d,
+      has_sequence_privilege('service_role', 'public.mm_presupuestos_numero_seq', 'USAGE') e, has_sequence_privilege('anon', 'public.mm_presupuestos_numero_seq', 'USAGE') f,
+      has_function_privilege('anon', 'public.mm_presupuesto_crear(text, jsonb, uuid, text, jsonb)', 'EXECUTE') g`)).rows[0];
+  check('11 Permisos: service_role no ejecuta ayudantes ni entradas, no lee ni escribe las tablas y no usa las secuencias; anon conserva solo sus entradas',
+    !sr.a && !sr.b && !sr.c && !sr.d && !sr.e && !sr.f && sr.g, JSON.stringify(sr));
 }
 
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}\n`);

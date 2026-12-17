@@ -160,7 +160,9 @@ const PanelMM = {
     const quien = `pedido #${String(a.id).slice(0, 8)} de ${a.pedidaPor || '—'} (${this._fecha(a.pedidaEn)})`;
     if (decision === 'rechazar') { nota = prompt(`Rechazar el ${quien}. Motivo (opcional). Cancelar no rechaza nada:`, ''); if (nota === null) return; }
     else if (!confirm(`¿Aprobar el ${quien} con estas condiciones?`)) return;
-    const { error } = await supa.rpc('autorizacion_resolver_web', { p_autorizacion_id: a.id, p_objeto_version: a.objeto?.version, p_huella: a.huella, p_decision: decision, p_nota: nota ? String(nota).slice(0, 500) : null });
+    const { data, error: errRpc } = await supa.rpc('autorizacion_resolver_web', { p_autorizacion_id: a.id, p_objeto_version: a.objeto?.version, p_huella: a.huella, p_decision: decision, p_nota: nota ? String(nota).slice(0, 500) : null });
+    // Un pedido que quedó anulado (presupuesto vencido) vuelve como dato { ok:false, codigo }, no como excepción.
+    const error = errRpc || (data && data.ok === false ? { message: String(data.codigo || '') } : null);
     if (error) toast(`⚠ No se resolvió: ${this._motivo(error)}`); else toast(decision === 'aprobar' ? 'Canje aprobado.' : 'Canje rechazado.');
     this.cargarCanje();
   },

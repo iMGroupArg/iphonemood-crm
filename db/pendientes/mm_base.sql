@@ -581,6 +581,29 @@ GRANT EXECUTE ON FUNCTION public.mm_identidad(TEXT, JSONB)                  TO a
 GRANT EXECUTE ON FUNCTION public.mm_operacion_reconciliar(TEXT, JSONB, UUID, TEXT) TO anon;
 GRANT EXECUTE ON FUNCTION public.comercial_usuario_guardar(TEXT, TEXT, TEXT, TEXT[], BOOLEAN, TEXT) TO authenticated;
 
+-- ── Cierre de permisos (revisión integral; igual en los scripts 44, 45, 46, 47 y 49) ──────────────────────────────
+-- Supabase da por defecto permisos a anon, authenticated y service_role sobre todo lo nuevo. Las tablas y secuencias de
+-- Mood Manager no son de nadie (solo las funciones las leen y escriben), y ninguna función de Mood Manager es de
+-- service_role: _mm.js entra con anon y el secreto, y el CRM web con authenticated, cada uno solo por sus entradas.
+DO $cierre$
+DECLARE o RECORD; v_roles TEXT;
+BEGIN
+  SELECT string_agg(quote_ident(r), ', ') INTO v_roles FROM unnest(ARRAY['anon', 'authenticated', 'service_role']) r
+   WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r);
+  FOR o IN SELECT c.oid::regclass AS n, c.relkind FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace
+            WHERE s.nspname = 'public' AND c.relkind IN ('r', 'S')
+              AND c.relname ~ '^(mm_|canjes$|canje_versiones|canje_configuracion|autorizaciones$|comercial_usuarios|rubros_marca|cotizacion_historial|stock_precios_historial)' LOOP
+    EXECUTE format('REVOKE ALL ON %s %s FROM PUBLIC%s', CASE WHEN o.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, o.n, COALESCE(', ' || v_roles, ''));
+  END LOOP;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    FOR o IN SELECT p.oid::regprocedure AS n FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace
+              WHERE s.nspname = 'public'
+                AND p.proname ~ '^(mm_|canje_configuracion|canjes_|autorizacion|stock_precios_historial|stock__precio_historial|comercial_usuario|rubro|venta_items__foto|stock__estado_usado)' LOOP
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM service_role', o.n);
+    END LOOP;
+  END IF;
+END $cierre$;
+
 COMMIT;
 
 -- ── Verificación (✅ / ❌) ────────────────────────────────────────────────────

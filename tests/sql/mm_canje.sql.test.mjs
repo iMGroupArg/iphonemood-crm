@@ -21,7 +21,19 @@ const uuid = () => crypto.randomUUID();
 const ref = (n) => 'c1_' + crypto.createHash('sha256').update(String(n)).digest('hex');
 const codigo = (e) => (String(e || '').match(/[A-Z_]{6,}/) || [''])[0];
 
-async function base({ dolar = '1500' } = {}) {
+// Sin el 47, el 45 NUNCA da estado de una venta (decisión 2.3): no hay referencia. Para probar la lógica del umbral, estas
+// pruebas simulan la foto del 47 de una venta contemporánea (el estado del equipo vendido tal como se cargó) salvo foto:false.
+const FOTO_SIMULADA = `CREATE OR REPLACE FUNCTION public.mm__ventas_usadas(p_modelo TEXT, p_capacidad TEXT)
+RETURNS TABLE (precio_cent BIGINT, fecha DATE, cargada TIMESTAMPTZ, venta_id BIGINT, item_id BIGINT, estetico TEXT, funcional TEXT, bateria INTEGER)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $q$
+  SELECT round(vi.precio_usd * 100)::BIGINT, v.fecha_venta, v.creado_en, v.id, vi.id, s.estado_producto, s.estado_funcional, s.bateria_pct
+    FROM public.venta_items vi JOIN public.ventas v ON v.id = vi.venta_id JOIN public.stock s ON s.id = vi.stock_id
+   WHERE lower(COALESCE(s.categoria, '')) = 'iphone' AND s.estado_producto IS DISTINCT FROM 'Nuevo / Sellado'
+     AND s.modelo = p_modelo AND s.storage = p_capacidad AND v.estado IS DISTINCT FROM 'anulada' AND COALESCE(vi.es_regalo, FALSE) = FALSE
+     AND vi.precio_usd > 0 AND v.fecha_venta IS NOT NULL AND v.fecha_venta <= CURRENT_DATE + 1
+$q$;
+REVOKE ALL ON FUNCTION public.mm__ventas_usadas(TEXT, TEXT) FROM PUBLIC, anon, authenticated;`;
+async function base({ dolar = '1500', foto = true } = {}) {
   const db = new PGlite({ extensions: { pgcrypto } });
   await db.exec(ESQUEMA_MINIMO);
   await db.exec('CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA extensions');
@@ -31,6 +43,7 @@ async function base({ dolar = '1500' } = {}) {
   await cargarActores((s, p) => db.query(s, p));
   if (dolar !== null) await db.query(`INSERT INTO public.configuracion (clave, valor) VALUES ('ref_blue', $1)`, [dolar]);
   await db.exec(SQL('mm_canje.sql'));
+  if (foto) await db.exec(FOTO_SIMULADA);
   await db.query(`INSERT INTO public.usuarios_autorizados (email, activo) VALUES ('angel@prueba.invalid', true), ('franco@prueba.invalid', true), ('empleado@prueba.invalid', true)`);
   const { rows: [m] } = await db.query(`SELECT modelo, capacidades[1] AS cap FROM public.catalogo_modelos_publico WHERE array_length(capacidades,1) > 0 ORDER BY orden, modelo LIMIT 1`);
   return { db, modelo: m.modelo, cap: m.cap };
@@ -133,7 +146,8 @@ console.log('\n══ Mood Manager: Plan Canje manual (Postgres en WebAssembly) 
     hist.sinReferencia?.motivo === 'estado_sin_registrar' && hist.referencia === null && hist.estado === 'aceptada', JSON.stringify(hist));
   await vender(ctx3, { precio: 600, bateria: 50 });
   const mixto = await alta(ctx3, { valor: 9999 });
-  check('3 Si además hay una venta CON estado (aunque distinto), ya no es "sin registrar": nunca_vendido para esa combinación', mixto.sinReferencia?.motivo === 'nunca_vendido');
+  // Revisión integral: mientras haya ventas de ese modelo sin estado verificable, una igual pudo venderse: falta evidencia.
+  check('3 Si además hay una venta CON estado distinto, sigue "estado_sin_registrar" (la histórica sin estado pudo ser igual: falta evidencia)', mixto.sinReferencia?.motivo === 'estado_sin_registrar', JSON.stringify(mixto));
 }
 
 // ── 4 · Qué ventas cuentan como referencia ─────────────────────────────────────
@@ -484,6 +498,18 @@ console.log('\n══ Mood Manager: Plan Canje manual (Postgres en WebAssembly) 
   check('12 Ni la clave pública ni un usuario logueado leen canjes, versiones, autorizaciones ni la configuración', abiertas.length === 0, abiertas.join(','));
   const lista = await comoRol(ctx.db, 'authenticated', 'franco@prueba.invalid', async () => (await ctx.db.query(`SELECT valor FROM public.estado_usado_funcional ORDER BY orden`)).rows.map((r) => r.valor));
   check('12 El CRM web (usuario autorizado) lee la lista de estados para armar el alta', JSON.stringify(lista) === '["Funciona todo","Con fallas"]');
+}
+
+
+// ── Auditoría integral: el 45 solo (sin el 47) nunca saca el estado del stock de hoy ────────
+{
+  const ctx = await base({ foto: false });
+  await vender(ctx, { precio: 600, dias: 2 });
+  const c = await alta(ctx, { valor: 500 });
+  const src = (await ctx.db.query(`SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure`)).rows[0].prosrc;
+  check('Sin el 47: una venta igual con el estado completo en el stock NO es referencia ("estado_sin_registrar", valoración libre)',
+    c.referencia === null && c.sinReferencia?.motivo === 'estado_sin_registrar' && c.estado === 'aceptada' && /NULL::TEXT, NULL::TEXT, NULL::INTEGER/.test(src) && !/s\.estado_producto, s\.estado_funcional/.test(src),
+    JSON.stringify(c));
 }
 
 console.log(`\n${ok} pasan, ${fail} fallan de ${ok + fail}`);

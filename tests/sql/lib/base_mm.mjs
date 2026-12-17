@@ -8,6 +8,13 @@ import { SQL, ESQUEMA_MINIMO as ESQUEMA_BASE } from './base_meli.mjs';
 export const subDe = (email) => { const h = crypto.createHash('md5').update(String(email)).digest('hex'); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`; };
 const CUENTAS_WEB = ['angel@prueba.invalid', 'franco@prueba.invalid', 'empleado@prueba.invalid'];
 export const ESQUEMA_MINIMO = ESQUEMA_BASE + `
+    -- Como Supabase: service_role nace con todo sobre lo nuevo (tablas, secuencias y funciones). Los scripts de Mood Manager
+    -- se lo tienen que sacar (revisión integral).
+    DO $r$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN; END IF; END $r$;
+    GRANT USAGE ON SCHEMA public TO service_role;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO service_role;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO service_role;
     CREATE TABLE IF NOT EXISTS auth.users (id UUID PRIMARY KEY, email TEXT UNIQUE);
     INSERT INTO auth.users (id, email) VALUES ${CUENTAS_WEB.map((e) => `('${subDe(e)}', '${e}')`).join(', ')};
 `;

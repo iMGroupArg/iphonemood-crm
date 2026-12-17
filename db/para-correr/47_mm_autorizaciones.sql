@@ -58,6 +58,16 @@ DO $$ BEGIN
   END IF;
 END $$;
 
+-- Un canje con referencia guardado ANTES del 47 la sacó de una versión vieja del 45 que leía el estado del stock de hoy
+-- (decisión 2.3: no es verificable). Ninguna base real tiene canjes; si una de pruebas los tiene, se frena para revisarla.
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'venta_items' AND column_name = 'vendido_foto_en')
+     AND to_regclass('public.canje_versiones') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM public.canje_versiones WHERE referencia_usd_cent IS NOT NULL) THEN
+    RAISE EXCEPTION 'Hay canjes con referencia calculada antes del script 47 (con el stock de hoy): revisarlos a mano antes de seguir.';
+  END IF;
+END $$;
+
 -- ── 1 · C16: la foto de lo vendido ───────────────────────────────────────────
 ALTER TABLE public.venta_items
   ADD COLUMN IF NOT EXISTS vendido_categoria   TEXT,
@@ -69,7 +79,11 @@ ALTER TABLE public.venta_items
   ADD COLUMN IF NOT EXISTS vendido_precio_usd  NUMERIC,
   ADD COLUMN IF NOT EXISTS vendido_foto_en     TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS vendido_foto_origen TEXT,
-  ADD COLUMN IF NOT EXISTS vendido_referencia_motivo TEXT;
+  ADD COLUMN IF NOT EXISTS vendido_referencia_motivo TEXT,
+  -- Lo que la venta decía al tomar la foto (revisión integral): si después cambia la fecha o se marca/desmarca regalo,
+  -- la foto deja de valer en vez de pasar a ganar o a contar.
+  ADD COLUMN IF NOT EXISTS vendido_venta_fecha DATE,
+  ADD COLUMN IF NOT EXISTS vendido_es_regalo   BOOLEAN;
 -- El equipo fotografiado (mismo tipo que stock_id): volver a vincular ESE equipo conserva la foto; otro equipo la renueva.
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'venta_items' AND column_name = 'vendido_stock_id') THEN
@@ -95,17 +109,17 @@ DO $$ BEGIN
     ALTER TABLE public.venta_items ADD CONSTRAINT venta_items_referencia_motivo_ck
       CHECK (vendido_referencia_motivo IS NULL OR vendido_referencia_motivo IN
              ('venta_anterior_a_la_foto', 'foto_posterior_a_la_venta', 'foto_del_stock_actual', 'sin_equipo_de_stock', 'equipo_no_encontrado',
-              'venta_cargada_tarde', 'renglon_movido', 'equipo_cambiado'));
+              'venta_cargada_tarde', 'renglon_movido', 'equipo_cambiado', 'estado_incompleto', 'regalo'));
   END IF;
 END $$;
 -- Una base donde corrió una versión anterior del 47 tiene la lista corta: se reemplaza por la completa (mismo nombre).
 DO $$ BEGIN
-  IF pg_get_constraintdef((SELECT oid FROM pg_constraint WHERE conname = 'venta_items_referencia_motivo_ck')) NOT LIKE '%equipo_cambiado%' THEN
+  IF pg_get_constraintdef((SELECT oid FROM pg_constraint WHERE conname = 'venta_items_referencia_motivo_ck')) NOT LIKE '%regalo%' THEN
     ALTER TABLE public.venta_items DROP CONSTRAINT venta_items_referencia_motivo_ck;
     ALTER TABLE public.venta_items ADD CONSTRAINT venta_items_referencia_motivo_ck
       CHECK (vendido_referencia_motivo IS NULL OR vendido_referencia_motivo IN
              ('venta_anterior_a_la_foto', 'foto_posterior_a_la_venta', 'foto_del_stock_actual', 'sin_equipo_de_stock', 'equipo_no_encontrado',
-              'venta_cargada_tarde', 'renglon_movido', 'equipo_cambiado'));
+              'venta_cargada_tarde', 'renglon_movido', 'equipo_cambiado', 'estado_incompleto', 'regalo'));
   END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS venta_items_foto_modelo_idx ON public.venta_items (vendido_modelo, vendido_capacidad) WHERE vendido_foto_en IS NOT NULL;
@@ -120,18 +134,32 @@ $$;
 -- renglón cargado a mano, corregir el equipo). Cualquier otro cambio del renglón (IMEI, precio, garantía) conserva la foto
 -- y su motivo tal cual, y también sacarle el equipo (stock_id a NULL, a mano o por el borrado del equipo): la venta sigue
 -- siendo lo que fue. Lo que mande quien escribe en esas columnas se descarta. Solo vale como referencia la foto del alta
--- tomada dentro de las 24 h de registrada la venta; las demás llevan su motivo.
+-- tomada dentro de las 24 h de registrada la venta (en el alta o al vincular un renglón que no tenía foto); las demás
+-- llevan su motivo. Un renglón sin foto de una venta de más de 24 h queda SIN foto (nunca se reconstruye con el stock de hoy).
 CREATE OR REPLACE FUNCTION public.venta_items__foto() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE s RECORD; v_venta TIMESTAMPTZ; v_fecha DATE;
 BEGIN
-  -- Un renglón con foto la conserva SIEMPRE (también si se le cambia el equipo: entonces deja de valer).
+  -- Un renglón con foto la conserva SIEMPRE (también si se le cambia el equipo: entonces deja de valer). Uno sin foto solo
+  -- la toma al vincularlo si su venta se registró hace menos de 24 h (es tan contemporánea como el alta); si no, sigue SIN
+  -- foto: el stock de hoy no reconstruye la evidencia de una venta vieja (revisión integral).
+  IF TG_OP = 'UPDATE' AND OLD.vendido_foto_en IS NULL AND NEW.stock_id IS NOT NULL AND NEW.stock_id IS DISTINCT FROM OLD.stock_id THEN
+    SELECT v.creado_en INTO v_venta FROM public.ventas v WHERE v.id = NEW.venta_id;
+    IF v_venta IS NULL OR clock_timestamp() > v_venta + interval '24 hours' OR NEW.venta_id IS DISTINCT FROM OLD.venta_id THEN
+      NEW.vendido_categoria := NULL; NEW.vendido_modelo := NULL; NEW.vendido_capacidad := NULL; NEW.vendido_estetico := NULL;
+      NEW.vendido_funcional := NULL; NEW.vendido_bateria := NULL; NEW.vendido_precio_usd := NULL; NEW.vendido_stock_id := NULL;
+      NEW.vendido_foto_en := NULL; NEW.vendido_foto_origen := NULL; NEW.vendido_venta_fecha := NULL; NEW.vendido_es_regalo := NULL;
+      NEW.vendido_referencia_motivo := COALESCE(OLD.vendido_referencia_motivo, 'foto_posterior_a_la_venta');
+      RETURN NEW;
+    END IF;
+  END IF;
   IF TG_OP = 'UPDATE' AND (NEW.stock_id IS NOT DISTINCT FROM OLD.stock_id OR NEW.stock_id IS NULL OR OLD.vendido_foto_en IS NOT NULL) THEN
     NEW.vendido_categoria := OLD.vendido_categoria; NEW.vendido_modelo := OLD.vendido_modelo; NEW.vendido_capacidad := OLD.vendido_capacidad;
     NEW.vendido_estetico := OLD.vendido_estetico; NEW.vendido_funcional := OLD.vendido_funcional; NEW.vendido_bateria := OLD.vendido_bateria;
     NEW.vendido_precio_usd := OLD.vendido_precio_usd; NEW.vendido_stock_id := OLD.vendido_stock_id;
     NEW.vendido_foto_en := OLD.vendido_foto_en; NEW.vendido_foto_origen := OLD.vendido_foto_origen;
     NEW.vendido_referencia_motivo := OLD.vendido_referencia_motivo;
+    NEW.vendido_venta_fecha := OLD.vendido_venta_fecha; NEW.vendido_es_regalo := OLD.vendido_es_regalo;
     -- Pasar el renglón a OTRA venta conserva la foto, pero ya no prueba esa venta: deja de valer como referencia.
     IF NEW.venta_id IS DISTINCT FROM OLD.venta_id AND OLD.vendido_foto_en IS NOT NULL THEN
       NEW.vendido_referencia_motivo := COALESCE(OLD.vendido_referencia_motivo, 'renglon_movido');
@@ -144,6 +172,7 @@ BEGIN
   NEW.vendido_categoria := NULL; NEW.vendido_modelo := NULL; NEW.vendido_capacidad := NULL; NEW.vendido_estetico := NULL;
   NEW.vendido_funcional := NULL; NEW.vendido_bateria := NULL; NEW.vendido_precio_usd := NULL; NEW.vendido_stock_id := NULL;
   NEW.vendido_foto_en := NULL; NEW.vendido_foto_origen := NULL; NEW.vendido_referencia_motivo := 'sin_equipo_de_stock';
+  NEW.vendido_venta_fecha := NULL; NEW.vendido_es_regalo := NULL;
   IF NEW.stock_id IS NOT NULL THEN
     NEW.vendido_referencia_motivo := 'equipo_no_encontrado';
     SELECT st.categoria, st.modelo, st.storage, st.estado_producto, st.estado_funcional, st.bateria_pct INTO s
@@ -160,11 +189,18 @@ BEGIN
       NEW.vendido_foto_en := clock_timestamp();
       NEW.vendido_foto_origen := CASE TG_OP WHEN 'INSERT' THEN 'alta' ELSE 'vinculo' END;
       SELECT v.creado_en, v.fecha_venta INTO v_venta, v_fecha FROM public.ventas v WHERE v.id = NEW.venta_id;
-      NEW.vendido_referencia_motivo := CASE WHEN NOT (TG_OP = 'INSERT' AND v_venta IS NOT NULL AND clock_timestamp() <= v_venta + interval '24 hours')
+      NEW.vendido_venta_fecha := v_fecha;
+      NEW.vendido_es_regalo := COALESCE(NEW.es_regalo, FALSE);
+      NEW.vendido_referencia_motivo := CASE WHEN v_venta IS NULL OR clock_timestamp() > v_venta + interval '24 hours'
                                               THEN 'foto_posterior_a_la_venta'
                                             -- Una venta de días atrás cargada hoy: la foto es del stock de hoy, no del día de la venta.
                                             WHEN v_fecha IS NULL OR v_fecha < (clock_timestamp() AT TIME ZONE 'America/Argentina/Buenos_Aires')::DATE - 1
-                                              THEN 'venta_cargada_tarde' END;
+                                              THEN 'venta_cargada_tarde'
+                                            WHEN COALESCE(NEW.es_regalo, FALSE) THEN 'regalo'
+                                            -- Un usado sin los tres datos del estado no prueba nada: queda anotado por qué.
+                                            WHEN lower(btrim(COALESCE(s.categoria, ''))) = 'iphone' AND s.estado_producto IS DISTINCT FROM 'Nuevo / Sellado'
+                                                 AND (NEW.vendido_estetico IS NULL OR NEW.vendido_funcional IS NULL OR NEW.vendido_bateria IS NULL)
+                                              THEN 'estado_incompleto' END;
     END IF;
   END IF;
   RETURN NEW;
@@ -188,22 +224,38 @@ CREATE TRIGGER venta_items_foto_tg BEFORE INSERT OR UPDATE ON public.venta_items
 CREATE OR REPLACE FUNCTION public.mm__ventas_usadas(p_modelo TEXT, p_capacidad TEXT)
 RETURNS TABLE (precio_cent BIGINT, fecha DATE, cargada TIMESTAMPTZ, venta_id BIGINT, item_id BIGINT, estetico TEXT, funcional TEXT, bateria INTEGER)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
-  -- Vale la foto sin motivo y cuya venta sigue diciendo que se vendió ese día o el anterior (una fecha cambiada después
-  -- a una anterior a la foto la deja sin valor).
-  SELECT round(vi.vendido_precio_usd * 100)::BIGINT, v.fecha_venta, v.creado_en, v.id, vi.id,
-         CASE WHEN vi.vendido_referencia_motivo IS NULL AND v.fecha_venta >= (vi.vendido_foto_en AT TIME ZONE 'America/Argentina/Buenos_Aires')::DATE - 1 THEN vi.vendido_estetico END,
-         CASE WHEN vi.vendido_referencia_motivo IS NULL AND v.fecha_venta >= (vi.vendido_foto_en AT TIME ZONE 'America/Argentina/Buenos_Aires')::DATE - 1 THEN vi.vendido_funcional END,
-         CASE WHEN vi.vendido_referencia_motivo IS NULL AND v.fecha_venta >= (vi.vendido_foto_en AT TIME ZONE 'America/Argentina/Buenos_Aires')::DATE - 1 THEN vi.vendido_bateria END
+  -- Vale la foto sin motivo y cuya venta sigue diciendo lo mismo que al fotografiarla (fecha, no regalo). La fecha y el
+  -- orden salen de la foto, no de la venta viva: un cambio posterior la deja sin valor, nunca la hace ganar.
+  WITH f AS (
+    SELECT vi.*, v.creado_en AS v_creado,
+           (vi.vendido_referencia_motivo IS NULL AND vi.vendido_venta_fecha IS NOT NULL AND v.fecha_venta = vi.vendido_venta_fecha
+            AND vi.vendido_es_regalo IS FALSE AND COALESCE(vi.es_regalo, FALSE) = FALSE AND vi.venta_id = v.id) AS vale
+      FROM public.venta_items vi
+      JOIN public.ventas v ON v.id = vi.venta_id
+     WHERE vi.vendido_foto_en IS NOT NULL
+       AND lower(btrim(COALESCE(vi.vendido_categoria, ''))) = 'iphone'
+       AND vi.vendido_estetico IS DISTINCT FROM 'Nuevo / Sellado'
+       AND vi.vendido_modelo = p_modelo AND vi.vendido_capacidad = p_capacidad
+       AND v.estado IS DISTINCT FROM 'anulada'
+       AND COALESCE(vi.es_regalo, FALSE) = FALSE
+       AND vi.vendido_precio_usd > 0
+       AND v.fecha_venta IS NOT NULL AND v.fecha_venta <= CURRENT_DATE + 1)
+  SELECT round(f.vendido_precio_usd * 100)::BIGINT, COALESCE(f.vendido_venta_fecha, CURRENT_DATE - 36500), f.v_creado, f.venta_id, f.id,
+         CASE WHEN f.vale THEN f.vendido_estetico END, CASE WHEN f.vale THEN f.vendido_funcional END, CASE WHEN f.vale THEN f.vendido_bateria END
+    FROM f
+  UNION ALL
+  -- Renglones SIN foto (ventas de antes del 47 o vinculadas tarde): nunca dan estado ni precio de referencia, solo dicen
+  -- que hubo ventas de ese modelo sin evidencia verificable ("estado_sin_registrar" en vez de "nunca_vendido").
+  SELECT 1, CURRENT_DATE - 36500, v.creado_en, v.id, vi.id, NULL::TEXT, NULL::TEXT, NULL::INTEGER
     FROM public.venta_items vi
     JOIN public.ventas v ON v.id = vi.venta_id
-   WHERE vi.vendido_foto_en IS NOT NULL
-     AND lower(COALESCE(vi.vendido_categoria, '')) = 'iphone'
-     AND vi.vendido_estetico IS DISTINCT FROM 'Nuevo / Sellado'
-     AND vi.vendido_modelo = p_modelo AND vi.vendido_capacidad = p_capacidad
+    JOIN public.stock  s ON s.id = vi.stock_id
+   WHERE vi.vendido_foto_en IS NULL
+     AND lower(btrim(COALESCE(s.categoria, ''))) = 'iphone'
+     AND s.estado_producto IS DISTINCT FROM 'Nuevo / Sellado'
+     AND s.modelo = p_modelo AND s.storage = p_capacidad
      AND v.estado IS DISTINCT FROM 'anulada'
      AND COALESCE(vi.es_regalo, FALSE) = FALSE
-     AND vi.vendido_precio_usd > 0
-     AND v.fecha_venta IS NOT NULL AND v.fecha_venta <= CURRENT_DATE + 1
 $$;
 
 -- ── 2 · C7: autorizaciones ───────────────────────────────────────────────────
@@ -331,7 +383,7 @@ END $$;
 CREATE OR REPLACE FUNCTION public.mm__autorizaciones_pagina(p_marca TEXT, p_estado TEXT, p_solo_de BIGINT, p_antes_en TIMESTAMPTZ, p_antes_id UUID)
 RETURNS JSONB LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
   WITH f AS (SELECT * FROM public.autorizaciones
-              WHERE marca = p_marca AND (p_estado IS NULL OR estado = p_estado) AND (p_solo_de IS NULL OR pedida_por = p_solo_de)
+              WHERE marca = p_marca AND (p_estado IS NULL OR estado = p_estado) AND (p_solo_de IS NULL OR (objeto_tipo = 'canje' AND EXISTS (SELECT 1 FROM public.canjes cj WHERE cj.id = objeto_id AND cj.vendedor_id = p_solo_de)))
                 AND (p_antes_en IS NULL OR (pedida_en, id) < (p_antes_en, p_antes_id))
               ORDER BY pedida_en DESC, id DESC LIMIT 201),
        p AS (SELECT * FROM f ORDER BY pedida_en DESC, id DESC LIMIT 200),
@@ -342,7 +394,7 @@ RETURNS JSONB LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_
       (SELECT jsonb_build_object('antesEn', to_char(u.pedida_en AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 'antesId', u.id) FROM u) END)
 $$;
 
--- Mood Manager: GET autorizaciones?negocio&estado[&antesEn&antesId]. Admin: todas las de la marca; vendedor: las que pidió él.
+-- Mood Manager: GET autorizaciones?negocio&estado[&antesEn&antesId]. Admin: todas las de la marca; vendedor: las de SUS canjes (dueño del canje, como en canjes y reconciliación).
 DROP FUNCTION IF EXISTS public.mm_autorizaciones_listar(TEXT, JSONB, TEXT, TEXT);
 CREATE OR REPLACE FUNCTION public.mm_autorizaciones_listar(p_secreto TEXT, p_actor JSONB, p_negocio TEXT, p_estado TEXT DEFAULT NULL,
   p_antes_en TIMESTAMPTZ DEFAULT NULL, p_antes_id UUID DEFAULT NULL) RETURNS JSONB
@@ -395,7 +447,14 @@ BEGIN
   yo := public.mm__admin_web(v_marca);   -- admin de ESA marca, con su fila bloqueada hasta el final
   SELECT n.r INTO r FROM public.mm__autorizacion_resolver_nucleo(yo, p_autorizacion_id,
          jsonb_strip_nulls(jsonb_build_object('objetoVersion', p_objeto_version, 'huellaCondiciones', p_huella, 'decision', p_decision, 'nota', p_nota)), 'crm_web') n;
-  IF (r ->> 'status')::INTEGER <> 200 THEN RAISE EXCEPTION '%', r -> 'cuerpo' ->> 'codigo'; END IF;
+  -- Si el núcleo anuló el pedido (el presupuesto venció), una excepción desharía esa anulación: se devuelve el error como
+  -- dato ({ok:false, codigo}) para que quede anulado (revisión integral). Los demás errores no cambiaron nada: excepción.
+  IF (r ->> 'status')::INTEGER <> 200 THEN
+    IF EXISTS (SELECT 1 FROM public.autorizaciones WHERE id = p_autorizacion_id AND estado = 'anulada' AND anulada_motivo = 'presupuesto vencido') THEN
+      RETURN jsonb_build_object('ok', false, 'codigo', r -> 'cuerpo' ->> 'codigo');
+    END IF;
+    RAISE EXCEPTION '%', r -> 'cuerpo' ->> 'codigo';
+  END IF;
   RETURN r -> 'cuerpo' -> 'autorizacion';
 END $$;
 
@@ -433,22 +492,47 @@ GRANT EXECUTE ON FUNCTION public.autorizaciones_listar_web(TEXT, TEXT, TIMESTAMP
 GRANT EXECUTE ON FUNCTION public.autorizacion_resolver_web(UUID, INTEGER, TEXT, TEXT, TEXT) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.canje_configuracion_leer_web(TEXT)                         TO authenticated;
 
+-- ── Cierre de permisos (revisión integral; igual en los scripts 44, 45, 46, 47 y 49) ──────────────────────────────
+-- Supabase da por defecto permisos a anon, authenticated y service_role sobre todo lo nuevo. Las tablas y secuencias de
+-- Mood Manager no son de nadie (solo las funciones las leen y escriben), y ninguna función de Mood Manager es de
+-- service_role: _mm.js entra con anon y el secreto, y el CRM web con authenticated, cada uno solo por sus entradas.
+DO $cierre$
+DECLARE o RECORD; v_roles TEXT;
+BEGIN
+  SELECT string_agg(quote_ident(r), ', ') INTO v_roles FROM unnest(ARRAY['anon', 'authenticated', 'service_role']) r
+   WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r);
+  FOR o IN SELECT c.oid::regclass AS n, c.relkind FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace
+            WHERE s.nspname = 'public' AND c.relkind IN ('r', 'S')
+              AND c.relname ~ '^(mm_|canjes$|canje_versiones|canje_configuracion|autorizaciones$|comercial_usuarios|rubros_marca|cotizacion_historial|stock_precios_historial)' LOOP
+    EXECUTE format('REVOKE ALL ON %s %s FROM PUBLIC%s', CASE WHEN o.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, o.n, COALESCE(', ' || v_roles, ''));
+  END LOOP;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    FOR o IN SELECT p.oid::regprocedure AS n FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace
+              WHERE s.nspname = 'public'
+                AND p.proname ~ '^(mm_|canje_configuracion|canjes_|autorizacion|stock_precios_historial|stock__precio_historial|comercial_usuario|rubro|venta_items__foto|stock__estado_usado)' LOOP
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM service_role', o.n);
+    END LOOP;
+  END IF;
+END $cierre$;
+
 COMMIT;
 
 -- ── Verificación (✅ / ❌) ────────────────────────────────────────────────────
 SELECT id, control, CASE WHEN ok THEN '✅' ELSE '❌' END AS resultado FROM (
   SELECT '47.1' AS id, 'venta_items tiene las columnas de la foto y el disparador que la toma está prendido' AS control,
-         (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'venta_items' AND column_name LIKE 'vendido\_%') = 11
+         (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'venta_items' AND column_name LIKE 'vendido\_%') = 13
          AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.venta_items'::regclass AND tgname = 'venta_items_foto_tg' AND tgenabled IN ('O', 'A')) AS ok
   UNION ALL SELECT '47.2', 'Cada renglón tiene foto válida o el motivo por el que no vale; las ventas viejas, sin foto (no se reconstruyen con el stock de hoy)',
          NOT EXISTS (SELECT 1 FROM public.venta_items WHERE vendido_foto_en IS NULL AND vendido_referencia_motivo IS NULL)
          AND NOT EXISTS (SELECT 1 FROM public.venta_items WHERE vendido_foto_en IS NOT NULL AND vendido_stock_id IS NULL)
          AND NOT EXISTS (SELECT 1 FROM public.venta_items WHERE vendido_foto_origen IN ('migracion', 'vinculo') AND vendido_referencia_motivo IS NULL)
          AND (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) LIKE '%vendido_referencia_motivo IS NULL%'
-  UNION ALL SELECT '47.3', 'La referencia del Plan Canje usa la foto (equipo y precio), no el stock en vivo',
+  UNION ALL SELECT '47.3', 'La referencia del Plan Canje usa la foto (equipo, precio y fecha), nunca el estado del stock en vivo',
          (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) LIKE '%vendido_modelo%'
          AND (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) LIKE '%vendido_precio_usd%'
-         AND (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) NOT LIKE '%public.stock%'
+         AND (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) LIKE '%vendido_venta_fecha%'
+         AND (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) LIKE '%NULL::TEXT, NULL::TEXT, NULL::INTEGER%'
+         AND (SELECT prosrc FROM pg_proc WHERE oid = 'public.mm__ventas_usadas(text, text)'::regprocedure) !~ 's\.(estado_funcional|bateria_pct)'
   UNION ALL SELECT '47.4', 'Las 2 entradas de Mood Manager las ejecuta solo anon; las 3 del Panel solo authenticated; los ayudantes nadie',
          NOT EXISTS (SELECT 1 FROM unnest(ARRAY['public.mm_autorizacion_resolver(text, jsonb, uuid, text, uuid, jsonb)', 'public.mm_autorizaciones_listar(text, jsonb, text, text, timestamptz, uuid)']) f
                       WHERE NOT has_function_privilege('anon', f::regprocedure, 'EXECUTE') OR has_function_privilege('authenticated', f::regprocedure, 'EXECUTE')

@@ -14,7 +14,10 @@
 --     se vende esa. Así un presupuesto a pedido nunca termina en la venta de una unidad que no existe.
 --   · Al revés tampoco: una ficha que ya figura en una venta no puede pasar a ser un iPhone a pedido.
 --   · Las dos comprobaciones traban la fila de stock (la venta, FOR SHARE; el cambio de stock, la traba propia del
---     UPDATE), así que una venta y una conversión simultáneas no pueden pasar las dos.
+--     UPDATE), así que una venta y una conversión simultáneas no pueden pasar las dos. Eso vale con el aislamiento
+--     READ COMMITTED, el de PostgREST y el de Supabase por defecto (cada consulta del trigger ve lo ya confirmado). Una
+--     transacción REPEATABLE READ o SERIALIZABLE que convierta una ficha podría no ver una venta confirmada mientras
+--     esperaba: no cambiar stock con ese aislamiento.
 --   · Descontar o reponer stock de un iPhone a pedido tampoco cambia nada (ya era así para toda fila a pedido).
 --
 -- ORDEN: después de stock_a_pedido (columna a_pedido) y del 46. Idempotente. No cambia ninguna fila existente.

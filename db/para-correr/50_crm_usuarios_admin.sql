@@ -218,6 +218,6 @@ SELECT * FROM (VALUES
    CASE WHEN NOT has_table_privilege('anon', 'public.usuarios_autorizados', 'TRUNCATE, TRIGGER, REFERENCES')
          AND NOT has_table_privilege('authenticated', 'public.usuarios_autorizados', 'TRUNCATE, TRIGGER, REFERENCES')
          AND (NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role')
-              OR NOT has_table_privilege('service_role', 'public.usuarios_autorizados', 'INSERT, UPDATE, DELETE, TRUNCATE'))
+              OR NOT has_table_privilege('service_role', 'public.usuarios_autorizados', 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER, REFERENCES'))
         THEN '✅' ELSE '❌' END)
 ) AS v(id, control, resultado);

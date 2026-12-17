@@ -27,6 +27,10 @@ const DOMINIOS_PRODUCCION = new Set(['iphonemood.com', 'www.iphonemood.com']);
  * 'produccion' | 'pruebas' | 'local' (fuera de Vercel: esta computadora) | null (un proyecto que no se reconoce, o señales de
  * los dos lados a la vez). Solo 'produccion' (y 'local') usan la base real de respaldo; null no usa ninguna base.
  */
+function hayVercel() {
+  return Object.keys(process.env).some((k) => (k === 'VERCEL' || k.startsWith('VERCEL_')) && String(process.env[k] || '').trim() !== '');
+}
+
 function identidad() {
   const e = entorno();
   const urls = [process.env.VERCEL_PROJECT_PRODUCTION_URL, process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL].map((d) => String(d || '').trim());
@@ -35,7 +39,8 @@ function identidad() {
   if (dePruebas && deProduccion) return null;
   if (dePruebas) return 'pruebas';
   if (deProduccion) return 'produccion';
-  if (!String(process.env.VERCEL || '').trim() && urls.every((d) => !d)) return 'local';
+  // 'local' solo sin NINGUNA variable de Vercel (VERCEL, VERCEL_ENV, VERCEL_PROJECT_ID...): una sola ya es "en Vercel" (Codex, vuelta 3).
+  if (!hayVercel()) return 'local';
   return null;
 }
 

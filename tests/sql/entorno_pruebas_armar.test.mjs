@@ -15,7 +15,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ESQUEMA_MINIMO } from './lib/base_mm.mjs';
 import { SQL } from './lib/base_meli.mjs';
-import { proyectoDe, sentencias, limpiarDump, ORDEN, REF_REAL } from '../../db/entorno-pruebas/armar.mjs';
+import { proyectoDe, sentencias, limpiarDump, ORDEN, REF_REAL, igualarPermisos } from '../../db/entorno-pruebas/armar.mjs';
 
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
 const HERRAMIENTA = path.resolve(AQUI, '../../db/entorno-pruebas/armar.mjs');
@@ -116,6 +116,15 @@ try {
   check('Paso 1: la real no cambió (solo lectura)', await cuenta(real.c, 'SELECT count(*) n FROM public.stock') === 1 && await cuenta(real.c, `SELECT count(*) n FROM pg_tables WHERE tablename='entorno_pruebas'`) === 0);
   r = correr('estructura', [real.uri, prueba.uri]);
   check('Paso 1 otra vez: FRENA (la base de pruebas ya tiene tablas)', r.code === 1 && /ya tiene/.test(r.out));
+  // authenticated (que puede darlo) le dio SELECT a otro rol: REVOKE ... CASCADE lo borraría sin que la comparación lo vea.
+  // Se frena antes de tocar nada (revisión de Codex, vuelta 3, N10).
+  await prueba.c.query(`CREATE ROLE tercero NOLOGIN; SET ROLE authenticated; GRANT SELECT ON public.usuarios_autorizados TO tercero; RESET ROLE`);
+  let frenoDep = '';
+  try { await igualarPermisos(real.c, prueba.c); } catch (e) { frenoDep = e.message; }
+  const sigue = (await prueba.c.query(`SELECT has_table_privilege('tercero', 'public.usuarios_autorizados', 'SELECT') t, has_table_privilege('authenticated', 'public.usuarios_autorizados', 'SELECT WITH GRANT OPTION') a`)).rows[0];
+  check('Copiar permisos con un permiso que authenticated le dio a otro rol: FRENA antes de revocar y no borra nada (Codex N10)',
+    /authenticated le dio a tercero/.test(frenoDep) && sigue.t === true && sigue.a === true, frenoDep + ' ' + JSON.stringify(sigue));
+  await prueba.c.query(`SET ROLE authenticated; REVOKE SELECT ON public.usuarios_autorizados FROM tercero; RESET ROLE; DROP ROLE tercero`);
 
   // Paso 2 apuntando a la "real": no tiene la marca → frena.
   r = correr('scripts', [real.uri, 'angel.prueba@prueba.invalid', 'empleado.prueba@prueba.invalid', 'U-a000000000000001', '']);

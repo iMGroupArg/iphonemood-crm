@@ -192,6 +192,21 @@ const SQL_PERMISOS = `
     FROM todos t LEFT JOIN pg_roles r ON r.oid = t.grantee
    WHERE t.grantee = 0 OR r.rolname = ANY($1::text[])`;
 
+// Permisos que uno de esos roles le dio a OTRO rol (con su WITH GRANT OPTION): REVOKE ... CASCADE también los borraría y la
+// comparación no los mira. Si hay alguno, se frena antes de tocar nada (revisión de Codex, vuelta 3).
+const SQL_DEPENDIENTES = `
+  WITH o AS (${SQL_OBJETOS_BASE}),
+  todos AS (
+    SELECT o.nombre, a.grantor, a.grantee FROM o CROSS JOIN LATERAL aclexplode(o.acl) a
+    UNION ALL
+    SELECT o.nombre, a.grantor, a.grantee
+      FROM o JOIN pg_attribute att ON att.attrelid = o.rel AND att.attnum > 0 AND NOT att.attisdropped AND att.attacl IS NOT NULL
+      CROSS JOIN LATERAL aclexplode(att.attacl) a
+  )
+  SELECT DISTINCT t.nombre, g.rolname AS da, CASE WHEN t.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END AS recibe
+    FROM todos t JOIN pg_roles g ON g.oid = t.grantor LEFT JOIN pg_roles r ON r.oid = t.grantee
+   WHERE g.rolname = ANY($1::text[]) AND t.grantee <> 0 AND NOT (r.rolname = ANY($1::text[]))`;
+
 const clavePermiso = (x) => JSON.stringify([x.tipo, x.nombre, x.columna || null, x.rol, x.priv, Boolean(x.da)]);
 async function permisosDe(c) {
   const { rows: objetos } = await c.query(SQL_OBJETOS);
@@ -204,6 +219,8 @@ export async function igualarPermisos(real, prueba) {
   const faltan = [...r.objetos.keys()].filter((n) => !p.objetos.has(n)), sobran = [...p.objetos.keys()].filter((n) => !r.objetos.has(n));
   if (faltan.length || sobran.length) throw new Error(`los objetos no coinciden con la real (faltan: ${faltan.slice(0, 5).join(', ') || '—'}; sobran: ${sobran.slice(0, 5).join(', ') || '—'})`);
   const roles = (await prueba.query(`SELECT rolname FROM pg_roles WHERE rolname = ANY($1::text[])`, [ROLES_PERMISOS])).rows.map((x) => pg.escapeIdentifier(x.rolname));
+  const dep = (await prueba.query(SQL_DEPENDIENTES, [ROLES_PERMISOS])).rows;
+  if (dep.length) throw new Error(`hay permisos que ${dep[0].da} le dio a ${dep[0].recibe} (${dep.slice(0, 5).map((x) => x.nombre).join(', ')}): copiar los permisos los borraría. No se tocó nada; avisale a Claude`);
   // REVOKE ALL sobre una tabla también saca los permisos de sus columnas (PostgreSQL): se arranca de cero y se pone lo de la real.
   for (const o of p.objetos.values()) await prueba.query(`REVOKE ALL ON ${o.tipo} ${o.nombre} FROM PUBLIC${roles.length ? ', ' + roles.join(', ') : ''} CASCADE`);
   for (const x of r.permisos.values()) {

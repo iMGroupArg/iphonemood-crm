@@ -82,7 +82,7 @@ for (const [n, resp] of malas) {
 
 // ── api/_entorno.js y los módulos que caían a la base real ─────────────────────────────────────────────────────────────
 function cargarLimpio(env) {
-  for (const k of ['MM_ENTORNO', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VERCEL', 'VERCEL_PROJECT_PRODUCTION_URL', 'VERCEL_URL', 'VERCEL_BRANCH_URL']) delete process.env[k];
+  for (const k of Object.keys(process.env)) if (['MM_ENTORNO', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VERCEL'].includes(k) || k.startsWith('VERCEL_')) delete process.env[k];
   Object.assign(process.env, env);
   for (const k of Object.keys(require.cache)) if (k.includes(`${'api'}`)) delete require.cache[k];
 }
@@ -98,7 +98,7 @@ let r = respuesta(); ent.config({ method: 'GET' }, r);
 check('fuera de Vercel: _f=config NO dice "produccion" (503, sin base): config.js nunca elige la real por descarte (Codex 1)', r.code === 503 && !r.body.ENTORNO && !r.body.SUPABASE_URL);
 check('fuera de Vercel: _catalogo.js carga con la base real de respaldo (como siempre)', require(RAIZ + 'api/_catalogo.js').SUPABASE_URL === REAL);
 // Un proyecto de Vercel que no se reconoce (sin MM_ENTORNO, otro dominio; o el real sin sus variables de sistema): NINGUNA base.
-for (const env of [{ VERCEL: '1' }, { VERCEL: '1', VERCEL_PROJECT_PRODUCTION_URL: 'otro-proyecto.vercel.app', VERCEL_URL: 'otro-proyecto-abc.vercel.app' }]) {
+for (const env of [{ VERCEL: '1' }, { VERCEL_ENV: 'preview' }, { VERCEL_PROJECT_ID: 'p' }, { VERCEL_REGION: 'gru1' }, { VERCEL: '1', VERCEL_PROJECT_PRODUCTION_URL: 'otro-proyecto.vercel.app', VERCEL_URL: 'otro-proyecto-abc.vercel.app' }]) {
   cargarLimpio(env);
   ent = require(RAIZ + 'api/_entorno.js'); r = respuesta(); ent.config({ method: 'GET' }, r);
   check(`proyecto que no se reconoce (${JSON.stringify(env)}): ni producción ni pruebas; sin base, _f=config 503, la Bandeja cerrada (Codex 1)`,

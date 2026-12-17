@@ -39,6 +39,7 @@ async function usuarioAutorizado(token) {
 }
 
 const { limitar } = require('./_ratelimit.js');
+const { esPruebas } = require('./_entorno.js');
 
 // Métodos que pueden llevar cuerpo. Antes solo se reenviaba el de POST, así que
 // un PUT/PATCH/DELETE llegaba al bot vacío: la petición salía igual y el bot
@@ -56,6 +57,12 @@ module.exports = async function handler(req, res) {
   // Antes de todo, incluso de mirar el token: el objetivo es frenar la
   // fuerza bruta de tokens y el martilleo del proxy desde un mismo origen.
   if (!limitar(req, res, { max: 120, ventanaMs: 60_000 })) return;
+
+  // El CRM de pruebas (MM_ENTORNO=pruebas) no tiene Bandeja: esta apunta fija al servidor y a la base REALES.
+  if (esPruebas()) {
+    res.status(503).json({ error: 'La Bandeja no está disponible en el CRM de pruebas.' });
+    return;
+  }
 
   if (!INBOX_USER || !INBOX_PASSWORD) {
     console.error('Faltan las variables de entorno INBOX_USER / INBOX_PASSWORD.');

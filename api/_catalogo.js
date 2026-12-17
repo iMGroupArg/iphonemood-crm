@@ -5,11 +5,12 @@
 // desincronizó una vez: el slug tiene que dar EXACTAMENTE lo mismo que
 // `precios.js` o el sitemap manda a Google a páginas que no existen.
 
-const SUPABASE_URL = process.env.SUPABASE_URL || 'https://oqvmiozafgogfcclwseu.supabase.co';
-// No es un secreto: es la misma clave que el sitio le entrega a cualquier
-// visitante en /config.js. Lo que protege los datos es RLS.
-const SUPABASE_ANON = process.env.SUPABASE_ANON_KEY
-  || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9xdm1pb3phZmdvZ2ZjY2x3c2V1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODE4MTg4MDQsImV4cCI6MjA5NzM5NDgwNH0.egzH4uyVJ0W1mj0dTJuJGIWTXXnur9B4z_f12Z8V1lQ';
+// En el CRM de pruebas (MM_ENTORNO=pruebas) no hay respaldo a la base real: sin su propia base, vacías (api/_entorno.js).
+// La clave anónima no es un secreto: es la misma que el sitio le entrega a cualquier visitante en /config.js. Lo que
+// protege los datos es RLS.
+const { url: SUPABASE_URL, anon: SUPABASE_ANON } = require('./_entorno.js').base(
+  'https://oqvmiozafgogfcclwseu.supabase.co',
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9xdm1pb3phZmdvZ2ZjY2x3c2V1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODE4MTg4MDQsImV4cCI6MjA5NzM5NDgwNH0.egzH4uyVJ0W1mj0dTJuJGIWTXXnur9B4z_f12Z8V1lQ');
 
 async function supa(path, opts = {}) {
   const r = await fetch(`${SUPABASE_URL}${path}`, {

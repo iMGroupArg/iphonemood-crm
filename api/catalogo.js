@@ -81,6 +81,8 @@ module.exports = async function handler(req, res) {
   if (_f === 'presupuesto') return require('./_presupuesto_bot.js')(req, res);
   // /api/mm/* (reescritura en vercel.json): la entrada del servidor de Mood Manager. Tiene su propia clave, su propio límite y sus métodos.
   if (_f === 'mm') return require('./_mm.js')(req, res);
+  // /api/catalogo?_f=config: la base del CRM de PRUEBAS para config.js (en producción da 404). Ver api/_entorno.js.
+  if (_f === 'config') return require('./_entorno.js').config(req, res);
 
   // El rate limit va PRIMERO, antes de mirar la clave: si fuera al revés, un
   // atacante podría probar claves sin límite.

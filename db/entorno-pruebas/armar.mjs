@@ -40,6 +40,31 @@ const LOCAL = process.env.ARMAR_LOCAL === '1';
  *   · Directa:        postgresql://postgres:<clave>@db.<ref>.supabase.co:5432/postgres
  * Devuelve { ref } o { error }.
  */
+// Supabase muestra la dirección con este marcador en lugar de la clave. Angel guarda la dirección con el marcador y la clave
+// aparte: la herramienta pide la clave por separado (oculta) y la pone ella, así nunca hay que juntarlas en una nota.
+export const MARCA_CLAVE = '[YOUR-PASSWORD]';
+const MARCA_CLAVE_URL = /^(\[|%5B)YOUR-PASSWORD(\]|%5D)$/i;
+export function tieneMarcaClave(uri) { return String(uri || '').includes(MARCA_CLAVE); }
+/** El marcador aparece UNA sola vez y ocupa exactamente el lugar de la clave (no el servidor, el usuario ni nada más):
+ *  si no, la clave podría terminar en el nombre del servidor y salir en consultas DNS o en errores (revisión de Codex). */
+export function marcaEnLaClave(uri) {
+  const s = String(uri || '').trim();
+  if (s.split(MARCA_CLAVE).length !== 2) return false;
+  // Se mira dónde cae el reemplazo en sí: el marcador escrito, cambiado por otra cosa, tiene que quedar como la clave
+  // (una ruta como /[YOUR-PASSWORD]/../postgres la normaliza URL y no alcanza con mirar u.password; revisión de Codex).
+  // Las dos cosas: antes, la clave de la dirección es el marcador; después del reemplazo, la clave es lo reemplazado.
+  const PRUEBA = 'mmReemplazoDePrueba7';
+  try { return MARCA_CLAVE_URL.test(new URL(s).password) && new URL(s.replace(MARCA_CLAVE, PRUEBA)).password === PRUEBA; } catch { return false; }
+}
+/** Pone la clave en lugar del marcador, codificada para la dirección (una clave con @, :, / o # no la rompe). La clave va
+ *  tal cual, sin recortar espacios. Si la dirección no trae el marcador, queda igual. */
+export function conClave(uri, clave) {
+  const s = String(uri || '').trim();
+  if (!tieneMarcaClave(s)) return s;
+  if (!marcaEnLaClave(s)) throw new Error('el marcador [YOUR-PASSWORD] tiene que estar una sola vez, en el lugar de la clave.');
+  return s.replace(MARCA_CLAVE, encodeURIComponent(String(clave ?? '')));
+}
+
 export function proyectoDe(uri) {
   let u;
   try { u = new URL(String(uri || '').trim()); } catch { return { error: 'No es una dirección de conexión (tiene que empezar con postgresql://).' }; }
@@ -48,6 +73,7 @@ export function proyectoDe(uri) {
   const host = u.hostname.toLowerCase();
   if (LOCAL && (host === '127.0.0.1' || host === 'localhost')) return { ref: `local-${u.port}`, local: true };
   if (!u.password) return { error: 'Falta la clave de la base en la dirección (reemplazá [YOUR-PASSWORD] por la clave).' };
+  if (MARCA_CLAVE_URL.test(u.password)) return { error: 'La dirección todavía tiene [YOUR-PASSWORD] en lugar de la clave.' };
   // Sin ?opciones: una como sslmode=disable pisaría la verificación del certificado.
   if (u.search || u.hash) return { error: 'La dirección no lleva nada después de /postgres (sacá lo que empieza con ?).' };
   let m = /^postgres\.([a-z0-9]{20})$/.exec(usuario);
@@ -97,17 +123,19 @@ const RESPUESTAS = process.env.ARMAR_RESPUESTAS === undefined ? null : process.e
 // Las respuestas automáticas son SOLO para las pruebas de esta herramienta (dos Postgres de mentira en esta computadora): así
 // el secreto nunca se imprime en una ejecución automática contra Supabase (revisión de Codex).
 if (RESPUESTAS && !LOCAL) { console.error('ARMAR_RESPUESTAS es solo para las pruebas automáticas (con ARMAR_LOCAL=1).'); process.exit(1); }
-function preguntar(texto, { oculto = false } = {}) {
+// sinRecortar: para una clave, que puede empezar o terminar con espacios (revisión de Codex).
+function preguntar(texto, { oculto = false, sinRecortar = false } = {}) {
+  const limpiar = (v) => (sinRecortar ? String(v ?? '') : String(v ?? '').trim());
   if (RESPUESTAS) {
     const v = RESPUESTAS.shift();
-    console.log(texto + (oculto ? '(oculto)' : v)); return Promise.resolve(String(v ?? '').trim());
+    console.log(texto + (oculto ? '(oculto)' : v)); return Promise.resolve(limpiar(v));
   }
   return new Promise((resolver) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
     if (oculto) {
       rl._writeToOutput = (s) => { if (s.includes(texto)) rl.output.write(texto); else if (s === '\r\n' || s === '\n') rl.output.write(s); else rl.output.write('*'); };
     }
-    rl.question(texto, (v) => { rl.close(); if (oculto) process.stdout.write('\n'); resolver(String(v || '').trim()); });
+    rl.question(texto, (v) => { rl.close(); if (oculto) process.stdout.write('\n'); resolver(limpiar(v)); });
   });
 }
 
@@ -117,8 +145,18 @@ function frenar(motivo) {
   process.exit(1);
 }
 
+// Pide una dirección; si trae [YOUR-PASSWORD], pide la clave aparte (oculta) y la pone en su lugar. Nada se imprime ni se guarda.
+async function pedirDireccion(cual, aclaracion = '') {
+  const uri = await preguntar(`Dirección de la base ${cual} (Session pooler; puede venir con [YOUR-PASSWORD]${aclaracion}): `, { oculto: true });
+  if (!tieneMarcaClave(uri)) return uri;
+  if (!marcaEnLaClave(uri)) frenar(`base ${cual}: el marcador [YOUR-PASSWORD] tiene que estar una sola vez, en el lugar de la clave (pegá la dirección tal como la da Supabase).`);
+  const clave = await preguntar(`Clave de la base ${cual}: `, { oculto: true, sinRecortar: true });
+  if (!clave) frenar(`base ${cual}: no se escribió la clave.`);
+  return conClave(uri, clave);
+}
+
 async function pedirPruebas() {
-  const uri = await preguntar('Dirección de la base de PRUEBAS (Session pooler, con su clave): ', { oculto: true });
+  const uri = await pedirDireccion('de PRUEBAS');
   const p = proyectoDe(uri);
   if (p.error) frenar(`base de pruebas: ${p.error}`);
   if (p.ref === REF_REAL) frenar('esa es la base REAL. Acá va la de PRUEBAS (el proyecto nuevo).');
@@ -283,7 +321,7 @@ async function estructura() {
   const pgDump = archivoEstructura ? null : buscarPgDump();
   if (!archivoEstructura && !pgDump) frenar('falta pg_dump. Instalá las herramientas de PostgreSQL 17 o más nuevo (guía §3, paso 3).');
 
-  const real = await preguntar('Dirección de la base REAL (Session pooler, con su clave; solo se LEE): ', { oculto: true });
+  const real = await pedirDireccion('REAL', '; solo se LEE');
   const pr = proyectoDe(real);
   if (pr.error) frenar(`base real: ${pr.error}`);
   if (!pr.local && pr.ref !== REF_REAL) frenar('esa no es la base real (el proyecto real es otro). Acá va la REAL, que solo se lee.');

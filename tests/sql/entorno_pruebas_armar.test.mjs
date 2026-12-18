@@ -15,7 +15,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ESQUEMA_MINIMO } from './lib/base_mm.mjs';
 import { SQL } from './lib/base_meli.mjs';
-import { proyectoDe, sentencias, limpiarDump, ORDEN, REF_REAL, igualarPermisos, compararRls } from '../../db/entorno-pruebas/armar.mjs';
+import { proyectoDe, sentencias, limpiarDump, ORDEN, REF_REAL, igualarPermisos, compararRls, conClave, tieneMarcaClave, marcaEnLaClave } from '../../db/entorno-pruebas/armar.mjs';
 
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
 const HERRAMIENTA = path.resolve(AQUI, '../../db/entorno-pruebas/armar.mjs');
@@ -29,6 +29,25 @@ check('Session pooler de otro proyecto → ese proyecto', proyectoDe(`postgresql
 check('Directa → el proyecto', proyectoDe(`postgresql://postgres:x@db.${P}.supabase.co:5432/postgres`).ref === P);
 check('Una dirección con ?sslmode=… (u otra opción) se rechaza: no puede apagar la verificación del certificado', !!proyectoDe(`postgresql://postgres.${P}:clave@aws-0-sa-east-1.pooler.supabase.com:5432/postgres?sslmode=disable`).error);
 check('Sin clave ([YOUR-PASSWORD] sin reemplazar no cuenta como clave vacía, pero sin clave sí frena)', !!proyectoDe(`postgresql://postgres.${P}@aws-0-sa-east-1.pooler.supabase.com:5432/postgres`).error);
+{
+  const conMarca = `postgresql://postgres.${P}:[YOUR-PASSWORD]@aws-0-sa-east-1.pooler.supabase.com:5432/postgres`;
+  check('Con [YOUR-PASSWORD] sin reemplazar → error claro (no intenta entrar con el marcador como clave)', /YOUR-PASSWORD/.test(proyectoDe(conMarca).error || ''));
+  check('tieneMarcaClave: detecta el marcador; sin marcador, no', tieneMarcaClave(conMarca) && !tieneMarcaClave(conMarca.replace('[YOUR-PASSWORD]', 'x')));
+  const clave = 'a@b:c/d#e?f%g [h]';
+  const armada = conClave(conMarca, clave);
+  const u = new URL(armada);
+  check('conClave: la clave queda en su lugar y se lee igual (con @ : / # ? % espacio y corchetes)', decodeURIComponent(u.password) === clave && u.hostname === 'aws-0-sa-east-1.pooler.supabase.com' && !u.search && !u.hash, armada);
+  check('conClave: la dirección armada es del mismo proyecto', proyectoDe(armada).ref === P);
+  const host2 = `postgresql://postgres.${P}:[YOUR-PASSWORD]@[YOUR-PASSWORD].pooler.supabase.com:5432/postgres`;
+  const enUsuario = `postgresql://[YOUR-PASSWORD]:x@aws-0-sa-east-1.pooler.supabase.com:5432/postgres`;
+  const enRuta = `postgresql://postgres.${P}:x@aws-0-sa-east-1.pooler.supabase.com:5432/[YOUR-PASSWORD]`;
+  const rutaNormalizada = `postgresql://postgres:%5BYOUR-PASSWORD%5D@db.${P}.supabase.co:5432/[YOUR-PASSWORD]/../postgres`;
+  check('El marcador en una ruta que URL normaliza (/[YOUR-PASSWORD]/../postgres) con la clave ya codificada como marcador: se rechaza (Codex, vuelta 2)', !marcaEnLaClave(rutaNormalizada));
+  let tiro = 0; for (const d of [host2, enUsuario, enRuta, rutaNormalizada]) { try { conClave(d, 'abc123'); } catch { tiro++; } }
+  check('El marcador fuera de la clave o repetido (en el servidor, el usuario o la ruta) se rechaza y la clave no se pone en ningún lado (Codex)', !marcaEnLaClave(host2) && !marcaEnLaClave(enUsuario) && !marcaEnLaClave(enRuta) && tiro === 4 && marcaEnLaClave(conMarca));
+  check('conClave: una clave con espacios al principio o al final queda tal cual (Codex)', decodeURIComponent(new URL(conClave(conMarca, ' clave123 ')).password) === ' clave123 ');
+  check('conClave: una dirección sin marcador queda igual', conClave('  postgresql://postgres.x:y@h/postgres ', 'otra') === 'postgresql://postgres.x:y@h/postgres');
+}
 check('Otro servidor (no Supabase) → error', !!proyectoDe(`postgresql://postgres.${P}:x@otro.com:5432/postgres`).error && !!proyectoDe('postgresql://u:x@127.0.0.1:5432/p').error);
 check('Cualquier otra cosa → error', !!proyectoDe('hola').error && !!proyectoDe(`https://${P}.supabase.co`).error);
 const s = sentencias(`SET a = 1;\n-- comentario; con punto y coma\nCREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $_$ BEGIN RETURN 1; END $_$;\nCOMMENT ON TABLE t IS 'a;b''c';\n/* x; */ SELECT ";" ;`);
@@ -107,8 +126,19 @@ try {
   r = correr('estructura', [real.uri, real.uri]);
   check('Paso 1 con la misma dirección dos veces: FRENA', r.code === 1 && /misma dirección|ya tiene/.test(r.out), r.out.slice(-300));
 
-  // Paso 1 bien.
-  r = correr('estructura', [real.uri, prueba.uri]);
+  // Con [YOUR-PASSWORD] y sin escribir la clave: frena sin tocar nada.
+  r = correr('estructura', [real.uri.replace(':x@', ':[YOUR-PASSWORD]@'), '']);
+  check('Paso 1 con [YOUR-PASSWORD] y la clave vacía: FRENA', r.code === 1 && /no se escribió la clave/.test(r.out) && await cuenta(prueba.c, `SELECT count(*) n FROM pg_tables WHERE schemaname='public'`) === 0, r.out.slice(-300));
+
+  r = correr('estructura', [`postgresql://postgres:[YOUR-PASSWORD]@127.0.0.1:${real.port}/[YOUR-PASSWORD]`, 'x']);
+  check('Paso 1 con el marcador también fuera de la clave: FRENA antes de pedir la clave', r.code === 1 && /una sola vez, en el lugar de la clave/.test(r.out) && !/Clave de la base/.test(r.out), r.out.slice(-300));
+
+  // Paso 1 bien, como lo guarda Angel: cada dirección con [YOUR-PASSWORD] y la clave aparte (pedida oculta).
+  // La de pruebas, con una clave con espacios al principio y al final: si la herramienta la recortara, no entraría (Codex).
+  await prueba.c.query(`ALTER ROLE postgres PASSWORD ' x '`);
+  r = correr('estructura', [real.uri.replace(':x@', ':[YOUR-PASSWORD]@'), 'x', prueba.uri.replace(':x@', ':[YOUR-PASSWORD]@'), ' x ']);
+  await prueba.c.query(`ALTER ROLE postgres PASSWORD 'x'`);
+  check('Paso 1: pide la clave aparte cuando la dirección trae [YOUR-PASSWORD], sin mostrarla, y una clave con espacios entra tal cual', /Clave de la base REAL: \(oculto\)/.test(r.out) && /Clave de la base de PRUEBAS: \(oculto\)/.test(r.out) && r.code === 0 && /Estructura copiada/.test(r.out), r.out.slice(-600));
   check('Paso 1: estructura copiada', r.code === 0 && /Estructura copiada/.test(r.out), r.out.slice(-600));
   check('Paso 1: ninguna fila de la real (stock y usuarios vacíos)', await cuenta(prueba.c, 'SELECT count(*) n FROM public.stock') === 0 && await cuenta(prueba.c, 'SELECT count(*) n FROM public.usuarios_autorizados') === 0);
   check('Paso 1: la marca de base de pruebas, cerrada para anon/authenticated/service_role', await cuenta(prueba.c, `SELECT count(*) n FROM public.entorno_pruebas WHERE clave='proyecto'`) === 1

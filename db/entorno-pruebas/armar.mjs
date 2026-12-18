@@ -1,7 +1,9 @@
 // Arma la BASE DE PRUEBAS de Mood Manager 0.3.0 (entorno aislado). Nunca escribe en la base real.
 //
 // Uso (desde la carpeta del repo, en una terminal; las direcciones se pegan cuando las pide y NO se ven en pantalla):
-//   node db/entorno-pruebas/armar.mjs estructura   → copia SOLO la estructura de la base real (sin ninguna fila) a la de pruebas
+//   node db/entorno-pruebas/armar.mjs consulta     → copia al portapapeles la consulta de SOLO LECTURA para el SQL Editor de la real
+//   node db/entorno-pruebas/armar.mjs foto         → carga en la de pruebas la FOTO (CSV) que dio esa consulta; sin conectarse a la real
+//   node db/entorno-pruebas/armar.mjs estructura   → lo mismo, pero leyendo la real con su clave (pg_dump); copia SOLO la estructura
 //   node db/entorno-pruebas/armar.mjs scripts      → cuentas inventadas + scripts 6, 44, 45, 46, 47, 49, 50 y 51 + stock inventado
 //   node db/entorno-pruebas/armar.mjs 48           → el 48, recién DESPUÉS de probar los formularios (§4, paso 8)
 //
@@ -15,6 +17,7 @@
 //     así que nunca pueden correr ahí, aunque se pegue la dirección equivocada.
 //   · Nada se guarda: las direcciones (con su clave) viven solo mientras corre el programa. La estructura copiada queda en un
 //     archivo temporal de esta computadora y se borra al terminar.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -246,9 +249,10 @@ const SQL_DEPENDIENTES = `
    WHERE g.rolname = ANY($1::text[]) AND t.grantee <> 0 AND NOT (r.rolname = ANY($1::text[]))`;
 
 const clavePermiso = (x) => JSON.stringify([x.tipo, x.nombre, x.columna || null, x.rol, x.priv, Boolean(x.da)]);
+// c: una conexión, o los datos ya leídos de la foto del SQL Editor ({ objetos, permisos }: las mismas consultas, en foto_estructura.sql).
 async function permisosDe(c) {
-  const { rows: objetos } = await c.query(SQL_OBJETOS);
-  const { rows } = await c.query(SQL_PERMISOS, [ROLES_PERMISOS]);
+  const { rows: objetos } = typeof c.query === 'function' ? await c.query(SQL_OBJETOS) : { rows: c.objetos };
+  const { rows } = typeof c.query === 'function' ? await c.query(SQL_PERMISOS, [ROLES_PERMISOS]) : { rows: c.permisos };
   return { objetos: new Map(objetos.map((o) => [`${o.tipo} ${o.nombre}`, o])), permisos: new Map(rows.map((x) => [clavePermiso(x), x])) };
 }
 
@@ -288,10 +292,12 @@ const SQL_POLITICAS = `
   SELECT format('%I.%I', schemaname, tablename) AS tabla, policyname AS nombre, permissive AS tipo, roles::text[] AS roles, cmd AS orden,
          qual AS usando, with_check AS chequeo
     FROM pg_policies WHERE schemaname = 'public' AND tablename <> 'entorno_pruebas'`;
+// c: una conexión, o los datos de la foto ({ tablas, politicas }: las mismas consultas, en foto_estructura.sql).
 async function rlsDe(c) {
-  const tablas = new Map((await c.query(SQL_RLS)).rows.map((x) => [x.tabla, `rls=${x.rls} forzada=${x.forzada}`]));
+  const leer = async (sql, filas) => (typeof c.query === 'function' ? (await c.query(sql)).rows : filas);
+  const tablas = new Map((await leer(SQL_RLS, c.tablas)).map((x) => [x.tabla, `rls=${x.rls} forzada=${x.forzada}`]));
   // Solo las políticas de las tablas de arriba (sin las de extensiones; revisión de Codex).
-  const politicas = new Map((await c.query(SQL_POLITICAS)).rows.filter((x) => tablas.has(x.tabla)).map((x) => [`${x.tabla} · ${x.nombre}`,
+  const politicas = new Map((await leer(SQL_POLITICAS, c.politicas)).filter((x) => tablas.has(x.tabla)).map((x) => [`${x.tabla} · ${x.nombre}`,
     JSON.stringify([x.tipo, [...(x.roles || [])].sort(), x.orden, x.usando, x.chequeo])]));
   return { tablas, politicas };
 }
@@ -302,6 +308,202 @@ export async function compararRls(real, prueba) {
   const dif = [...diferencias(r.tablas, p.tablas), ...diferencias(r.politicas, p.politicas)];
   if (dif.length) throw new Error(`la seguridad por filas (RLS) o las políticas no quedaron iguales a las de la real: ${dif.slice(0, 5).join('; ')}`);
   return { tablas: r.tablas.size, conRls: [...r.tablas.values()].filter((v) => v.startsWith('rls=true')).length, politicas: r.politicas.size };
+}
+
+// ── Paso 1 SIN la clave de la base real: la FOTO de la estructura (SQL Editor de Supabase) ────────────────────────────────
+// Angel no tiene la clave de la base real (18/12) y no se restablece. En su lugar corre en el SQL Editor del proyecto real UNA
+// consulta de solo lectura (foto_estructura.sql: un SELECT sobre el catálogo, ninguna fila de ninguna tabla) y baja el resultado
+// en CSV. Esta herramienta nunca se conecta a la base real: lee ese archivo.
+//   · ANTES de cargar: el archivo tiene todas sus partes y la huella md5 que calculó la propia consulta coincide (no se cortó ni
+//     se cambió); es la foto de la real (tiene stock, no tiene la marca de pruebas); no trae nada que esta herramienta no sepa
+//     copiar igual; y no trae credenciales ni datos personales escritos en funciones, vistas, valores por defecto o políticas.
+//   · Se carga TODO o NADA, en una transacción, en la base de PRUEBAS.
+//   · DESPUÉS de cargar (y antes de confirmar): se corre LA MISMA consulta en la base de pruebas y cada objeto tiene que quedar
+//     idéntico al de la foto; los permisos y la RLS se igualan y comparan como en el paso con conexión. Si algo difiere, se deshace.
+//   · Llamadas a internet: las tareas programadas (cron) no están en la foto; los disparadores que llaman a internet (webhooks)
+//     vienen sin su definición y no se crean; y la base de pruebas tiene que estar SIN pg_net, http, dblink, postgres_fdw,
+//     pg_cron, wrappers ni pg_background (se comprueba antes y después), así que una función que en la real llama a
+//     iphonemood.com en la de pruebas no puede llamar a nada.
+export const FORMATO_FOTO = 'mm-foto-estructura-1';
+const ARCHIVO_CONSULTA = path.join(AQUI, 'foto_estructura.sql');
+export const EXT_PROHIBIDAS = ['pg_net', 'http', 'dblink', 'postgres_fdw', 'pg_cron', 'wrappers', 'pg_background'];
+const CLASES_FOTO = ['tipo', 'secuencia', 'tabla', 'funcion', 'procedimiento', 'vista', 'secuencia_de', 'restriccion', 'indice', 'clave_foranea', 'disparador'];
+export const consultaFoto = () => fs.readFileSync(ARCHIVO_CONSULTA, 'utf8');
+
+/** CSV (RFC 4180: comillas dobles, "" adentro, saltos de línea dentro de un campo). Devuelve filas de campos. */
+export function leerCsv(texto) {
+  const filas = []; let fila = [], campo = '', i = 0, comillas = false;
+  const s = String(texto).replace(/^\uFEFF/, '');
+  while (i < s.length) {
+    const c = s[i];
+    if (comillas) {
+      if (c === '"') { if (s[i + 1] === '"') { campo += '"'; i += 2; continue; } comillas = false; i++; continue; }
+      campo += c; i++; continue;
+    }
+    if (c === '"') { comillas = true; i++; continue; }
+    if (c === ',') { fila.push(campo); campo = ''; i++; continue; }
+    if (c === '\r' && s[i + 1] === '\n') { i++; continue; }
+    if (c === '\n') { fila.push(campo); filas.push(fila); fila = []; campo = ''; i++; continue; }
+    campo += c; i++;
+  }
+  if (comillas) throw new Error('el archivo termina en medio de un texto entre comillas (¿se cortó?)');
+  if (campo !== '' || fila.length) { fila.push(campo); filas.push(fila); }
+  return filas;
+}
+
+const md5 = (t) => crypto.createHash('md5').update(t, 'utf8').digest('hex');
+
+/** Une las partes de la foto (del CSV o de la consulta corrida en la base de pruebas) y comprueba la huella md5. */
+export function unirPartes(partes) {
+  const mias = partes.filter((p) => p && p.marca === FORMATO_FOTO);
+  if (!mias.length) throw new Error('no es la foto de la estructura (falta la marca de la consulta)');
+  const de = Number(mias[0].de), huella = String(mias[0].md5_total || '');
+  if (!Number.isInteger(de) || de < 1 || !/^[0-9a-f]{32}$/.test(huella)) throw new Error('la foto no dice cuántas partes tiene o su huella');
+  if (mias.some((p) => Number(p.de) !== de || p.md5_total !== huella)) throw new Error('hay partes de dos fotos distintas');
+  const porParte = new Map();
+  for (const p of mias) { const n = Number(p.parte); if (!Number.isInteger(n) || n < 1 || n > de || porParte.has(n)) throw new Error(`parte ${p.parte} repetida o fuera de lugar`); porParte.set(n, String(p.contenido ?? '')); }
+  if (porParte.size !== de) throw new Error(`faltan partes: llegaron ${porParte.size} de ${de}`);
+  const texto = [...Array(de).keys()].map((k) => porParte.get(k + 1)).join('');
+  if (md5(texto) !== huella) throw new Error('la huella md5 no coincide: el archivo se cortó o se cambió');
+  let foto; try { foto = JSON.parse(texto); } catch { throw new Error('el contenido no se puede leer'); }
+  return { foto, huella, partes: de, bytes: Buffer.byteLength(texto, 'utf8') };
+}
+
+/** El CSV que baja el SQL Editor → la foto, verificada. */
+export function fotoDeCsv(texto) {
+  const filas = leerCsv(texto);
+  if (filas.length < 2) throw new Error('el archivo está vacío');
+  const cab = filas[0].map((x) => x.trim().toLowerCase());
+  const col = Object.fromEntries(['marca', 'parte', 'de', 'md5_total', 'contenido'].map((k) => [k, cab.indexOf(k)]));
+  if (Object.values(col).some((v) => v < 0)) throw new Error('no tiene las columnas de la consulta (marca, parte, de, md5_total, contenido)');
+  return unirPartes(filas.slice(1).filter((f) => f.length >= cab.length).map((f) => Object.fromEntries(Object.entries(col).map(([k, v]) => [k, f[v]]))));
+}
+
+/** Lo que tiene que cumplir la foto para cargarla. Devuelve la lista de problemas (vacía = bien). */
+export function validarFoto(f) {
+  const mal = [];
+  if (!f || f.formato !== FORMATO_FOTO) return ['no es una foto de este formato'];
+  if (!Number.isInteger(f.version) || f.version < 100000) mal.push('falta la versión de PostgreSQL');
+  if (typeof f.search_path !== 'string' || !f.search_path || f.search_path.length > 300) mal.push('falta el search_path');
+  if (f.tiene_stock !== true) mal.push('no tiene la tabla stock: no es la base del CRM');
+  if (f.tiene_marca_pruebas !== false) mal.push('tiene la marca de "base de pruebas": es la foto de la de pruebas, no de la real');
+  for (const k of ['extensiones', 'objetos', 'excluidos', 'publicacion']) if (!Array.isArray(f[k])) mal.push(`falta "${k}"`);
+  if (!f.permisos || !Array.isArray(f.permisos.objetos) || !Array.isArray(f.permisos.filas)) mal.push('faltan los permisos');
+  if (!f.rls || !Array.isArray(f.rls.tablas) || !Array.isArray(f.rls.politicas)) mal.push('falta la RLS');
+  for (const [k, v] of Object.entries(f.no_soportado || { sin_dato: 1 })) if (Number(v) !== 0) mal.push(`tiene ${v} ${k.replace(/_/g, ' ')} (esta herramienta no lo copia igual)`);
+  for (const o of Array.isArray(f.objetos) ? f.objetos : []) {
+    if (!o || !CLASES_FOTO.includes(o.clase) || typeof o.nombre !== 'string' || typeof o.ddl !== 'string' || !o.ddl) { mal.push(`objeto desconocido: ${o && o.clase} ${o && o.nombre}`); break; }
+  }
+  for (const p of (f.rls && f.rls.politicas) || []) {
+    if (!['PERMISSIVE', 'RESTRICTIVE'].includes(p.tipo) || !['ALL', 'SELECT', 'INSERT', 'UPDATE', 'DELETE'].includes(p.orden) || !Array.isArray(p.roles) || !p.roles.length) { mal.push(`política rara: ${p.tabla} · ${p.nombre}`); break; }
+  }
+  return mal;
+}
+
+// Revisión de lo que se va a cargar: nunca se imprime el valor encontrado, solo el objeto y qué tipo de cosa parece.
+const PATRONES_CREDENCIAL = [
+  ['token JWT (clave de Supabase u otra)', /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/],
+  ['clave de Supabase', /\bsb_(secret|publishable)_[A-Za-z0-9_-]{10,}/],
+  ['clave de un servicio (Stripe, OpenAI, Anthropic, GitHub, Slack, AWS, Google, Meta)', /\b(sk|pk|rk)_(live|test)_[A-Za-z0-9]{10,}|\bsk-(ant-)?[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}|\bEAA[A-Za-z0-9]{30,}/],
+  ['clave privada', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
+  ['dirección de base de datos con clave', /postgres(ql)?:\/\/[^\s:'"/]+:[^\s@'"]+@/i],
+  ['"Bearer" con un token escrito', /Bearer\s+[A-Za-z0-9._~+/=-]{16,}/],
+  ['clave o secreto escrito como texto', /(?<![A-Za-z0-9])[A-Za-z_]*(password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrase(ñ|n)a)\b\s*(:=|=>|=|:)\s*'[^'\s]{8,}'/i],
+  ['configuración con un valor escrito (SET de una variable propia)', /\bSET\s+"?[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*"?\s+(TO|=)\s+'[^']*'/i],
+  ['texto largo al azar (posible clave)', /(?<![A-Za-z0-9_])(?=[A-Za-z0-9+/_-]{32,})(?=[A-Za-z0-9+/_-]*[A-Z])(?=[A-Za-z0-9+/_-]*[a-z])(?=[A-Za-z0-9+/_-]*[0-9])[A-Za-z0-9+/_-]{32,}={0,2}/],
+  ['número hexadecimal largo (posible clave o huella)', /\b[0-9a-fA-F]{40,}\b/],
+];
+const PATRONES_PERSONAL = [
+  ['correo electrónico', /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/],
+  ['teléfono', /\+\d[\d\s-]{9,16}\d|\b549?\d{10}\b/],
+];
+const PATRON_LLAMADA = /\bnet\.\w+\s*\(|\bhttp_(get|post|put|patch|delete|head|request)\s*\(|\bextensions\.http\w*\s*\(|\bdblink\w*\s*\(|\bcron\.\w+\s*\(|\bsupabase_functions\.|\bpg_background\w*\s*\(/i;
+const PATRON_DIRECCION = /https?:\/\/([A-Za-z0-9.-]+)/gi;
+export function revisarFoto(f) {
+  const textos = [
+    ...(f.objetos || []).map((o) => [`${o.clase} ${o.nombre}`, o.ddl]),
+    ...((f.rls && f.rls.politicas) || []).map((p) => [`política ${p.tabla} · ${p.nombre}`, `${p.usando ?? ''} ${p.chequeo ?? ''}`]),
+    ...(f.excluidos || []).map((x) => [`excluido ${x.nombre}`, String(x.motivo || '')]),
+  ];
+  const out = { credenciales: [], personales: [], llamadas: [], direcciones: [] };
+  for (const [objeto, t] of textos) {
+    const s = String(t || '');
+    for (const [tipo, re] of PATRONES_CREDENCIAL) if (re.test(s)) out.credenciales.push({ objeto, tipo });
+    for (const [tipo, re] of PATRONES_PERSONAL) if (re.test(s)) out.personales.push({ objeto, tipo });
+    if (PATRON_LLAMADA.test(s)) out.llamadas.push({ objeto });
+    const hosts = [...new Set([...s.matchAll(PATRON_DIRECCION)].map((m) => m[1].toLowerCase()))];
+    if (hosts.length) out.direcciones.push({ objeto, hosts });
+  }
+  return out;
+}
+
+/** Objetos de dos fotos: los que faltan, sobran o quedaron distintos (solo los nombres; nunca las definiciones). */
+export function compararFotos(antes, despues) {
+  const m = (f) => new Map((f.objetos || []).map((o) => [`${o.clase} ${o.nombre}`, o.ddl]));
+  const a = m(antes), d = m(despues);
+  return {
+    faltan: [...a.keys()].filter((k) => !d.has(k)),
+    sobran: [...d.keys()].filter((k) => !a.has(k)),
+    distintos: [...a.keys()].filter((k) => d.has(k) && d.get(k) !== a.get(k)),
+  };
+}
+
+const sqlPolitica = (p) => `CREATE POLICY ${pg.escapeIdentifier(p.nombre)} ON ${p.tabla} AS ${p.tipo} FOR ${p.orden} TO `
+  + p.roles.map((r) => (r === 'public' ? 'PUBLIC' : pg.escapeIdentifier(r))).join(', ')
+  + (p.usando != null ? ` USING (${p.usando})` : '') + (p.chequeo != null ? ` WITH CHECK (${p.chequeo})` : '');
+
+/** Carga los objetos de la foto en la base de pruebas (dentro de la transacción de quien llama). Todo tiene que entrar. */
+export async function cargarFoto(c, f) {
+  const intentar = async (sql) => {
+    await c.query('SAVEPOINT s');
+    try { await c.query(sql); await c.query('RELEASE SAVEPOINT s'); return null; }
+    catch (err) { await c.query('ROLLBACK TO SAVEPOINT s'); return err.message; }
+  };
+  const de = (clases) => f.objetos.filter((o) => clases.includes(o.clase));
+  // 1) Tipos, secuencias, tablas, funciones y vistas: dependen entre sí en cualquier orden (una función que devuelve una tabla,
+  //    una tabla con un valor por defecto que llama a una función, una vista sobre otra). Se reintenta hasta que no avance.
+  let pendientes = de(['tipo', 'secuencia', 'tabla', 'funcion', 'procedimiento', 'vista']);
+  while (pendientes.length) {
+    const fallan = [];
+    for (const o of pendientes) { const e = await intentar(o.ddl); if (e) fallan.push({ o, e }); }
+    if (fallan.length === pendientes.length) throw new Error(`no se pudo crear ${fallan[0].o.clase} ${fallan[0].o.nombre}: ${fallan[0].e}${fallan.length > 1 ? ` (y ${fallan.length - 1} más)` : ''}`);
+    pendientes = fallan.map((x) => x.o);
+  }
+  // 2) Dueños de secuencias, restricciones e índices; 3) relaciones (claves foráneas); 4) disparadores.
+  for (const clases of [['secuencia_de', 'restriccion', 'indice'], ['clave_foranea'], ['disparador']]) {
+    for (const o of de(clases)) { const e = await intentar(o.ddl); if (e) throw new Error(`no se pudo crear ${o.clase} ${o.nombre}: ${e}`); }
+  }
+  // 5) Seguridad por filas y políticas.
+  for (const t of f.rls.tablas) {
+    if (t.rls) { const e = await intentar(`ALTER TABLE ${t.tabla} ENABLE ROW LEVEL SECURITY`); if (e) throw new Error(`RLS de ${t.tabla}: ${e}`); }
+    if (t.forzada) { const e = await intentar(`ALTER TABLE ${t.tabla} FORCE ROW LEVEL SECURITY`); if (e) throw new Error(`RLS forzada de ${t.tabla}: ${e}`); }
+  }
+  for (const p of f.rls.politicas) { const e = await intentar(sqlPolitica(p)); if (e) throw new Error(`política ${p.tabla} · ${p.nombre}: ${e}`); }
+  // 6) Accesorio: las tablas que la real avisa en vivo (Realtime). Si no se puede, se avisa y se sigue.
+  const avisos = [];
+  for (const t of f.publicacion) { const e = await intentar(`ALTER PUBLICATION supabase_realtime ADD TABLE ${t}`); if (e) avisos.push(`Realtime de ${t}: ${e}`); }
+  return avisos;
+}
+
+async function extProhibidasEn(c) {
+  const { rows } = await c.query(`SELECT extname FROM pg_extension WHERE extname = ANY($1::text[]) ORDER BY 1`, [EXT_PROHIBIDAS]);
+  const { rows: [srv] } = await c.query(`SELECT count(*)::int AS n FROM pg_foreign_server`);
+  return [...rows.map((r) => r.extname), ...(srv.n ? [`${srv.n} servidor(es) externo(s) (foreign server)`] : [])];
+}
+
+function buscarFoto() {
+  if (process.env.ARMAR_FOTO) return fs.existsSync(process.env.ARMAR_FOTO) ? process.env.ARMAR_FOTO : null;
+  const casa = os.homedir(); const hace = Date.now() - 7 * 24 * 3600 * 1000;
+  const candidatos = [];
+  for (const dir of [path.join(casa, 'Downloads'), path.join(casa, 'Descargas')]) {
+    let nombres = []; try { nombres = fs.readdirSync(dir); } catch { continue; }
+    for (const n of nombres.filter((x) => /\.csv$/i.test(x))) {
+      const f = path.join(dir, n); const st = fs.statSync(f);
+      if (st.mtimeMs >= hace && st.size < 64 * 1024 * 1024) candidatos.push({ f, t: st.mtimeMs });
+    }
+  }
+  for (const { f } of candidatos.sort((a, b) => b.t - a.t)) { if (fs.readFileSync(f, 'utf8').includes(FORMATO_FOTO)) return f; }
+  return null;
 }
 
 // ── Paso 1: estructura ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -512,9 +714,112 @@ async function paso48() {
   } finally { await c.end().catch(() => {}); }
 }
 
-const pasos = { estructura, scripts, 48: paso48 };
+// ── Paso 1 (sin la clave de la real), parte A: copiar la consulta para pegarla en el SQL Editor ─────────────────────────────
+async function consulta() {
+  titulo('Paso 1 (por el SQL Editor) · Copiar la consulta de SOLO LECTURA');
+  const sql = consultaFoto();
+  if (process.platform === 'win32' && !RESPUESTAS) {
+    const r = spawnSync('clip', { input: sql, windowsHide: true });
+    if (r.status !== 0) frenar('no se pudo copiar al portapapeles. Abrí db/entorno-pruebas/foto_estructura.sql y copiala a mano.');
+    console.log(`✅ Consulta copiada al portapapeles (${sql.split('\n').length} líneas; empieza con "-- MOOD MANAGER 0.3.0 - FOTO DE LA ESTRUCTURA").`);
+  } else console.log(sql);
+  console.log('   Pegala en Supabase → proyecto REAL → SQL Editor → New query → Run → Export → Download CSV (guía §3, paso 4).');
+}
+
+// ── Paso 1 (sin la clave de la real), parte B: cargar la foto en la base de pruebas ─────────────────────────────────────────
+async function estructuraDesdeFoto() {
+  titulo('Paso 1 (por el SQL Editor) · Cargar la FOTO de la estructura en la base de pruebas (ninguna fila)');
+  const archivo = buscarFoto();
+  if (!archivo) frenar('no encontré la foto en Descargas (un .csv de los últimos 7 días bajado del SQL Editor con la consulta de la guía).');
+  console.log(`Foto: ${path.basename(archivo)}`);
+  let f;
+  try { f = fotoDeCsv(fs.readFileSync(archivo, 'utf8')); } catch (err) { frenar(`la foto no está completa o no es la correcta: ${err.message}. Bajala de nuevo (Export → Download CSV).`); }
+  const foto = f.foto;
+  const mal = validarFoto(foto);
+  if (mal.length) frenar(`la foto no se puede usar: ${mal.slice(0, 5).join('; ')}.`);
+  console.log(`Integridad de la foto (ANTES de cargar): ${f.partes} parte(s), huella md5 verificada, ${foto.objetos.length} objetos, PostgreSQL ${foto.version_texto}.`);
+
+  const rev = revisarFoto(foto);
+  if (rev.credenciales.length || rev.personales.length) {
+    const lista = [...rev.credenciales, ...rev.personales].slice(0, 12).map((x) => `${x.objeto} (${x.tipo})`).join('; ');
+    frenar(`la foto parece tener credenciales o datos personales escritos en: ${lista}. No se cargó nada y no se muestra el valor. `
+      + `Borrá el archivo ${path.basename(archivo)} de Descargas y avisale a Claude los nombres de arriba (sin pegar el contenido).`);
+  }
+  console.log('Revisión: sin credenciales ni datos personales escritos en funciones, vistas, valores por defecto ni políticas.');
+  const prohibidasFoto = foto.extensiones.filter((e) => EXT_PROHIBIDAS.includes(e.nombre)).map((e) => e.nombre);
+  if (prohibidasFoto.length) console.log(`  · La real tiene ${prohibidasFoto.join(', ')}: NO se copian (piden cosas a internet o programan tareas).`);
+  if (foto.excluidos.length) console.log(`  · ${foto.excluidos.length} disparador(es) que llaman a internet NO se copian: ${foto.excluidos.slice(0, 8).map((x) => x.nombre).join(', ')}.`);
+  if (rev.llamadas.length) console.log(`  · ${rev.llamadas.length} función(es) que en la real llaman a internet o a tareas (${rev.llamadas.slice(0, 6).map((x) => x.objeto).join(', ')}): en la de pruebas no pueden, porque no tiene pg_net, http, dblink ni pg_cron.`);
+  const hosts = [...new Set(rev.direcciones.flatMap((x) => x.hosts))];
+  if (hosts.length) console.log(`  · Direcciones escritas en funciones: ${hosts.slice(0, 8).join(', ')} (sin pg_net ni http, la base de pruebas no las puede llamar).`);
+  console.log('  · Tareas programadas (cron): no vienen en la foto.');
+
+  const prueba = await pedirPruebas();
+  const cp = conexion(prueba.uri); await cp.connect();
+  try {
+    // El mismo search_path que tenía el SQL Editor: así los nombres sin esquema de la foto se leen igual al cargar y al comparar.
+    await cp.query(`SELECT set_config('search_path', $1, false)`, [foto.search_path]);
+    const { rows: [vacia] } = await cp.query(`SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'`);
+    if (vacia.n > 0) frenar(`la base de PRUEBAS ya tiene ${vacia.n} tabla(s). Este paso es solo para un proyecto recién creado.`);
+    const { rows: [vp] } = await cp.query(`SELECT current_setting('server_version_num')::int AS n, current_setting('server_version') AS t`);
+    console.log(`PostgreSQL de la real (foto): ${foto.version_texto} · de la de pruebas: ${vp.t}`);
+    if (Math.floor(vp.n / 10000) < Math.floor(foto.version / 10000)) frenar('la base de pruebas tiene un PostgreSQL más viejo que la real. Creá el proyecto con la misma versión o más nueva.');
+    const yaHay = await extProhibidasEn(cp);
+    if (yaHay.length) frenar(`la base de PRUEBAS tiene ${yaHay.join(', ')}: con eso una función podría llamar a internet. En Supabase (proyecto de PRUEBAS) → Database → Extensions, apagalas y volvé a correr esto.`);
+
+    let avisos = [];
+    await cp.query('BEGIN');
+    try {
+      await cp.query('SET LOCAL check_function_bodies = off'); // los cuerpos de las funciones se validan al usarlas, como en pg_dump
+      const { rows: extPr } = await cp.query(`SELECT extname FROM pg_extension`);
+      const hay = new Set(extPr.map((r) => r.extname));
+      for (const e of foto.extensiones.filter((x) => !hay.has(x.nombre) && !EXT_PROHIBIDAS.includes(x.nombre))) {
+        await cp.query('SAVEPOINT x');
+        try { await cp.query(`CREATE EXTENSION IF NOT EXISTS ${pg.escapeIdentifier(e.nombre)} WITH SCHEMA ${pg.escapeIdentifier(e.esquema)}`); await cp.query('RELEASE SAVEPOINT x'); console.log(`  + extensión ${e.nombre}`); }
+        catch (err) { await cp.query('ROLLBACK TO SAVEPOINT x'); console.log(`  ! extensión ${e.nombre} no se pudo crear (${err.message}). Se sigue; si algo la necesita, va a fallar abajo.`); }
+      }
+      console.log('Cargando la estructura en la base de pruebas (todo o nada)…');
+      avisos = await cargarFoto(cp, foto);
+      const n = await igualarPermisos({ objetos: foto.permisos.objetos, permisos: foto.permisos.filas }, cp);
+      console.log(`Permisos de anon, authenticated, service_role y PUBLIC: iguales a los de la real (${n}).`);
+      const rls = await compararRls({ tablas: foto.rls.tablas, politicas: foto.rls.politicas }, cp);
+      console.log(`Seguridad por filas (RLS) y políticas: iguales a las de la real (${rls.conRls} de ${rls.tablas} tablas con RLS, ${rls.politicas} políticas).`);
+      // Integridad DESPUÉS: la misma consulta, ahora en la base de pruebas; cada objeto, idéntico al de la foto.
+      const despues = unirPartes((await cp.query(consultaFoto())).rows).foto;
+      const d = compararFotos(foto, despues);
+      if (d.faltan.length || d.sobran.length || d.distintos.length) {
+        throw new Error(`la base de pruebas no quedó igual a la foto (faltan: ${d.faltan.slice(0, 5).join(', ') || '—'}; sobran: ${d.sobran.slice(0, 5).join(', ') || '—'}; distintos: ${d.distintos.slice(0, 5).join(', ') || '—'})`);
+      }
+      const dPerm = JSON.stringify(despues.permisos.filas.map(clavePermiso).sort()) === JSON.stringify(foto.permisos.filas.map(clavePermiso).sort());
+      if (!dPerm) throw new Error('los permisos de la base de pruebas no coinciden con los de la foto');
+      const sigue = await extProhibidasEn(cp);
+      if (sigue.length) throw new Error(`apareció ${sigue.join(', ')} en la base de pruebas`);
+      console.log(`Integridad DESPUÉS de cargar: la misma consulta en la base de pruebas da los mismos ${despues.objetos.length} objetos, idénticos, y los mismos permisos.`);
+      await cp.query(`CREATE TABLE public.entorno_pruebas (clave TEXT PRIMARY KEY, valor TEXT NOT NULL, creado_en TIMESTAMPTZ NOT NULL DEFAULT now())`);
+      await cp.query(`INSERT INTO public.entorno_pruebas (clave, valor) VALUES ('proyecto', $1), ('copiado_de', $2)`, [prueba.ref, `foto ${f.huella}`]);
+      await cp.query(`REVOKE ALL ON public.entorno_pruebas FROM PUBLIC`);
+      for (const rol of ['anon', 'authenticated', 'service_role']) {
+        const { rows: [x] } = await cp.query(`SELECT 1 AS hay FROM pg_roles WHERE rolname = $1`, [rol]);
+        if (x) await cp.query(`REVOKE ALL ON public.entorno_pruebas FROM ${rol}`);
+      }
+      await cp.query('COMMIT');
+    } catch (err) {
+      await cp.query('ROLLBACK').catch(() => {});
+      frenar(`la estructura no entró (se deshizo todo): ${err.message}`);
+    }
+    const { rows: [t] } = await cp.query(`SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'`);
+    console.log(`\n✅ Estructura copiada: ${t.n} tablas en la base de pruebas, sin ninguna fila de la real.`);
+    if (avisos.length) { console.log(`   ${avisos.length} aviso(s) que no impiden seguir:`); avisos.slice(0, 15).forEach((a) => console.log('   · ' + a)); }
+  } finally { await cp.end().catch(() => {}); }
+  const borrar = await preguntar(`¿Borro la foto (${path.basename(archivo)}) de Descargas? Ya no hace falta. Escribí SI: `);
+  if (borrar === 'SI') { fs.rmSync(archivo, { force: true }); console.log('   Foto borrada.'); }
+  else console.log(`   La foto quedó en Descargas: borrala cuando quieras (no la subas ni la compartas).`);
+  console.log('   Siguiente: guía §3, paso 5 (entrar con Google) y paso 6 (el CRM de pruebas en Vercel).');
+}
+
+const pasos = { estructura, consulta, foto: estructuraDesdeFoto, scripts, 48: paso48 };
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const p = pasos[process.argv[2]];
-  if (!p) { console.log('Uso: node db/entorno-pruebas/armar.mjs estructura | scripts | 48'); process.exit(2); }
+  if (!p) { console.log('Uso: node db/entorno-pruebas/armar.mjs consulta | foto | estructura | scripts | 48'); process.exit(2); }
   p().catch((e) => { console.log(`\n✋ Error: ${String(e && e.message || e).replace(/postgres(ql)?:\/\/[^\s]+/g, '<dirección>')}`); process.exit(1); });
 }

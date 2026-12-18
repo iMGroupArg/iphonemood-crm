@@ -236,6 +236,34 @@ export async function igualarPermisos(real, prueba) {
   return r.permisos.size;
 }
 
+// ── RLS: cada tabla de public con la seguridad por filas (RLS) y las políticas IGUALES a las de la real ───────────────────
+// pg_dump las copia con la estructura, pero se comprueba igual (pedido de Angel, 18/12): si una tabla quedara sin RLS o una
+// política distinta, el CRM de pruebas no probaría lo mismo que la real. Si algo no coincide, no entra nada.
+const SQL_RLS = `
+  SELECT format('%I.%I', n.nspname, c.relname) AS tabla, c.relrowsecurity AS rls, c.relforcerowsecurity AS forzada
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relname <> 'entorno_pruebas'
+     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')`;
+const SQL_POLITICAS = `
+  SELECT format('%I.%I', schemaname, tablename) AS tabla, policyname AS nombre, permissive AS tipo, roles::text[] AS roles, cmd AS orden,
+         qual AS usando, with_check AS chequeo
+    FROM pg_policies WHERE schemaname = 'public' AND tablename <> 'entorno_pruebas'`;
+const sinEspacios = (s) => (s == null ? null : String(s).replace(/\s+/g, ' ').trim());
+async function rlsDe(c) {
+  const tablas = new Map((await c.query(SQL_RLS)).rows.map((x) => [x.tabla, `rls=${x.rls} forzada=${x.forzada}`]));
+  const politicas = new Map((await c.query(SQL_POLITICAS)).rows.map((x) => [`${x.tabla} · ${x.nombre}`,
+    JSON.stringify([x.tipo, [...(x.roles || [])].sort(), x.orden, sinEspacios(x.usando), sinEspacios(x.chequeo)])]));
+  return { tablas, politicas };
+}
+const diferencias = (a, b) => [...new Set([...a.keys(), ...b.keys()])].filter((k) => a.get(k) !== b.get(k))
+  .map((k) => `${k}: real ${a.get(k) ?? '(no está)'} / pruebas ${b.get(k) ?? '(no está)'}`);
+export async function compararRls(real, prueba) {
+  const r = await rlsDe(real), p = await rlsDe(prueba);
+  const dif = [...diferencias(r.tablas, p.tablas), ...diferencias(r.politicas, p.politicas)];
+  if (dif.length) throw new Error(`la seguridad por filas (RLS) o las políticas no quedaron iguales a las de la real: ${dif.slice(0, 5).join('; ')}`);
+  return { tablas: r.tablas.size, conRls: [...r.tablas.values()].filter((v) => v.startsWith('rls=true')).length, politicas: r.politicas.size };
+}
+
 // ── Paso 1: estructura ──────────────────────────────────────────────────────────────────────────────────────────────────
 function buscarPgDump() {
   if (process.env.PG_DUMP && fs.existsSync(process.env.PG_DUMP)) return process.env.PG_DUMP;
@@ -312,6 +340,8 @@ async function estructura() {
       }
       const n = await igualarPermisos(cr, cp);
       console.log(`Permisos de anon, authenticated, service_role y PUBLIC: iguales a los de la real (${n}).`);
+      const rls = await compararRls(cr, cp);
+      console.log(`Seguridad por filas (RLS) y políticas: iguales a las de la real (${rls.conRls} de ${rls.tablas} tablas con RLS, ${rls.politicas} políticas).`);
       // La marca: esta base es la de PRUEBAS (los pasos siguientes la exigen; la real nunca la tiene).
       await cp.query(`CREATE TABLE public.entorno_pruebas (clave TEXT PRIMARY KEY, valor TEXT NOT NULL, creado_en TIMESTAMPTZ NOT NULL DEFAULT now())`);
       await cp.query(`INSERT INTO public.entorno_pruebas (clave, valor) VALUES ('proyecto', $1), ('copiado_de', $2)`, [prueba.ref, pr.ref]);

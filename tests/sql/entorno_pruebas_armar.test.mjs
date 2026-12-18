@@ -15,7 +15,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ESQUEMA_MINIMO } from './lib/base_mm.mjs';
 import { SQL } from './lib/base_meli.mjs';
-import { proyectoDe, sentencias, limpiarDump, ORDEN, REF_REAL, igualarPermisos } from '../../db/entorno-pruebas/armar.mjs';
+import { proyectoDe, sentencias, limpiarDump, ORDEN, REF_REAL, igualarPermisos, compararRls } from '../../db/entorno-pruebas/armar.mjs';
 
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
 const HERRAMIENTA = path.resolve(AQUI, '../../db/entorno-pruebas/armar.mjs');
@@ -54,7 +54,16 @@ const SUPABASE_NUEVO = `
   CREATE TABLE IF NOT EXISTS auth.users (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), email TEXT UNIQUE);`;
 // La estructura de public "leída" de la real: el esquema mínimo sin lo que ya trae Supabase, más stock_a_pedido (corrido en la real).
 const estructuraPublic = sentencias(ESQUEMA_MINIMO).filter((x) => !/^(CREATE ROLE|CREATE SCHEMA|GRANT USAGE|ALTER DEFAULT|INSERT|DO )|^CREATE (OR REPLACE )?(FUNCTION|TABLE)( IF NOT EXISTS)? auth\./i.test(x.replace(/--[^\n]*\n/g, '').trim()))
-  .join('\n') + '\n' + SQL('stock_a_pedido.sql') + '\nCREATE PROCEDURE public.proc_prueba() LANGUAGE sql AS $$ SELECT 1 $$;\n';
+  .join('\n') + '\n' + SQL('stock_a_pedido.sql') + '\nCREATE PROCEDURE public.proc_prueba() LANGUAGE sql AS $$ SELECT 1 $$;\n'
+  // Seguridad por filas como en la real: RLS prendida (una forzada) y políticas con roles y condiciones (pedido de Angel, 18/12).
+  + `ALTER TABLE public.stock ENABLE ROW LEVEL SECURITY;\nALTER TABLE public.cajas ENABLE ROW LEVEL SECURITY;\nALTER TABLE public.cajas FORCE ROW LEVEL SECURITY;\n`
+  + `CREATE POLICY stock_leer ON public.stock FOR SELECT TO authenticated USING (public.is_authorized_user());\n`
+  // Las de usuarios_autorizados, como en la real (las que el 50 cambia; su encabezado tiene la vuelta atrás con estas mismas).
+  + `ALTER TABLE public.usuarios_autorizados ENABLE ROW LEVEL SECURITY;\n`
+  + `CREATE POLICY "usuarios_autorizados_insert" ON public.usuarios_autorizados FOR INSERT WITH CHECK (public.is_authorized_user());\n`
+  + `CREATE POLICY "usuarios_autorizados_update" ON public.usuarios_autorizados FOR UPDATE USING (public.is_authorized_user());\n`
+  + `CREATE POLICY "usuarios_autorizados_delete" ON public.usuarios_autorizados FOR DELETE USING (public.is_authorized_user());\n`
+  + `CREATE POLICY cajas_propias ON public.cajas AS RESTRICTIVE FOR ALL TO authenticated USING (auth.jwt() ->> 'email' IS NOT NULL) WITH CHECK (public.is_authorized_user());\n`;
 
 async function levantar() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-armar-')); const port = 62000 + Math.floor(Math.random() * 3000);
@@ -113,6 +122,22 @@ try {
   const p2 = await priv2(prueba.c);
   check('Paso 1: también iguales los permisos por COLUMNA, el WITH GRANT OPTION y los de un PROCEDIMIENTO (Codex 13, N4)', JSON.stringify(p2) === JSON.stringify(await priv2(real.c))
     && p2.col === true && p2.otra === false && p2.da === true && p2.proc === true && p2.procanon === false, JSON.stringify([p2, await priv2(real.c)]));
+  const rlsDe = async (c) => (await c.query(`SELECT (SELECT string_agg(relname || ':' || relrowsecurity || relforcerowsecurity, ',' ORDER BY relname) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname IN ('stock','cajas')) t,
+    (SELECT string_agg(policyname || ':' || permissive || cmd || roles::text || coalesce(qual,'') || coalesce(with_check,''), ',' ORDER BY policyname) FROM pg_policies WHERE schemaname = 'public') p`)).rows[0];
+  const rlsP = await rlsDe(prueba.c);
+  check('Paso 1: la seguridad por filas (RLS, también la forzada) y las 5 políticas quedan iguales a las de la real, y lo dice (pedido de Angel)',
+    JSON.stringify(rlsP) === JSON.stringify(await rlsDe(real.c)) && /stock:truefalse/.test(rlsP.t) && /cajas:truetrue/.test(rlsP.t) && /RESTRICTIVE/.test(rlsP.p)
+    && /RLS\) y políticas: iguales a las de la real \(3 de \d+ tablas con RLS, 5 políticas\)/.test(r.out), JSON.stringify([rlsP, r.out.slice(-400)]));
+  // Si en la de pruebas una tabla perdiera la RLS, o una política cambiara o sobrara, la comparación lo dice.
+  const freno = async (sqlRompe, sqlArregla) => { await prueba.c.query(sqlRompe); let m = ''; try { await compararRls(real.c, prueba.c); } catch (e) { m = e.message; } await prueba.c.query(sqlArregla); return m; };
+  const f1 = await freno('ALTER TABLE public.stock DISABLE ROW LEVEL SECURITY', 'ALTER TABLE public.stock ENABLE ROW LEVEL SECURITY');
+  const f2 = await freno('ALTER POLICY stock_leer ON public.stock TO anon, authenticated', 'ALTER POLICY stock_leer ON public.stock TO authenticated');
+  const f3 = await freno('CREATE POLICY de_mas ON public.stock FOR SELECT TO anon USING (true)', 'DROP POLICY de_mas ON public.stock');
+  const f4 = await freno('ALTER TABLE public.cajas NO FORCE ROW LEVEL SECURITY', 'ALTER TABLE public.cajas FORCE ROW LEVEL SECURITY');
+  let fOk = 'sin error'; try { await compararRls(real.c, prueba.c); } catch (e) { fOk = e.message; }
+  check('Comparar RLS: una tabla sin RLS, una política con otro rol, una política de más o la RLS forzada quitada → la dice; igual → pasa',
+    /public\.stock: real rls=true/.test(f1) && /stock_leer/.test(f2) && /de_mas: real \(no está\)/.test(f3) && /forzada=true \/ pruebas rls=true forzada=false/.test(f4) && fOk === 'sin error',
+    JSON.stringify([f1, f2, f3, f4, fOk]).slice(0, 600));
   check('Paso 1: la real no cambió (solo lectura)', await cuenta(real.c, 'SELECT count(*) n FROM public.stock') === 1 && await cuenta(real.c, `SELECT count(*) n FROM pg_tables WHERE tablename='entorno_pruebas'`) === 0);
   r = correr('estructura', [real.uri, prueba.uri]);
   check('Paso 1 otra vez: FRENA (la base de pruebas ya tiene tablas)', r.code === 1 && /ya tiene/.test(r.out));

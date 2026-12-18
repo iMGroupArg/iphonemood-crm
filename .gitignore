@@ -9,3 +9,8 @@ config.js
 .env.*.local
 
 node_modules
+
+# Fotos de la estructura bajadas del SQL Editor (nunca al repo)
+Supabase Snippet*.csv
+*foto*estructura*.csv
+mm-foto*.csv

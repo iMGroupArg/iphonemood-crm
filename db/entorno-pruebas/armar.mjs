@@ -238,7 +238,9 @@ export async function igualarPermisos(real, prueba) {
 
 // ── RLS: cada tabla de public con la seguridad por filas (RLS) y las políticas IGUALES a las de la real ───────────────────
 // pg_dump las copia con la estructura, pero se comprueba igual (pedido de Angel, 18/12): si una tabla quedara sin RLS o una
-// política distinta, el CRM de pruebas no probaría lo mismo que la real. Si algo no coincide, no entra nada.
+// política distinta, el CRM de pruebas no probaría lo mismo que la real. Si algo no coincide, no entra nada. Las condiciones se
+// comparan EXACTAS, letra por letra (un espacio de más dentro de un texto cambia qué filas deja ver; revisión de Codex): si la real
+// y la de pruebas las escribieran distinto solo en la forma, se frena igual (mejor frenar de más).
 const SQL_RLS = `
   SELECT format('%I.%I', n.nspname, c.relname) AS tabla, c.relrowsecurity AS rls, c.relforcerowsecurity AS forzada
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -248,11 +250,11 @@ const SQL_POLITICAS = `
   SELECT format('%I.%I', schemaname, tablename) AS tabla, policyname AS nombre, permissive AS tipo, roles::text[] AS roles, cmd AS orden,
          qual AS usando, with_check AS chequeo
     FROM pg_policies WHERE schemaname = 'public' AND tablename <> 'entorno_pruebas'`;
-const sinEspacios = (s) => (s == null ? null : String(s).replace(/\s+/g, ' ').trim());
 async function rlsDe(c) {
   const tablas = new Map((await c.query(SQL_RLS)).rows.map((x) => [x.tabla, `rls=${x.rls} forzada=${x.forzada}`]));
-  const politicas = new Map((await c.query(SQL_POLITICAS)).rows.map((x) => [`${x.tabla} · ${x.nombre}`,
-    JSON.stringify([x.tipo, [...(x.roles || [])].sort(), x.orden, sinEspacios(x.usando), sinEspacios(x.chequeo)])]));
+  // Solo las políticas de las tablas de arriba (sin las de extensiones; revisión de Codex).
+  const politicas = new Map((await c.query(SQL_POLITICAS)).rows.filter((x) => tablas.has(x.tabla)).map((x) => [`${x.tabla} · ${x.nombre}`,
+    JSON.stringify([x.tipo, [...(x.roles || [])].sort(), x.orden, x.usando, x.chequeo])]));
   return { tablas, politicas };
 }
 const diferencias = (a, b) => [...new Set([...a.keys(), ...b.keys()])].filter((k) => a.get(k) !== b.get(k))

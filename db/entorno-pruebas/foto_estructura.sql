@@ -1,4 +1,4 @@
--- MOOD MANAGER 0.3.0 - FOTO DE LA ESTRUCTURA DEL CRM (mm-foto-estructura-3)
+-- MOOD MANAGER 0.3.0 - FOTO DE LA ESTRUCTURA DEL CRM (mm-foto-estructura-4)
 --
 -- SOLO LECTURA. Es UNA sola consulta SELECT sobre el catalogo de PostgreSQL (pg_catalog). No cambia nada.
 -- NO lee ninguna fila de ninguna tabla (ni clientes, ni ventas, ni usuarios, ni stock), ni la boveda (vault),
@@ -30,344 +30,375 @@ patrones(categoria, tipo, re, i) AS (VALUES
   ('credencial', 'direccion de base de datos con clave', 'postgres(ql)?://[^\s:''"/]+:[^\s@''"]+@', true),
   ('credencial', 'Bearer con un token escrito', 'bearer\s+[A-Za-z0-9._~+/=-]{16,}', true),
   ('credencial', 'encabezado de autenticacion escrito', '''(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}''', true),
-  ('credencial', 'clave o secreto asignado', '(password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena|private_?key)[A-Za-z0-9_]*\s*(:=|=>|=|:)\s*(''[^'']{8,}''|\$[A-Za-z_]*\$[^$]{8,}\$)', true),
-  ('credencial', 'clave en una variable declarada', '(password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena)[A-Za-z0-9_]*\s+[A-Za-z][A-Za-z0-9_ ()]*\s*(:=|=|default)\s*(''[^'']{8,}''|\$[A-Za-z_]*\$[^$]{8,}\$)', true),
-  ('credencial', 'clave en un JSON o en un encabezado', '[''"](x-)?(api[_-]?key|apikey|authorization|token|secret|password|access[_-]?token|client[_-]?secret|private[_-]?key)[''"]\s*[:,]\s*[''"][^''"]{6,}[''"](?!\s*\|\|)', true),
+  ('credencial', 'clave o secreto asignado', '(password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena|private_?key)[A-Za-z0-9_]*\s*(:=|=>|=|:)\s*([Ee]?''[^'']{8,}''|\$([A-Za-z_][A-Za-z0-9_]*)?\$[^$]{8,}\$)', true),
+  ('credencial', 'clave en una variable declarada', '(password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena)[A-Za-z0-9_]*\s+[A-Za-z][A-Za-z0-9_ ()]*\s*(:=|=|default)\s*([Ee]?''[^'']{8,}''|\$([A-Za-z_][A-Za-z0-9_]*)?\$[^$]{8,}\$)', true),
+  ('credencial', 'clave en un JSON o en un encabezado', '[''"](x-)?(api[_-]?key|apikey|authorization|token|secret|password|access[_-]?token|client[_-]?secret|private[_-]?key)[''"]\s*[:,]\s*([Ee]?[''"](?!(bearer|basic)\s*[''"])[^''"]{6,}[''"]|\$([A-Za-z_][A-Za-z0-9_]*)?\$[^$]{6,}\$)', true),
   ('credencial', 'clave en una cadena de conexion', '(host|dbname|user)\s*=\s*[^\s'']+[^'']*(?<![A-Za-z0-9_])password\s*=\s*[^\s''&;]{4,}|(?<![A-Za-z0-9_])password\s*=\s*[^\s''&;]{4,}[^'']*\s(host|dbname|user)\s*=', true),
   ('credencial', 'clave en una direccion web', '[?&](token|key|apikey|api_key|secret|password|access_token|sig|signature|auth|code)=[^&''"\s]{6,}', true),
-  ('credencial', 'posible clave en la ruta de una direccion web', 'https?://[^\s''"/]+(/[^\s''"/?#]*)*/(?=[^\s''"/?#]*[0-9])(?=[^\s''"/?#]*[A-Za-z])[A-Za-z0-9_-]{10,}', true),
+  ('credencial', 'posible clave en la ruta de una direccion web', 'https?://[^\s''"/]+(/[^\s''"/?#]*)*/(?=[A-Za-z0-9_]*[0-9])(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]{10,}(?![A-Za-z0-9_-])', true),
   ('credencial', 'configuracion con un valor escrito', 'set\s+"?[a-z_][a-z0-9_.]*\.[a-z0-9_]+"?\s+(to|=)\s+''', true),
   ('credencial', 'texto largo al azar (posible clave)', '(?<=[''"=:/])(?=[A-Za-z0-9+/_-]*[A-Z])(?=[A-Za-z0-9+/_-]*[a-z])(?=[A-Za-z0-9+/_-]*[0-9])[A-Za-z0-9+/_-]{32,}', false),
   ('credencial', 'numero hexadecimal largo (posible clave o huella)', '(?<![0-9A-Za-z])[0-9a-fA-F]{40,}(?![0-9A-Za-z])', false),
   ('credencial', 'instala extensiones o conexiones externas', 'create\s+(extension|server|foreign\s+data\s+wrapper|user\s+mapping)|alter\s+extension|dblink_connect', true),
   ('personal', 'correo electronico', '[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}', false),
   ('personal', 'telefono', '\+[0-9][0-9 -]{9,16}[0-9]|(?<![0-9A-Za-z-])549?[0-9]{10}(?![0-9A-Za-z-])|(?<![0-9A-Za-z-])[0-9]{2,4}[ -][0-9]{3,4}[ -][0-9]{4}(?![0-9A-Za-z-])|(?<![A-Za-z])(tel|telefono|celular|whatsapp|phone|movil)[^0-9\n]{0,15}[0-9]{8,13}(?![0-9])', true),
-  ('personal', 'CUIT o DNI', '(?<![0-9])[0-9]{2}-[0-9]{8}-[0-9](?![0-9])|(?<![0-9.])[0-9]{1,2}\.[0-9]{3}\.(?!000)[0-9]{3}(?![0-9.])|(?<![A-Za-z])(cuit|cuil)[^0-9\n]{0,15}[0-9]{11}(?![0-9])|(?<![A-Za-z])(dni|documento)[^0-9\n]{0,15}[0-9]{7,8}(?![0-9])', true),
-  ('llamada', 'llama a internet o a tareas programadas', 'net\.[a-z_]+\s*\(|http_(get|post|put|patch|delete|head|request)\s*\(|extensions\.http[a-z_]*\s*\(|dblink[a-z_]*\s*\(|cron\.[a-z_]+\s*\(|supabase_functions\.|pg_background[a-z_]*\s*\(', true)
+  ('personal', 'CUIT o DNI', '(?<![0-9])[0-9]{2}-[0-9]{8}-[0-9](?![0-9])|(?<![0-9.])[0-9]{1,2}\.[0-9]{3}\.(?!000)[0-9]{3}(?![0-9.])|(?<![A-Za-z])(cuit|cuil)[^0-9\n]{0,15}[0-9]{11}(?![0-9])|(?<![A-Za-z])(dni|documento)[^0-9\n]{0,15}([0-9]{7,8}|[0-9]{1,2}\.[0-9]{3}\.[0-9]{3})(?![0-9])', true),
+  ('llamada', 'llama a internet o a tareas programadas', '(?<![A-Za-z0-9_])"?net"?\s*\.\s*"?[a-z_]+"?\s*\(|"?http_(get|post|put|patch|delete|head|request)"?\s*\(|"?extensions"?\s*\.\s*"?http[a-z_]*"?\s*\(|dblink[a-z_]*"?\s*\(|"?cron"?\s*\.\s*"?[a-z_]+"?\s*\(|"?supabase_functions"?\s*\.|pg_background[a-z_]*"?\s*\(', true)
 -- PATRONES-FIN
 ),
-pub AS (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = 'public'),
-yo AS (SELECT r.oid, r.rolname FROM pg_catalog.pg_roles r WHERE r.rolname = current_user),
+pub AS (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname OPERATOR(pg_catalog.=) 'public'),
+yo AS (SELECT r.oid, r.rolname FROM pg_catalog.pg_roles r WHERE r.rolname OPERATOR(pg_catalog.=) current_user),
 rel AS (
   SELECT c.oid, c.relname, c.relkind, c.relpersistence, c.reloptions, c.relispartition, c.relreplident, c.relowner,
          pg_catalog.format('%I.%I', 'public', c.relname) AS nombre
     FROM pg_catalog.pg_class c
-   WHERE c.relnamespace = (SELECT oid FROM pub) AND c.relname <> 'entorno_pruebas'
-     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')
+   WHERE c.relnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub) AND c.relname OPERATOR(pg_catalog.<>) 'entorno_pruebas'
+     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) c.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')
 ),
 funcs AS (
-  SELECT p.oid, p.proname, p.prosrc, p.prokind, p.prolang, p.proowner, p.proacl, p.proconfig
+  SELECT p.oid, p.proname, p.prosrc, p.prokind, p.prolang, p.proowner, p.proacl, p.proconfig, x.def,
+         pg_catalog.regexp_replace(x.def, '/\*([^*]|\*+[^*/])*\*+/|--[^\n]*', ' ', 'g') AS def_sin
     FROM pg_catalog.pg_proc p
-   WHERE p.pronamespace = (SELECT oid FROM pub)
-     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid AND d.deptype = 'e')
+    CROSS JOIN LATERAL (SELECT CASE WHEN p.prokind OPERATOR(pg_catalog.=) ANY (ARRAY['f', 'p']) THEN pg_catalog.pg_get_functiondef(p.oid) ELSE p.prosrc END AS def) x
+   WHERE p.pronamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub)
+     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) p.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')
 ),
 identidad AS (
   SELECT d.refobjid AS tabla, d.refobjsubid AS col, s.seqrelid, s.seqtypid, s.seqincrement, s.seqmin, s.seqmax, s.seqstart, s.seqcache, s.seqcycle,
          pg_catalog.format('%I.%I', sn.nspname, sc.relname) AS secuencia
     FROM pg_catalog.pg_depend d
-    JOIN pg_catalog.pg_class sc ON sc.oid = d.objid AND sc.relkind = 'S'
-    JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace
-    JOIN pg_catalog.pg_sequence s ON s.seqrelid = sc.oid
-   WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.deptype = 'i'
+    JOIN pg_catalog.pg_class sc ON sc.oid OPERATOR(pg_catalog.=) d.objid AND sc.relkind OPERATOR(pg_catalog.=) 'S'
+    JOIN pg_catalog.pg_namespace sn ON sn.oid OPERATOR(pg_catalog.=) sc.relnamespace
+    JOIN pg_catalog.pg_sequence s ON s.seqrelid OPERATOR(pg_catalog.=) sc.oid
+   WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND d.deptype OPERATOR(pg_catalog.=) 'i'
 ),
 columnas AS (
   SELECT a.attrelid AS rel, a.attnum,
          pg_catalog.format('%I %s', a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod))
-      || CASE WHEN a.attcollation <> 0 AND a.attcollation <> ty.typcollation THEN ' COLLATE ' || a.attcollation::pg_catalog.regcollation::pg_catalog.text ELSE '' END
-      || CASE WHEN a.attidentity IN ('a', 'd') THEN
-              CASE a.attidentity WHEN 'a' THEN ' GENERATED ALWAYS AS IDENTITY' ELSE ' GENERATED BY DEFAULT AS IDENTITY' END
-           || pg_catalog.format(' (SEQUENCE NAME %s INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s%s)', i.secuencia,
+      OPERATOR(pg_catalog.||) CASE WHEN a.attcollation OPERATOR(pg_catalog.<>) 0 AND a.attcollation OPERATOR(pg_catalog.<>) ty.typcollation THEN ' COLLATE ' OPERATOR(pg_catalog.||) a.attcollation::pg_catalog.regcollation::pg_catalog.text ELSE '' END
+      OPERATOR(pg_catalog.||) CASE WHEN a.attidentity OPERATOR(pg_catalog.=) ANY (ARRAY['a', 'd']) THEN
+              CASE WHEN a.attidentity OPERATOR(pg_catalog.=) 'a' THEN ' GENERATED ALWAYS AS IDENTITY' ELSE ' GENERATED BY DEFAULT AS IDENTITY' END
+           OPERATOR(pg_catalog.||) pg_catalog.format(' (SEQUENCE NAME %s INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s%s)', i.secuencia,
                      i.seqincrement, i.seqmin, i.seqmax, i.seqstart, i.seqcache, CASE WHEN i.seqcycle THEN ' CYCLE' ELSE ' NO CYCLE' END)
          ELSE '' END
-      || CASE WHEN a.attgenerated = 's' THEN ' GENERATED ALWAYS AS (' || pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) || ') STORED'
-              WHEN a.attgenerated = '' AND ad.adbin IS NOT NULL THEN ' DEFAULT ' || pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)
+      OPERATOR(pg_catalog.||) CASE WHEN a.attgenerated OPERATOR(pg_catalog.=) 's' THEN ' GENERATED ALWAYS AS (' OPERATOR(pg_catalog.||) pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) OPERATOR(pg_catalog.||) ') STORED'
+              WHEN a.attgenerated OPERATOR(pg_catalog.=) '' AND ad.adbin IS NOT NULL THEN ' DEFAULT ' OPERATOR(pg_catalog.||) pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)
               ELSE '' END
-      || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END AS def
+      OPERATOR(pg_catalog.||) CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END AS def
     FROM pg_catalog.pg_attribute a
-    JOIN pg_catalog.pg_type ty ON ty.oid = a.atttypid
-    LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
-    LEFT JOIN identidad i ON i.tabla = a.attrelid AND i.col = a.attnum
-   WHERE a.attrelid IN (SELECT r.oid FROM rel r WHERE r.relkind = 'r') AND a.attnum > 0 AND NOT a.attisdropped
+    JOIN pg_catalog.pg_type ty ON ty.oid OPERATOR(pg_catalog.=) a.atttypid
+    LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid OPERATOR(pg_catalog.=) a.attrelid AND ad.adnum OPERATOR(pg_catalog.=) a.attnum
+    LEFT JOIN identidad i ON i.tabla OPERATOR(pg_catalog.=) a.attrelid AND i.col OPERATOR(pg_catalog.=) a.attnum
+   WHERE a.attrelid OPERATOR(pg_catalog.=) ANY (SELECT r.oid FROM rel r WHERE r.relkind OPERATOR(pg_catalog.=) 'r') AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped
 ),
 -- Funciones propias que llaman a internet, directa o indirectamente (una funcion propia que nombra a otra que llama, a
--- cualquier profundidad). Es por nombre: ante la duda se considera que llama (solo hace que se excluyan mas disparadores).
+-- cualquier profundidad, con o sin esquema, entre comillas o con comentarios en el medio; se busca en la definicion completa y
+-- sin comentarios). Es por nombre: ante la duda se considera que llama (solo hace que se excluyan mas disparadores).
 llaman(oid) AS (
-  SELECT f.oid FROM funcs f WHERE EXISTS (SELECT 1 FROM patrones pt WHERE pt.categoria = 'llamada' AND f.prosrc ~* pt.re)
+  SELECT f.oid FROM funcs f WHERE EXISTS (SELECT 1 FROM patrones pt WHERE pt.categoria OPERATOR(pg_catalog.=) 'llamada' AND (f.def OPERATOR(pg_catalog.~*) pt.re OR f.def_sin OPERATOR(pg_catalog.~*) pt.re))
   UNION
-  SELECT f.oid FROM llaman l JOIN funcs g ON g.oid = l.oid JOIN funcs f ON f.prosrc ~* ('(^|[^A-Za-z0-9_$])"?' || pg_catalog.regexp_replace(g.proname, '([^A-Za-z0-9_])', '\\\1', 'g') || '"?\s*\(')
+  SELECT f.oid FROM llaman l JOIN funcs g ON g.oid OPERATOR(pg_catalog.=) l.oid
+    CROSS JOIN LATERAL (SELECT '(^|[^A-Za-z0-9_$])("?[A-Za-z_][A-Za-z0-9_$]*"?\s*\.\s*)?"?' OPERATOR(pg_catalog.||) pg_catalog.regexp_replace(g.proname, '([^A-Za-z0-9_])', '\\\1', 'g') OPERATOR(pg_catalog.||) '"?\s*\(' AS re) q
+    JOIN funcs f ON f.def OPERATOR(pg_catalog.~*) q.re OR f.def_sin OPERATOR(pg_catalog.~*) q.re
 ),
 disparadores AS (
   SELECT tg.oid, r.nombre AS tabla, tg.tgname, tg.tgenabled, fn.nspname AS esquema_funcion, f.proname AS funcion,
-         (fn.nspname IN ('supabase_functions', 'net')
-          OR EXISTS (SELECT 1 FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid
-                      WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = f.oid AND d.deptype = 'e'
-                        AND e.extname IN ('pg_net', 'http', 'dblink', 'postgres_fdw', 'pg_cron', 'wrappers', 'pg_background'))
-          OR f.oid IN (SELECT l.oid FROM llaman l)) AS externo
+         (fn.nspname OPERATOR(pg_catalog.=) ANY (ARRAY['supabase_functions', 'net'])
+          OR EXISTS (SELECT 1 FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_extension e ON e.oid OPERATOR(pg_catalog.=) d.refobjid
+                      WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) f.oid AND d.deptype OPERATOR(pg_catalog.=) 'e'
+                        AND e.extname OPERATOR(pg_catalog.=) ANY (ARRAY['pg_net', 'http', 'dblink', 'postgres_fdw', 'pg_cron', 'wrappers', 'pg_background']))
+          OR f.oid OPERATOR(pg_catalog.=) ANY (SELECT l.oid FROM llaman l)) AS externo,
+         (fn.nspname OPERATOR(pg_catalog.<>) ALL (ARRAY['public', 'supabase_functions', 'net'])
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) f.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')) AS otro_esquema
     FROM pg_catalog.pg_trigger tg
-    JOIN rel r ON r.oid = tg.tgrelid
-    JOIN pg_catalog.pg_proc f ON f.oid = tg.tgfoid
-    JOIN pg_catalog.pg_namespace fn ON fn.oid = f.pronamespace
+    JOIN rel r ON r.oid OPERATOR(pg_catalog.=) tg.tgrelid
+    JOIN pg_catalog.pg_proc f ON f.oid OPERATOR(pg_catalog.=) tg.tgfoid
+    JOIN pg_catalog.pg_namespace fn ON fn.oid OPERATOR(pg_catalog.=) f.pronamespace
    WHERE NOT tg.tgisinternal
 ),
 objetos AS (
   SELECT 'tipo' AS clase, pg_catalog.format('%I.%I', 'public', t.typname) AS nombre,
          pg_catalog.format('CREATE TYPE %I.%I AS ENUM (%s)', 'public', t.typname,
-                (SELECT coalesce(pg_catalog.string_agg(pg_catalog.quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder), '') FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid)) AS ddl,
+                (SELECT coalesce(pg_catalog.string_agg(pg_catalog.quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder), '') FROM pg_catalog.pg_enum e WHERE e.enumtypid OPERATOR(pg_catalog.=) t.oid)) AS ddl,
          pg_catalog.pg_get_userbyid(t.typowner)::pg_catalog.text AS dueno, NULL::pg_catalog.text AS estado
     FROM pg_catalog.pg_type t
-   WHERE t.typnamespace = (SELECT oid FROM pub) AND t.typtype = 'e'
-     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_type'::pg_catalog.regclass AND d.objid = t.oid AND d.deptype = 'e')
+   WHERE t.typnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub) AND t.typtype OPERATOR(pg_catalog.=) 'e'
+     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_type'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) t.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')
   UNION ALL
   SELECT 'secuencia', r.nombre,
          pg_catalog.format('CREATE SEQUENCE %s AS %s INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s%s', r.nombre, pg_catalog.format_type(s.seqtypid, NULL),
                 s.seqincrement, s.seqmin, s.seqmax, s.seqstart, s.seqcache, CASE WHEN s.seqcycle THEN ' CYCLE' ELSE ' NO CYCLE' END),
          pg_catalog.pg_get_userbyid(r.relowner)::pg_catalog.text, NULL
-    FROM rel r JOIN pg_catalog.pg_sequence s ON s.seqrelid = r.oid
-   WHERE r.relkind = 'S' AND NOT EXISTS (SELECT 1 FROM identidad i WHERE i.seqrelid = r.oid)
+    FROM rel r JOIN pg_catalog.pg_sequence s ON s.seqrelid OPERATOR(pg_catalog.=) r.oid
+   WHERE r.relkind OPERATOR(pg_catalog.=) 'S' AND NOT EXISTS (SELECT 1 FROM identidad i WHERE i.seqrelid OPERATOR(pg_catalog.=) r.oid)
   UNION ALL
   SELECT 'tabla', r.nombre,
-         pg_catalog.format('CREATE %sTABLE %s (%s)%s', CASE WHEN r.relpersistence = 'u' THEN 'UNLOGGED ' ELSE '' END, r.nombre,
-                (SELECT coalesce(pg_catalog.string_agg(c.def, ', ' ORDER BY c.attnum), '') FROM columnas c WHERE c.rel = r.oid),
-                coalesce(' WITH (' || pg_catalog.array_to_string(r.reloptions, ', ') || ')', '')),
+         pg_catalog.format('CREATE %sTABLE %s (%s)%s', CASE WHEN r.relpersistence OPERATOR(pg_catalog.=) 'u' THEN 'UNLOGGED ' ELSE '' END, r.nombre,
+                (SELECT coalesce(pg_catalog.string_agg(c.def, ', ' ORDER BY c.attnum), '') FROM columnas c WHERE c.rel OPERATOR(pg_catalog.=) r.oid),
+                coalesce(' WITH (' OPERATOR(pg_catalog.||) pg_catalog.array_to_string(r.reloptions, ', ') OPERATOR(pg_catalog.||) ')', '')),
          pg_catalog.pg_get_userbyid(r.relowner)::pg_catalog.text, NULL
-    FROM rel r WHERE r.relkind = 'r' AND NOT r.relispartition
+    FROM rel r WHERE r.relkind OPERATOR(pg_catalog.=) 'r' AND NOT r.relispartition
   UNION ALL
-  SELECT CASE f.prokind WHEN 'p' THEN 'procedimiento' ELSE 'funcion' END, f.oid::pg_catalog.regprocedure::pg_catalog.text, pg_catalog.pg_get_functiondef(f.oid),
+  SELECT CASE WHEN f.prokind OPERATOR(pg_catalog.=) 'p' THEN 'procedimiento' ELSE 'funcion' END, f.oid::pg_catalog.regprocedure::pg_catalog.text, pg_catalog.pg_get_functiondef(f.oid),
          pg_catalog.pg_get_userbyid(f.proowner)::pg_catalog.text, NULL
-    FROM funcs f JOIN pg_catalog.pg_language l ON l.oid = f.prolang
-   WHERE f.prokind IN ('f', 'p') AND l.lanname IN ('sql', 'plpgsql')
+    FROM funcs f JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) f.prolang
+   WHERE f.prokind OPERATOR(pg_catalog.=) ANY (ARRAY['f', 'p']) AND l.lanname OPERATOR(pg_catalog.=) ANY (ARRAY['sql', 'plpgsql'])
   UNION ALL
   SELECT 'vista', r.nombre,
-         pg_catalog.format('CREATE VIEW %s%s AS %s', r.nombre, coalesce(' WITH (' || pg_catalog.array_to_string(r.reloptions, ', ') || ')', ''), pg_catalog.pg_get_viewdef(r.oid)),
+         pg_catalog.format('CREATE VIEW %s%s AS %s', r.nombre, coalesce(' WITH (' OPERATOR(pg_catalog.||) pg_catalog.array_to_string(r.reloptions, ', ') OPERATOR(pg_catalog.||) ')', ''), pg_catalog.pg_get_viewdef(r.oid)),
          pg_catalog.pg_get_userbyid(r.relowner)::pg_catalog.text, NULL
-    FROM rel r WHERE r.relkind = 'v'
+    FROM rel r WHERE r.relkind OPERATOR(pg_catalog.=) 'v'
   UNION ALL
   SELECT 'secuencia_de', r.nombre, pg_catalog.format('ALTER SEQUENCE %s OWNED BY %s.%I', r.nombre, t.nombre, a.attname), NULL, NULL
     FROM rel r
-    JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = r.oid AND d.deptype = 'a'
-                               AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjsubid > 0
-    JOIN rel t ON t.oid = d.refobjid
-    JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
-   WHERE r.relkind = 'S'
+    JOIN pg_catalog.pg_depend d ON d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) r.oid AND d.deptype OPERATOR(pg_catalog.=) 'a'
+                               AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjsubid OPERATOR(pg_catalog.>) 0
+    JOIN rel t ON t.oid OPERATOR(pg_catalog.=) d.refobjid
+    JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) t.oid AND a.attnum OPERATOR(pg_catalog.=) d.refobjsubid
+   WHERE r.relkind OPERATOR(pg_catalog.=) 'S'
   UNION ALL
-  SELECT CASE WHEN con.contype = 'f' THEN 'clave_foranea' ELSE 'restriccion' END, pg_catalog.format('%s.%I', r.nombre, con.conname),
+  SELECT CASE WHEN con.contype OPERATOR(pg_catalog.=) 'f' THEN 'clave_foranea' ELSE 'restriccion' END, pg_catalog.format('%s.%I', r.nombre, con.conname),
          pg_catalog.format('ALTER TABLE %s ADD CONSTRAINT %I %s', r.nombre, con.conname, pg_catalog.pg_get_constraintdef(con.oid)), NULL, NULL
-    FROM pg_catalog.pg_constraint con JOIN rel r ON r.oid = con.conrelid
-   WHERE r.relkind = 'r' AND con.contype IN ('p', 'u', 'c', 'f', 'x')
+    FROM pg_catalog.pg_constraint con JOIN rel r ON r.oid OPERATOR(pg_catalog.=) con.conrelid
+   WHERE r.relkind OPERATOR(pg_catalog.=) 'r' AND con.contype OPERATOR(pg_catalog.=) ANY (ARRAY['p', 'u', 'c', 'f', 'x'])
   UNION ALL
   SELECT 'indice', pg_catalog.format('%I.%I', 'public', ic.relname), pg_catalog.pg_get_indexdef(i.indexrelid), NULL, NULL
-    FROM pg_catalog.pg_index i JOIN rel t ON t.oid = i.indrelid AND t.relkind = 'r' JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
-   WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con WHERE con.conindid = i.indexrelid AND con.conrelid = i.indrelid AND con.contype IN ('p', 'u', 'x'))
+    FROM pg_catalog.pg_index i JOIN rel t ON t.oid OPERATOR(pg_catalog.=) i.indrelid AND t.relkind OPERATOR(pg_catalog.=) 'r' JOIN pg_catalog.pg_class ic ON ic.oid OPERATOR(pg_catalog.=) i.indexrelid
+   WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con WHERE con.conindid OPERATOR(pg_catalog.=) i.indexrelid AND con.conrelid OPERATOR(pg_catalog.=) i.indrelid AND con.contype OPERATOR(pg_catalog.=) ANY (ARRAY['p', 'u', 'x']))
   UNION ALL
   SELECT 'identidad_replica', r.nombre,
          pg_catalog.format('ALTER TABLE %s REPLICA IDENTITY %s', r.nombre,
-                CASE r.relreplident WHEN 'f' THEN 'FULL' WHEN 'n' THEN 'NOTHING'
-                     ELSE 'USING INDEX ' || (SELECT pg_catalog.format('%I', ic.relname) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
-                                              WHERE i.indrelid = r.oid AND i.indisreplident) END), NULL, NULL
+                CASE WHEN r.relreplident OPERATOR(pg_catalog.=) 'f' THEN 'FULL' WHEN r.relreplident OPERATOR(pg_catalog.=) 'n' THEN 'NOTHING'
+                     ELSE 'USING INDEX ' OPERATOR(pg_catalog.||) (SELECT pg_catalog.format('%I', ic.relname) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class ic ON ic.oid OPERATOR(pg_catalog.=) i.indexrelid
+                                              WHERE i.indrelid OPERATOR(pg_catalog.=) r.oid AND i.indisreplident) END), NULL, NULL
     FROM rel r
-   WHERE r.relkind = 'r' AND (r.relreplident IN ('f', 'n')
-                              OR (r.relreplident = 'i' AND EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = r.oid AND i.indisreplident)))
+   WHERE r.relkind OPERATOR(pg_catalog.=) 'r' AND (r.relreplident OPERATOR(pg_catalog.=) ANY (ARRAY['f', 'n'])
+                              OR (r.relreplident OPERATOR(pg_catalog.=) 'i' AND EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid OPERATOR(pg_catalog.=) r.oid AND i.indisreplident)))
   UNION ALL
   SELECT 'disparador', pg_catalog.format('%s.%I', dp.tabla, dp.tgname), pg_catalog.pg_get_triggerdef(dp.oid), NULL, dp.tgenabled::pg_catalog.text
     FROM disparadores dp WHERE NOT dp.externo
 ),
 -- Permisos (las mismas consultas que armar.mjs usa para compararlos: SQL_OBJETOS_BASE y SQL_PERMISOS; aca con el dueno).
 perm_o AS (
-    SELECT CASE f.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END AS tipo, f.oid::pg_catalog.regprocedure::pg_catalog.text AS nombre,
+    SELECT CASE WHEN f.prokind OPERATOR(pg_catalog.=) 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END AS tipo, f.oid::pg_catalog.regprocedure::pg_catalog.text AS nombre,
            COALESCE(f.proacl, pg_catalog.acldefault('f'::pg_catalog."char", f.proowner)) AS acl, NULL::pg_catalog.oid AS rel, f.proowner AS dueno
-      FROM funcs f WHERE f.prokind IN ('f', 'p')
+      FROM funcs f WHERE f.prokind OPERATOR(pg_catalog.=) ANY (ARRAY['f', 'p'])
     UNION ALL
-    SELECT CASE WHEN c.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, c.oid::pg_catalog.regclass::pg_catalog.text,
-           COALESCE(c.relacl, pg_catalog.acldefault((CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::pg_catalog."char", c.relowner)), c.oid, c.relowner
-      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-     WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND c.relname <> 'entorno_pruebas'
-       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')
+    SELECT CASE WHEN c.relkind OPERATOR(pg_catalog.=) 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, c.oid::pg_catalog.regclass::pg_catalog.text,
+           COALESCE(c.relacl, pg_catalog.acldefault((CASE WHEN c.relkind OPERATOR(pg_catalog.=) 'S' THEN 's' ELSE 'r' END)::pg_catalog."char", c.relowner)), c.oid, c.relowner
+      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+     WHERE n.nspname OPERATOR(pg_catalog.=) 'public' AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p', 'v', 'm', 'f', 'S']) AND c.relname OPERATOR(pg_catalog.<>) 'entorno_pruebas'
+       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) c.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')
 ),
 perm_todos AS (
     SELECT o.tipo, o.nombre, NULL::pg_catalog.text AS columna, a.grantee, a.privilege_type, a.is_grantable, o.dueno
       FROM perm_o o CROSS JOIN LATERAL pg_catalog.aclexplode(o.acl) a
     UNION ALL
     SELECT o.tipo, o.nombre, att.attname::pg_catalog.text, a.grantee, a.privilege_type, a.is_grantable, o.dueno
-      FROM perm_o o JOIN pg_catalog.pg_attribute att ON att.attrelid = o.rel AND att.attnum > 0 AND NOT att.attisdropped AND att.attacl IS NOT NULL
+      FROM perm_o o JOIN pg_catalog.pg_attribute att ON att.attrelid OPERATOR(pg_catalog.=) o.rel AND att.attnum OPERATOR(pg_catalog.>) 0 AND NOT att.attisdropped AND att.attacl IS NOT NULL
       CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) a
 ),
 perm_filas AS (
-  SELECT t.tipo, t.nombre, t.columna, CASE WHEN t.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END AS rol, t.privilege_type AS priv, t.is_grantable AS da
-    FROM perm_todos t LEFT JOIN pg_catalog.pg_roles r ON r.oid = t.grantee
-   WHERE t.grantee = 0 OR r.rolname = ANY (ARRAY['anon', 'authenticated', 'service_role'])
+  SELECT t.tipo, t.nombre, t.columna, CASE WHEN t.grantee OPERATOR(pg_catalog.=) 0 THEN 'PUBLIC' ELSE r.rolname END AS rol, t.privilege_type AS priv, t.is_grantable AS da
+    FROM perm_todos t LEFT JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) t.grantee
+   WHERE t.grantee OPERATOR(pg_catalog.=) 0 OR r.rolname OPERATOR(pg_catalog.=) ANY (ARRAY['anon', 'authenticated', 'service_role'])
 ),
 acl_esquema AS (
   SELECT a.grantee, a.privilege_type, a.is_grantable, n.nspowner AS dueno
     FROM pg_catalog.pg_namespace n CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n'::pg_catalog."char", n.nspowner))) a
-   WHERE n.nspname = 'public'
+   WHERE n.nspname OPERATOR(pg_catalog.=) 'public'
 ),
 acl_tipos AS (
   SELECT t.typname, a.grantee, a.privilege_type, a.is_grantable, t.typowner AS dueno
     FROM pg_catalog.pg_type t CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(t.typacl, pg_catalog.acldefault('T'::pg_catalog."char", t.typowner))) a
-   WHERE t.typnamespace = (SELECT oid FROM pub) AND t.typtype = 'e'
-     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_type'::pg_catalog.regclass AND d.objid = t.oid AND d.deptype = 'e')
+   WHERE t.typnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub) AND t.typtype OPERATOR(pg_catalog.=) 'e'
+     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_type'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) t.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')
 ),
 -- Permisos predeterminados (los que reciben los objetos que se creen despues, por ejemplo con los scripts) de quien corre la
 -- consulta, en general y en public. En general, si no hay ninguno escrito, valen los de fabrica de PostgreSQL.
 predeterminados AS (
   SELECT '' AS esquema, k.tipo, a.grantee, a.privilege_type, a.is_grantable
     FROM (VALUES ('r', 'r'), ('S', 's'), ('f', 'f'), ('T', 'T'), ('n', 'n')) AS k(tipo, fabrica)
-    LEFT JOIN pg_catalog.pg_default_acl d ON d.defaclrole = (SELECT oid FROM yo) AND d.defaclnamespace = 0 AND d.defaclobjtype = k.tipo::pg_catalog."char"
+    LEFT JOIN pg_catalog.pg_default_acl d ON d.defaclrole OPERATOR(pg_catalog.=) (SELECT oid FROM yo) AND d.defaclnamespace OPERATOR(pg_catalog.=) 0 AND d.defaclobjtype OPERATOR(pg_catalog.=) k.tipo::pg_catalog."char"
     CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(d.defaclacl, pg_catalog.acldefault(k.fabrica::pg_catalog."char", (SELECT oid FROM yo)))) a
   UNION ALL
   SELECT 'public', d.defaclobjtype::pg_catalog.text, a.grantee, a.privilege_type, a.is_grantable
     FROM pg_catalog.pg_default_acl d CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) a
-   WHERE d.defaclrole = (SELECT oid FROM yo) AND d.defaclnamespace = (SELECT oid FROM pub)
+   WHERE d.defaclrole OPERATOR(pg_catalog.=) (SELECT oid FROM yo) AND d.defaclnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub)
 ),
 -- RLS y politicas (las mismas consultas que armar.mjs usa para compararlas: SQL_RLS y SQL_POLITICAS).
 rls_tablas AS (
   SELECT pg_catalog.format('%I.%I', n.nspname, c.relname) AS tabla, c.relrowsecurity AS rls, c.relforcerowsecurity AS forzada
-    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-   WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relname <> 'entorno_pruebas'
-     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+   WHERE n.nspname OPERATOR(pg_catalog.=) 'public' AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p']) AND c.relname OPERATOR(pg_catalog.<>) 'entorno_pruebas'
+     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) c.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')
 ),
 politicas AS (
   SELECT pg_catalog.format('%I.%I', schemaname, tablename) AS tabla, policyname::pg_catalog.text AS nombre, permissive AS tipo, roles::pg_catalog.text[] AS roles,
          cmd AS orden, qual AS usando, with_check AS chequeo
-    FROM pg_catalog.pg_policies WHERE schemaname = 'public' AND tablename <> 'entorno_pruebas'
+    FROM pg_catalog.pg_policies WHERE schemaname OPERATOR(pg_catalog.=) 'public' AND tablename OPERATOR(pg_catalog.<>) 'entorno_pruebas'
 ),
 contemplados(rol) AS (VALUES ('agentes_revisor'), ('agentes_ro'), ('supabase_admin')),
 foto AS (
   SELECT pg_catalog.json_build_object(
-    'formato', 'mm-foto-estructura-3',
+    'formato', 'mm-foto-estructura-4',
     'version', pg_catalog.current_setting('server_version_num')::pg_catalog.int4,
     'version_texto', pg_catalog.current_setting('server_version'),
     'search_path', pg_catalog.current_setting('search_path'),
     'usuario', current_user::pg_catalog.text,
     'colacion', (SELECT pg_catalog.json_build_object('collate', d.datcollate::pg_catalog.text, 'ctype', d.datctype::pg_catalog.text, 'proveedor', d.datlocprovider::pg_catalog.text,
-                        'locale', coalesce(pg_catalog.to_jsonb(d) ->> 'datlocale', pg_catalog.to_jsonb(d) ->> 'daticulocale', ''), 'version', coalesce(d.datcollversion, ''))
-                   FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()),
+                        'locale', coalesce(pg_catalog.to_jsonb(d) OPERATOR(pg_catalog.->>) 'datlocale', pg_catalog.to_jsonb(d) OPERATOR(pg_catalog.->>) 'daticulocale', ''), 'version', coalesce(d.datcollversion, ''))
+                   FROM pg_catalog.pg_database d WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()),
     'tiene_stock', pg_catalog.to_regclass('public.stock') IS NOT NULL,
     'tiene_marca_pruebas', pg_catalog.to_regclass('public.entorno_pruebas') IS NOT NULL,
     'extensiones', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('nombre', e.extname::pg_catalog.text, 'esquema', n.nspname::pg_catalog.text, 'version', e.extversion) ORDER BY e.extname), '[]'::pg_catalog.json)
-                      FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname <> 'plpgsql'),
+                      FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) e.extnamespace WHERE e.extname OPERATOR(pg_catalog.<>) 'plpgsql'),
     'objetos', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('clase', o.clase, 'nombre', o.nombre, 'ddl', o.ddl, 'dueno', o.dueno, 'estado', o.estado)
                                          ORDER BY o.clase, o.nombre), '[]'::pg_catalog.json) FROM objetos o),
     'excluidos', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('clase', 'disparador', 'nombre', pg_catalog.format('%s.%I', dp.tabla, dp.tgname),
                                                              'motivo', pg_catalog.format('llama a %I.%I (internet)', dp.esquema_funcion, dp.funcion)) ORDER BY dp.tabla, dp.tgname), '[]'::pg_catalog.json)
                     FROM disparadores dp WHERE dp.externo),
     'no_soportado', pg_catalog.json_build_object(
-        'tablas_particionadas', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind = 'p' OR r.relispartition),
-        'herencia', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_inherits h JOIN rel r ON r.oid = h.inhrelid),
-        'vistas_materializadas', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind = 'm'),
-        'tablas_foraneas', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind = 'f'),
-        'tipos_compuestos', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind = 'c'),
-        'reglas', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_rewrite w JOIN rel r ON r.oid = w.ev_class WHERE w.rulename <> '_RETURN'),
-        'otros_tipos', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_type t WHERE t.typnamespace = (SELECT oid FROM pub) AND t.typtype IN ('d', 'r', 'm')
-                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_type'::pg_catalog.regclass AND d.objid = t.oid AND d.deptype = 'e')),
-        'tipos_base', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_type t WHERE t.typnamespace = (SELECT oid FROM pub) AND t.typtype IN ('b', 'p') AND t.typcategory <> 'A'
-                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_type'::pg_catalog.regclass AND d.objid = t.oid AND d.deptype = 'e')),
-        'agregados_o_ventana', (SELECT pg_catalog.count(*) FROM funcs f WHERE f.prokind IN ('a', 'w')),
-        'otros_lenguajes', (SELECT pg_catalog.count(*) FROM funcs f JOIN pg_catalog.pg_language l ON l.oid = f.prolang WHERE f.prokind IN ('f', 'p') AND l.lanname NOT IN ('sql', 'plpgsql')),
-        'operadores', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_operator o WHERE o.oprnamespace = (SELECT oid FROM pub)
-                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_operator'::pg_catalog.regclass AND d.objid = o.oid AND d.deptype = 'e')),
-        'estadisticas', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_statistic_ext s WHERE s.stxnamespace = (SELECT oid FROM pub)),
-        'secuencias_unlogged', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind = 'S' AND r.relpersistence = 'u'),
-        'columnas_virtuales', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attribute a JOIN rel r ON r.oid = a.attrelid
-                                WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated <> '' AND a.attgenerated <> 's'),
-        'vistas_con_valores_por_defecto', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attrdef ad JOIN rel r ON r.oid = ad.adrelid WHERE r.relkind = 'v'),
-        'identidad_con_otro_tipo', (SELECT pg_catalog.count(*) FROM identidad i JOIN rel r ON r.oid = i.tabla
-                                     JOIN pg_catalog.pg_attribute a ON a.attrelid = i.tabla AND a.attnum = i.col WHERE a.atttypid <> i.seqtypid),
-        'indices_invalidos', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_index i JOIN rel r ON r.oid = i.indrelid WHERE NOT (i.indisvalid AND i.indisready AND i.indislive)),
-        'identidad_replica_sin_indice', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind = 'r' AND r.relreplident = 'i'
-                                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = r.oid AND i.indisreplident)),
-        'disparadores_internos_cambiados', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_trigger tg JOIN rel r ON r.oid = tg.tgrelid WHERE tg.tgisinternal AND tg.tgenabled <> 'O'),
-        'publicacion_filtrada', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_publication_rel pr JOIN pg_catalog.pg_publication pb ON pb.oid = pr.prpubid JOIN rel r ON r.oid = pr.prrelid
-                                  WHERE pb.pubname = 'supabase_realtime' AND (pr.prqual IS NOT NULL OR pr.prattrs IS NOT NULL)),
-        'publicacion_de_todas_las_tablas', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_publication pb WHERE pb.pubname = 'supabase_realtime' AND pb.puballtables),
-        'publicacion_por_esquema', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_publication_namespace pn JOIN pg_catalog.pg_publication pb ON pb.oid = pn.pnpubid
-                                     WHERE pb.pubname = 'supabase_realtime')),
+        'tablas_particionadas', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind OPERATOR(pg_catalog.=) 'p' OR r.relispartition),
+        'herencia', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_inherits h JOIN rel r ON r.oid OPERATOR(pg_catalog.=) h.inhrelid),
+        'vistas_materializadas', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind OPERATOR(pg_catalog.=) 'm'),
+        'tablas_foraneas', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind OPERATOR(pg_catalog.=) 'f'),
+        'tipos_compuestos', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind OPERATOR(pg_catalog.=) 'c'),
+        'reglas', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_rewrite w JOIN rel r ON r.oid OPERATOR(pg_catalog.=) w.ev_class WHERE w.rulename OPERATOR(pg_catalog.<>) '_RETURN'),
+        'otros_tipos', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_type t WHERE t.typnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub) AND t.typtype OPERATOR(pg_catalog.=) ANY (ARRAY['d', 'r', 'm'])
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_type'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) t.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')),
+        'tipos_base', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_type t WHERE t.typnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub) AND t.typtype OPERATOR(pg_catalog.=) ANY (ARRAY['b', 'p']) AND t.typcategory OPERATOR(pg_catalog.<>) 'A'
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_type'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) t.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')),
+        'agregados_o_ventana', (SELECT pg_catalog.count(*) FROM funcs f WHERE f.prokind OPERATOR(pg_catalog.=) ANY (ARRAY['a', 'w'])),
+        'funciones_con_cuerpo_sql_estandar', (SELECT pg_catalog.count(*) FROM funcs f JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) f.oid WHERE p.prosqlbody IS NOT NULL),
+        'disparadores_con_funcion_de_otro_esquema', (SELECT pg_catalog.count(*) FROM disparadores dp WHERE dp.otro_esquema AND NOT dp.externo),
+        'otros_lenguajes', (SELECT pg_catalog.count(*) FROM funcs f JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) f.prolang WHERE f.prokind OPERATOR(pg_catalog.=) ANY (ARRAY['f', 'p']) AND l.lanname OPERATOR(pg_catalog.<>) ALL (ARRAY['sql', 'plpgsql'])),
+        'operadores', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_operator o WHERE o.oprnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub)
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_operator'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) o.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')),
+        'estadisticas', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_statistic_ext s WHERE s.stxnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub)),
+        'secuencias_unlogged', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind OPERATOR(pg_catalog.=) 'S' AND r.relpersistence OPERATOR(pg_catalog.=) 'u'),
+        'columnas_virtuales', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attribute a JOIN rel r ON r.oid OPERATOR(pg_catalog.=) a.attrelid
+                                WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND a.attgenerated OPERATOR(pg_catalog.<>) '' AND a.attgenerated OPERATOR(pg_catalog.<>) 's'),
+        'vistas_con_valores_por_defecto', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attrdef ad JOIN rel r ON r.oid OPERATOR(pg_catalog.=) ad.adrelid WHERE r.relkind OPERATOR(pg_catalog.=) 'v'),
+        'identidad_con_otro_tipo', (SELECT pg_catalog.count(*) FROM identidad i JOIN rel r ON r.oid OPERATOR(pg_catalog.=) i.tabla
+                                     JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) i.tabla AND a.attnum OPERATOR(pg_catalog.=) i.col WHERE a.atttypid OPERATOR(pg_catalog.<>) i.seqtypid),
+        'indices_invalidos', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_index i JOIN rel r ON r.oid OPERATOR(pg_catalog.=) i.indrelid WHERE NOT (i.indisvalid AND i.indisready AND i.indislive)),
+        'identidad_replica_sin_indice', (SELECT pg_catalog.count(*) FROM rel r WHERE r.relkind OPERATOR(pg_catalog.=) 'r' AND r.relreplident OPERATOR(pg_catalog.=) 'i'
+                                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid OPERATOR(pg_catalog.=) r.oid AND i.indisreplident)),
+        'disparadores_internos_cambiados', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_trigger tg JOIN rel r ON r.oid OPERATOR(pg_catalog.=) tg.tgrelid WHERE tg.tgisinternal AND tg.tgenabled OPERATOR(pg_catalog.<>) 'O'),
+        'publicacion_filtrada', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_publication_rel pr JOIN pg_catalog.pg_publication pb ON pb.oid OPERATOR(pg_catalog.=) pr.prpubid JOIN rel r ON r.oid OPERATOR(pg_catalog.=) pr.prrelid
+                                  WHERE pb.pubname OPERATOR(pg_catalog.=) 'supabase_realtime' AND (pr.prqual IS NOT NULL OR pr.prattrs IS NOT NULL)),
+        'publicacion_de_todas_las_tablas', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_publication pb WHERE pb.pubname OPERATOR(pg_catalog.=) 'supabase_realtime' AND pb.puballtables),
+        'publicacion_por_esquema', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_publication_namespace pn JOIN pg_catalog.pg_publication pb ON pb.oid OPERATOR(pg_catalog.=) pn.pnpubid
+                                     WHERE pb.pubname OPERATOR(pg_catalog.=) 'supabase_realtime')),
     'permisos', pg_catalog.json_build_object(
         'objetos', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('tipo', o.tipo, 'nombre', o.nombre) ORDER BY o.tipo, o.nombre), '[]'::pg_catalog.json) FROM perm_o o),
         'filas', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.row_to_json(f) ORDER BY f.tipo, f.nombre, f.columna, f.rol, f.priv), '[]'::pg_catalog.json) FROM perm_filas f)),
     'permisos_dueno', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('tipo', t.tipo, 'nombre', t.nombre, 'columna', t.columna, 'priv', t.privilege_type, 'da', t.is_grantable)
                                                     ORDER BY t.tipo, t.nombre, t.columna, t.privilege_type), '[]'::pg_catalog.json)
-                         FROM perm_todos t WHERE t.grantee = t.dueno),
-    'permisos_esquema', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('rol', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END, 'priv', a.privilege_type, 'da', a.is_grantable)
-                                                  ORDER BY CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END, a.privilege_type), '[]'::pg_catalog.json)
-                           FROM acl_esquema a LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
-                          WHERE a.grantee = 0 OR r.rolname = ANY (ARRAY['anon', 'authenticated', 'service_role'])),
-    'permisos_tipos', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('tipo', pg_catalog.format('%I.%I', 'public', a.typname), 'rol', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END,
+                         FROM (SELECT x.tipo, x.nombre, x.columna, x.privilege_type, x.is_grantable FROM perm_todos x WHERE x.grantee OPERATOR(pg_catalog.=) x.dueno
+                               UNION ALL
+                               SELECT 'SCHEMA', 'public', NULL, a.privilege_type, a.is_grantable FROM acl_esquema a WHERE a.grantee OPERATOR(pg_catalog.=) a.dueno
+                               UNION ALL
+                               SELECT 'TYPE', pg_catalog.format('%I.%I', 'public', a.typname), NULL, a.privilege_type, a.is_grantable FROM acl_tipos a WHERE a.grantee OPERATOR(pg_catalog.=) a.dueno) t),
+    'dueno_esquema', (SELECT pg_catalog.pg_get_userbyid(n.nspowner)::pg_catalog.text FROM pg_catalog.pg_namespace n WHERE n.nspname OPERATOR(pg_catalog.=) 'public'),
+    'permisos_esquema', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('rol', CASE WHEN a.grantee OPERATOR(pg_catalog.=) 0 THEN 'PUBLIC' ELSE r.rolname END, 'priv', a.privilege_type, 'da', a.is_grantable)
+                                                  ORDER BY CASE WHEN a.grantee OPERATOR(pg_catalog.=) 0 THEN 'PUBLIC' ELSE r.rolname END, a.privilege_type), '[]'::pg_catalog.json)
+                           FROM acl_esquema a LEFT JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) a.grantee
+                          WHERE a.grantee OPERATOR(pg_catalog.=) 0 OR r.rolname OPERATOR(pg_catalog.=) ANY (ARRAY['anon', 'authenticated', 'service_role'])),
+    'permisos_tipos', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('tipo', pg_catalog.format('%I.%I', 'public', a.typname), 'rol', CASE WHEN a.grantee OPERATOR(pg_catalog.=) 0 THEN 'PUBLIC' ELSE r.rolname END,
                                                                   'priv', a.privilege_type, 'da', a.is_grantable)
-                                                ORDER BY a.typname, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END, a.privilege_type), '[]'::pg_catalog.json)
-                         FROM acl_tipos a LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
-                        WHERE a.grantee = 0 OR r.rolname = ANY (ARRAY['anon', 'authenticated', 'service_role'])),
-    'permisos_predeterminados', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('esquema', p.esquema, 'tipo', p.tipo, 'rol', CASE WHEN p.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END,
+                                                ORDER BY a.typname, CASE WHEN a.grantee OPERATOR(pg_catalog.=) 0 THEN 'PUBLIC' ELSE r.rolname END, a.privilege_type), '[]'::pg_catalog.json)
+                         FROM acl_tipos a LEFT JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) a.grantee
+                        WHERE a.grantee OPERATOR(pg_catalog.=) 0 OR r.rolname OPERATOR(pg_catalog.=) ANY (ARRAY['anon', 'authenticated', 'service_role'])),
+    'permisos_predeterminados', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('esquema', p.esquema, 'tipo', p.tipo, 'rol', CASE WHEN p.grantee OPERATOR(pg_catalog.=) 0 THEN 'PUBLIC' ELSE r.rolname END,
                                                                             'priv', p.privilege_type, 'da', p.is_grantable)
-                                                          ORDER BY p.esquema, p.tipo, CASE WHEN p.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END, p.privilege_type), '[]'::pg_catalog.json)
-                                   FROM predeterminados p LEFT JOIN pg_catalog.pg_roles r ON r.oid = p.grantee
-                                  WHERE p.grantee = 0 OR r.rolname = ANY (ARRAY['anon', 'authenticated', 'service_role', current_user::pg_catalog.text])),
+                                                          ORDER BY p.esquema, p.tipo, CASE WHEN p.grantee OPERATOR(pg_catalog.=) 0 THEN 'PUBLIC' ELSE r.rolname END, p.privilege_type), '[]'::pg_catalog.json)
+                                   FROM predeterminados p LEFT JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) p.grantee
+                                  WHERE p.grantee OPERATOR(pg_catalog.=) 0 OR r.rolname OPERATOR(pg_catalog.=) ANY (ARRAY['anon', 'authenticated', 'service_role', current_user::pg_catalog.text])),
     -- Roles con permisos que no se copian (ni el dueno ni los tres de Supabase): los contemplados se informan; otro frena la carga.
     'otros_roles', (SELECT coalesce(pg_catalog.json_agg(DISTINCT x.rolname), '[]'::pg_catalog.json) FROM (
-                       SELECT r.rolname::pg_catalog.text AS rolname FROM perm_todos t JOIN pg_catalog.pg_roles r ON r.oid = t.grantee WHERE t.grantee <> t.dueno
-                       UNION SELECT r.rolname::pg_catalog.text FROM acl_esquema a JOIN pg_catalog.pg_roles r ON r.oid = a.grantee WHERE a.grantee <> a.dueno
-                       UNION SELECT r.rolname::pg_catalog.text FROM acl_tipos a JOIN pg_catalog.pg_roles r ON r.oid = a.grantee WHERE a.grantee <> a.dueno) x
-                     WHERE x.rolname <> ALL (ARRAY['anon', 'authenticated', 'service_role', current_user::pg_catalog.text])),
+                       SELECT r.rolname::pg_catalog.text AS rolname FROM perm_todos t JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) t.grantee WHERE t.grantee OPERATOR(pg_catalog.<>) t.dueno
+                       UNION SELECT r.rolname::pg_catalog.text FROM acl_esquema a JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) a.grantee WHERE a.grantee OPERATOR(pg_catalog.<>) a.dueno
+                       UNION SELECT r.rolname::pg_catalog.text FROM acl_tipos a JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) a.grantee WHERE a.grantee OPERATOR(pg_catalog.<>) a.dueno
+                       UNION SELECT r.rolname::pg_catalog.text FROM predeterminados p JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) p.grantee) x
+                     WHERE x.rolname OPERATOR(pg_catalog.<>) ALL (ARRAY['anon', 'authenticated', 'service_role', current_user::pg_catalog.text])),
     'roles_contemplados', (SELECT pg_catalog.json_agg(c.rol ORDER BY c.rol) FROM contemplados c),
     'roles', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('rol', r.rolname::pg_catalog.text, 'super', r.rolsuper, 'bypassrls', r.rolbypassrls, 'hereda', r.rolinherit,
-                        'miembro_de', (SELECT coalesce(pg_catalog.json_agg(g.rolname::pg_catalog.text ORDER BY g.rolname), '[]'::pg_catalog.json)
-                                         FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles g ON g.oid = m.roleid WHERE m.member = r.oid)) ORDER BY r.rolname), '[]'::pg_catalog.json)
-                FROM pg_catalog.pg_roles r WHERE r.rolname = ANY (ARRAY['anon', 'authenticated', 'service_role', current_user::pg_catalog.text])),
+                        'miembro_de', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('rol', g.rol, 'hereda', g.hereda, 'set', g.puede_set, 'admin', g.admin) ORDER BY g.rol), '[]'::pg_catalog.json)
+                                         FROM (SELECT gr.rolname::pg_catalog.text AS rol, pg_catalog.bool_or(m.inherit_option) AS hereda, pg_catalog.bool_or(m.set_option) AS puede_set,
+                                                      pg_catalog.bool_or(m.admin_option) AS admin
+                                                 FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles gr ON gr.oid OPERATOR(pg_catalog.=) m.roleid WHERE m.member OPERATOR(pg_catalog.=) r.oid GROUP BY gr.rolname) g)) ORDER BY r.rolname), '[]'::pg_catalog.json)
+                FROM pg_catalog.pg_roles r WHERE r.rolname OPERATOR(pg_catalog.=) ANY (ARRAY['anon', 'authenticated', 'service_role', current_user::pg_catalog.text])),
     'rls', pg_catalog.json_build_object(
         'tablas', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.row_to_json(x) ORDER BY x.tabla), '[]'::pg_catalog.json) FROM rls_tablas x),
         'politicas', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.row_to_json(x) ORDER BY x.tabla, x.nombre), '[]'::pg_catalog.json) FROM politicas x)),
     'publicacion', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.format('%I.%I', pt.schemaname, pt.tablename) ORDER BY pt.tablename), '[]'::pg_catalog.json)
-                      FROM pg_catalog.pg_publication_tables pt WHERE pt.pubname = 'supabase_realtime' AND pt.schemaname = 'public'),
+                      FROM pg_catalog.pg_publication_tables pt WHERE pt.pubname OPERATOR(pg_catalog.=) 'supabase_realtime' AND pt.schemaname OPERATOR(pg_catalog.=) 'public'),
     'publicacion_opciones', coalesce((SELECT pg_catalog.json_build_object('existe', true, 'insert', pb.pubinsert, 'update', pb.pubupdate, 'delete', pb.pubdelete,
                                               'truncate', pb.pubtruncate, 'raiz', pb.pubviaroot)
-                                        FROM pg_catalog.pg_publication pb WHERE pb.pubname = 'supabase_realtime'),
+                                        FROM pg_catalog.pg_publication pb WHERE pb.pubname OPERATOR(pg_catalog.=) 'supabase_realtime'),
                                      pg_catalog.json_build_object('existe', false, 'insert', false, 'update', false, 'delete', false, 'truncate', false, 'raiz', false))
   )::pg_catalog.text AS t
 ),
 -- La revision ANTES de entregar: si algo de lo que se entregaria coincide con un patron de credencial o de dato personal,
 -- o una funcion tiene una configuracion propia fuera de la lista revisada, NO se entrega la foto.
 textos AS (
-  SELECT o.clase, o.nombre, o.nombre || ' ' || o.ddl AS t FROM objetos o
+  SELECT o.clase, o.nombre, o.nombre OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) o.ddl AS t FROM objetos o
   UNION ALL
-  SELECT 'politica', p.tabla || '.' || p.nombre,
-         p.nombre || ' ' || pg_catalog.array_to_string(p.roles, ' ') || ' ' || coalesce(p.usando, '') || ' ' || coalesce(p.chequeo, '') FROM politicas p
+  SELECT 'politica', p.tabla OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) p.nombre,
+         p.nombre OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) pg_catalog.array_to_string(p.roles, ' ') OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) coalesce(p.usando, '') OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) coalesce(p.chequeo, '') FROM politicas p
 ),
 config AS (
-  SELECT CASE f.prokind WHEN 'p' THEN 'procedimiento' ELSE 'funcion' END AS clase, f.oid::pg_catalog.regprocedure::pg_catalog.text AS nombre,
-         pg_catalog.split_part(cfg, '=', 1) AS param, pg_catalog.substr(cfg, pg_catalog.strpos(cfg, '=') + 1) AS valor
-    FROM funcs f CROSS JOIN LATERAL pg_catalog.unnest(f.proconfig) AS cfg WHERE f.prokind IN ('f', 'p')
+  SELECT CASE WHEN f.prokind OPERATOR(pg_catalog.=) 'p' THEN 'procedimiento' ELSE 'funcion' END AS clase, f.oid::pg_catalog.regprocedure::pg_catalog.text AS nombre,
+         pg_catalog.split_part(cfg, '=', 1) AS param, pg_catalog.substr(cfg, pg_catalog.strpos(cfg, '=') OPERATOR(pg_catalog.+) 1) AS valor
+    FROM funcs f CROSS JOIN LATERAL pg_catalog.unnest(f.proconfig) AS cfg WHERE f.prokind OPERATOR(pg_catalog.=) ANY (ARRAY['f', 'p'])
 ),
 sospechas_obj AS (
   SELECT DISTINCT x.clase, x.nombre, pt.tipo AS que
-    FROM textos x JOIN patrones pt ON pt.categoria IN ('credencial', 'personal') AND CASE WHEN pt.i THEN x.t ~* pt.re ELSE x.t ~ pt.re END
+    FROM textos x JOIN patrones pt ON pt.categoria OPERATOR(pg_catalog.=) ANY (ARRAY['credencial', 'personal']) AND CASE WHEN pt.i THEN x.t OPERATOR(pg_catalog.~*) pt.re ELSE x.t OPERATOR(pg_catalog.~) pt.re END
   UNION
   SELECT c.clase, c.nombre,
-         'configuracion propia de la funcion (' || CASE WHEN c.param ~ '^[a-z_][a-z0-9_.]{0,62}$' THEN c.param ELSE 'nombre no valido' END || ')'
+         CASE WHEN c.param OPERATOR(pg_catalog.=) ANY (ARRAY['search_path', 'statement_timeout', 'lock_timeout', 'work_mem']) THEN 'configuracion propia de la funcion (' OPERATOR(pg_catalog.||) c.param OPERATOR(pg_catalog.||) ' con un valor raro)'
+              ELSE 'configuracion propia de la funcion (no permitida)' END
     FROM config c
-   WHERE c.param NOT IN ('search_path', 'statement_timeout', 'lock_timeout', 'work_mem')
-      OR (c.param = 'search_path' AND c.valor !~ '^\s*(""|("?\$?[A-Za-z_][A-Za-z0-9_$]*"?\s*,\s*)*"?\$?[A-Za-z_][A-Za-z0-9_$]*"?)\s*$')
-      OR (c.param <> 'search_path' AND c.valor !~ '^[0-9]+\s*[A-Za-z]{0,3}$')
+   WHERE c.param OPERATOR(pg_catalog.<>) ALL (ARRAY['search_path', 'statement_timeout', 'lock_timeout', 'work_mem'])
+      OR (c.param OPERATOR(pg_catalog.=) 'search_path' AND c.valor OPERATOR(pg_catalog.!~) '^\s*(""|((\$?[A-Za-z_][A-Za-z0-9_$]*|"[A-Za-z0-9_$ -]+")\s*,\s*)*(\$?[A-Za-z_][A-Za-z0-9_$]*|"[A-Za-z0-9_$ -]+"))\s*$')
+      OR (c.param OPERATOR(pg_catalog.<>) 'search_path' AND c.valor OPERATOR(pg_catalog.!~) '^[0-9]+\s*[A-Za-z]{0,3}$')
   UNION
-  SELECT 'configuracion', 'search_path', 'el search_path de la sesion nombra pg_catalog' WHERE pg_catalog.current_setting('search_path') ~* 'pg_catalog'
+  SELECT 'configuracion', 'search_path', 'el search_path de la sesion nombra pg_catalog' WHERE pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.~*) 'pg_catalog'
 ),
--- Y todo el resto de lo que se entregaria (nombres, roles, motivos, configuracion), por si algo no estaba en un objeto.
+-- Y todo el resto de lo que se entregaria (nombres, roles, motivos, configuracion), texto por texto, por si algo no estaba en un objeto.
+hojas AS (
+  SELECT h.v OPERATOR(pg_catalog.#>>) '{}'::pg_catalog.text[] AS t
+    FROM foto f CROSS JOIN LATERAL pg_catalog.jsonb_path_query(f.t::pg_catalog.jsonb, 'strict $.**'::pg_catalog.jsonpath) AS h(v)
+   WHERE pg_catalog.jsonb_typeof(h.v) OPERATOR(pg_catalog.=) 'string'
+),
 sospechas AS (
   SELECT s.clase, s.nombre, s.que FROM sospechas_obj s
   UNION
   SELECT DISTINCT 'foto', '(otra parte de la foto)', pt.tipo
-    FROM foto f JOIN patrones pt ON pt.categoria IN ('credencial', 'personal') AND CASE WHEN pt.i THEN f.t ~* pt.re ELSE f.t ~ pt.re END
+    FROM hojas x JOIN patrones pt ON pt.categoria OPERATOR(pg_catalog.=) ANY (ARRAY['credencial', 'personal']) AND CASE WHEN pt.i THEN x.t OPERATOR(pg_catalog.~*) pt.re ELSE x.t OPERATOR(pg_catalog.~) pt.re END
    WHERE NOT EXISTS (SELECT 1 FROM sospechas_obj)
+),
+-- La lista de rechazo misma, con los nombres que tambien parecen sensibles ocultos; si aun asi algo de la lista coincide con un
+-- patron, se entrega solo un aviso fijo.
+rechazo AS (
+  SELECT pg_catalog.json_agg(pg_catalog.json_build_object('clase', s.clase,
+           'nombre', CASE WHEN pg_catalog.length(s.nombre) OPERATOR(pg_catalog.>) 200 OR EXISTS (SELECT 1 FROM patrones p2 WHERE p2.categoria OPERATOR(pg_catalog.=) ANY (ARRAY['credencial', 'personal'])
+                                                                            AND CASE WHEN p2.i THEN s.nombre OPERATOR(pg_catalog.~*) p2.re ELSE s.nombre OPERATOR(pg_catalog.~) p2.re END)
+                          THEN '(nombre oculto: tambien parece sensible)' ELSE s.nombre END,
+           'que', s.que) ORDER BY s.clase, s.nombre, s.que)::pg_catalog.text AS t
+    FROM sospechas s
 )
-SELECT 'mm-foto-estructura-3' AS marca, n AS parte, pg_catalog.ceil(pg_catalog.length(f.t) / 60000.0)::pg_catalog.int4 AS de, pg_catalog.md5(f.t) AS md5_total,
-       pg_catalog.substr(f.t, (n - 1) * 60000 + 1, 60000) AS contenido
-  FROM foto f CROSS JOIN LATERAL pg_catalog.generate_series(1, pg_catalog.ceil(pg_catalog.length(f.t) / 60000.0)::pg_catalog.int4) AS n
+SELECT 'mm-foto-estructura-4' AS marca, n AS parte, pg_catalog.ceil(pg_catalog.length(f.t) OPERATOR(pg_catalog./) 60000.0)::pg_catalog.int4 AS de, pg_catalog.md5(f.t) AS md5_total,
+       pg_catalog.substr(f.t, (n OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.*) 60000 OPERATOR(pg_catalog.+) 1, 60000) AS contenido
+  FROM foto f CROSS JOIN LATERAL pg_catalog.generate_series(1, pg_catalog.ceil(pg_catalog.length(f.t) OPERATOR(pg_catalog./) 60000.0)::pg_catalog.int4) AS n
  WHERE NOT EXISTS (SELECT 1 FROM sospechas)
 UNION ALL
 SELECT 'mm-foto-RECHAZADA', 1, 1, '',
-       (SELECT pg_catalog.json_agg(pg_catalog.json_build_object('clase', s.clase,
-                 'nombre', CASE WHEN pg_catalog.length(s.nombre) > 200 OR EXISTS (SELECT 1 FROM patrones p2 WHERE p2.categoria IN ('credencial', 'personal')
-                                                                                  AND CASE WHEN p2.i THEN s.nombre ~* p2.re ELSE s.nombre ~ p2.re END)
-                                THEN '(nombre oculto: tambien parece sensible)' ELSE s.nombre END,
-                 'que', s.que) ORDER BY s.clase, s.nombre, s.que)::pg_catalog.text FROM sospechas s)
+       CASE WHEN EXISTS (SELECT 1 FROM patrones p3 WHERE p3.categoria OPERATOR(pg_catalog.=) ANY (ARRAY['credencial', 'personal']) AND CASE WHEN p3.i THEN r.t OPERATOR(pg_catalog.~*) p3.re ELSE r.t OPERATOR(pg_catalog.~) p3.re END)
+            THEN '[{"clase":"foto","nombre":"(oculto)","que":"la lista de rechazos tambien parece sensible"}]' ELSE r.t END
+  FROM rechazo r
  WHERE EXISTS (SELECT 1 FROM sospechas)
  ORDER BY 2;

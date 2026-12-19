@@ -69,6 +69,7 @@ BEGIN
 END $$;
 
 BEGIN;
+SET LOCAL lock_timeout = '10s';  -- si una tabla está ocupada más de 10 s, se cancela sin cambiar nada (plan, §3)
 
 -- ── 1 · Historial de precios del stock (decisión 2.1) ─────────────────────────
 CREATE TABLE IF NOT EXISTS public.stock_precios_historial (

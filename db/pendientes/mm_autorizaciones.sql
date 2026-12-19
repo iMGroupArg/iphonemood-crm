@@ -49,6 +49,7 @@
 -- ============================================================================
 
 BEGIN;
+SET LOCAL lock_timeout = '10s';  -- si una tabla está ocupada más de 10 s, se cancela sin cambiar nada (plan, §3)
 
 -- El 44 tiene que ser el que controla el rol ANTES de registrar una operación (si no, un vendedor podría resolver).
 DO $$ BEGIN

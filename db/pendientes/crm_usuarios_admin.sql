@@ -48,6 +48,7 @@
 --   CREATE POLICY "usuarios_autorizados_delete" ON public.usuarios_autorizados FOR DELETE USING (public.is_authorized_user());
 
 BEGIN;
+SET LOCAL lock_timeout = '10s';  -- si una tabla está ocupada más de 10 s, se cancela sin cambiar nada (plan, §3)
 
 DO $$ BEGIN
   IF to_regclass('public.usuarios_autorizados') IS NULL OR to_regprocedure('public.is_authorized_user()') IS NULL THEN

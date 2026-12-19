@@ -23,6 +23,7 @@
 --         componente faltante, completa = false y los faltantes nombrados. Nunca va al cliente.
 -- ══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 BEGIN;
+SET LOCAL lock_timeout = '10s';  -- si una tabla está ocupada más de 10 s, se cancela sin cambiar nada (plan, §3)
 
 -- La clasificación "a pedido" del CRM (script stock_a_pedido): se repite el ADD COLUMN IF NOT EXISTS, como hacen los demás
 -- scripts que la usan, para no depender del orden. Ya corrida, no cambia nada.

@@ -33,6 +33,7 @@
 --     AND lower(COALESCE(categoria, '')) NOT IN ('iphone', 'android', 'mac', 'ipad')));
 
 BEGIN;
+SET LOCAL lock_timeout = '10s';  -- si una tabla está ocupada más de 10 s, se cancela sin cambiar nada (plan, §3)
 
 DO $$ BEGIN
   IF to_regclass('public.stock') IS NULL OR to_regclass('public.venta_items') IS NULL THEN

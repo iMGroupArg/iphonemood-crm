@@ -24,6 +24,7 @@
 -- Idempotente: se puede correr más de una vez. Termina con la verificación ✅ / ❌.
 
 BEGIN;
+SET LOCAL lock_timeout = '10s';  -- si una tabla está ocupada más de 10 s, se cancela sin cambiar nada (plan, §3)
 
 DO $$
 BEGIN

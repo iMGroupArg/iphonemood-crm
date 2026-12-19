@@ -29,14 +29,15 @@ patrones(categoria, tipo, re, i) AS (VALUES
   ('credencial', 'clave privada', '-----BEGIN [A-Z ]*PRIVATE KEY-----', false),
   ('credencial', 'direccion de base de datos con clave', 'postgres(ql)?://[^\s:''"/]+:[^\s@''"]+@', true),
   ('credencial', 'Bearer con un token escrito', 'bearer\s+[A-Za-z0-9._~+/=-]{16,}', true),
-  ('credencial', 'encabezado de autenticacion escrito', '''(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}''', true),
-  ('credencial', 'encabezado de autenticacion concatenado con un valor escrito', '''(?:bearer|basic)\s*''\s*\|\|[\s(]*(?:[Ee]?''|\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)', true),
-  -- Valores: alcanza con que EMPIECE un texto escrito despues del nombre sensible (no hace falta leerlo hasta el final, asi
-  -- ninguna forma de escribirlo lo esconde: comillas duplicadas, \' en un E'', saltos de linea, $ adentro, parentesis,
-  -- conversiones). '...' o E'...' con al menos 8 (o 6) caracteres; cualquier $etiqueta$ abre un texto y alcanza.
-  ('credencial', 'clave o secreto asignado', '(?:password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena|private_?key|client_?secret)(?![A-Za-z0-9_]*_(?:type|tipo|name|nombre|header|field|campo|label|kind)(?![A-Za-z0-9_]))[A-Za-z0-9_]*\s*(?::=|=>|=|:)[\s(]*(?:[Ee]?''(?:[^''\\]|''''|\\.){8}|\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)', true),
-  ('credencial', 'clave en una variable declarada', '(?:password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena|private_?key|client_?secret)(?![A-Za-z0-9_]*_(?:type|tipo|name|nombre|header|field|campo|label|kind)(?![A-Za-z0-9_]))[A-Za-z0-9_]*\s+[A-Za-z][A-Za-z0-9_ ()]*\s*(?::=|=|default)[\s(]*(?:[Ee]?''(?:[^''\\]|''''|\\.){8}|\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)', true),
-  ('credencial', 'clave en un JSON o en un encabezado', '[''"](?:x-)?(?:api[_-]?key|apikey|authorization|token|secret|password|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key)[''"]\s*[:,][\s(]*(?:[Ee]?''(?!(?:bearer|basic)\s*'')(?:[^''\\]|''''|\\.){6}|"(?!(?:bearer|basic)\s*")(?:[^"\\]|\\.){6}|\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)', true),
+  ('credencial', 'encabezado de autenticacion escrito', '''(?:bearer|basic)\s+(?:[A-Za-z0-9._~+/=-]|''\s*(?:\|\|\s*)?(?:[Ee]|[Uu]&)?''){6}', true),
+  ('credencial', 'encabezado de autenticacion concatenado con un valor escrito', '''(?:bearer|basic)\s*''\s*(?:::\s*[A-Za-z_][A-Za-z0-9_ ."]*)?\|\|[\s(]*(?:[Ee]|[Uu]&)?''', true),
+  -- Valores: se buscan en el texto tal cual y en el cuerpo de cada funcion leido con el lector de SQL (lex_res.n1), donde todo
+  -- texto ($etiqueta$, E'...', U&'...') quedo escrito como '...' con las comillas duplicadas. Alcanza con 8 (6 en JSON) caracteres
+  -- desde que empieza el texto, contando tambien la continuacion en otro texto pegado ('abc' 'def', 'abc' || 'def', con o sin
+  -- conversion ::tipo). Un nombre de metadato (v_token_tipo, v_token_estado...) con una sola palabra como valor no cuenta.
+  ('credencial', 'clave o secreto asignado', '(?:password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena|private_?key|client_?secret)(?![A-Za-z0-9_]*_(?:type|tipo|name|nombre|header|field|campo|label|kind|status|estado|expiration|expira|vencimiento)(?![A-Za-z0-9_])[^''\n]{0,60}''[A-Za-z][A-Za-z_-]{0,30}''(?!\s*(?:\|\||'')))[A-Za-z0-9_]*\s*(?::=|=>|=|:)[\s(]*(?:[Ee]|[Uu]&)?''(?:[^'']|''\s*(?:::\s*[A-Za-z_][A-Za-z0-9_ ."]*)?(?:\|\|\s*)?(?:[Ee]|[Uu]&)?''){8}', true),
+  ('credencial', 'clave en una variable declarada', '(?:password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena|private_?key|client_?secret)(?![A-Za-z0-9_]*_(?:type|tipo|name|nombre|header|field|campo|label|kind|status|estado|expiration|expira|vencimiento)(?![A-Za-z0-9_])[^''\n]{0,60}''[A-Za-z][A-Za-z_-]{0,30}''(?!\s*(?:\|\||'')))[A-Za-z0-9_]*\s+[A-Za-z][A-Za-z0-9_ ()]*\s*(?::=|=|default)[\s(]*(?:[Ee]|[Uu]&)?''(?:[^'']|''\s*(?:::\s*[A-Za-z_][A-Za-z0-9_ ."]*)?(?:\|\|\s*)?(?:[Ee]|[Uu]&)?''){8}', true),
+  ('credencial', 'clave en un JSON o en un encabezado', '''(?:x-)?(?:api[_-]?key|apikey|authorization|token|secret|password|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key)''(?:\s*::\s*[A-Za-z_][A-Za-z0-9_ ."]*)?\s*,[\s(]*(?:[Ee]|[Uu]&)?''(?!(?:bearer|basic)\s*'')(?:[^'']|''\s*(?:::\s*[A-Za-z_][A-Za-z0-9_ ."]*)?(?:\|\|\s*)?(?:[Ee]|[Uu]&)?''){6}|"(?:x-)?(?:api[_-]?key|apikey|authorization|token|secret|password|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key)"\s*:\s*"(?!(?:bearer|basic)\s*")(?:[^"\\]|\\(?:[^\\]|\\)){6}', true),
   ('credencial', 'clave en una cadena de conexion', '(host|dbname|user)\s*=\s*[^\s'']+[^'']*(?<![A-Za-z0-9_])password\s*=\s*[^\s''&;]{4,}|(?<![A-Za-z0-9_])password\s*=\s*[^\s''&;]{4,}[^'']*\s(host|dbname|user)\s*=', true),
   ('credencial', 'clave en una direccion web', '[?&](token|key|apikey|api_key|secret|password|access_token|refresh_token|id_token|client_secret|private_key|sig|signature|auth|code)=[^&''"\s]{6,}', true),
   ('credencial', 'posible clave en la ruta de una direccion web', 'https?://[^\s''"/]+(/[^\s''"/?#]*)*/(?=[A-Za-z0-9_]*[0-9])(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]{10,}(?![A-Za-z0-9_-])', true),
@@ -50,7 +51,7 @@ patrones(categoria, tipo, re, i) AS (VALUES
   -- Llamadas: a proposito MAS amplio que una llamada (cualquier mencion, tambien en comentarios o textos): ante la duda se
   -- considera que llama y su disparador no viaja. La herramienta distingue despues las llamadas de verdad (quedan inertes) de
   -- las menciones dudosas (frena para revisarlas).
-  ('llamada', 'llama a internet o a tareas programadas', '(?<![A-Za-z0-9_$.@-])"?net"?\s*\.|(?<![A-Za-z0-9_$])"?http_(?:get|post|put|patch|delete|head|request|set_curlopt|reset_curlopt|list_curlopt)(?![A-Za-z0-9_$])|(?<![A-Za-z0-9_$])"?http"?\s*(?:\(|/\*|--)|"?extensions"?\s*\.\s*"?http|(?<![A-Za-z0-9_$])dblink[a-z_]*(?![A-Za-z0-9_$])|(?<![A-Za-z0-9_$.@-])"?cron"?\s*\.|(?<![A-Za-z0-9_$.])"?(?:schedule|unschedule|schedule_in_database|alter_job)"?\s*(?:\(|/\*|--)|"?supabase_functions"?\s*\.|(?<![A-Za-z0-9_$])pg_background[a-z_]*(?![A-Za-z0-9_$])', true)
+  ('llamada', 'llama a internet o a tareas programadas', '(?<![A-Za-z0-9_$])"?net"?\s*\.|(?<![A-Za-z0-9_$])"?http_(?:get|post|put|patch|delete|head|request|set_curlopt|reset_curlopt|list_curlopt)(?![A-Za-z0-9_$])|(?<![A-Za-z0-9_$])"?http"?\s*(?:\(|/\*|--)|"?extensions"?\s*\.\s*"?http|(?<![A-Za-z0-9_$])dblink[a-z_]*(?![A-Za-z0-9_$])|(?<![A-Za-z0-9_$])"?cron"?\s*\.|(?<![A-Za-z0-9_$.])"?(?:schedule|unschedule|schedule_in_database|alter_job)"?\s*(?:\(|/\*|--)|"?supabase_functions"?\s*\.|(?<![A-Za-z0-9_$])pg_background[a-z_]*(?![A-Za-z0-9_$])', true)
 -- PATRONES-FIN
 ),
 pub AS (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname OPERATOR(pg_catalog.=) 'public'),
@@ -99,40 +100,131 @@ columnas AS (
     LEFT JOIN identidad i ON i.tabla OPERATOR(pg_catalog.=) a.attrelid AND i.col OPERATOR(pg_catalog.=) a.attnum
    WHERE a.attrelid OPERATOR(pg_catalog.=) ANY (SELECT r.oid FROM rel r WHERE r.relkind OPERATOR(pg_catalog.=) 'r') AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped
 ),
--- El CUERPO de cada funcion propia (prosrc: sin su encabezado), tal cual y sin comentarios, en cuatro versiones: tal cual, sin
--- los de linea, sin los de bloque (tambien anidados, de adentro hacia afuera) y sin ninguno. Una mencion en cualquiera alcanza.
-funcs_sin(oid, t, n) AS (
-  SELECT f.oid, f.cuerpo, 0 FROM funcs f WHERE f.cuerpo OPERATOR(pg_catalog.~) '/\*'
-  UNION ALL
-  SELECT s.oid, pg_catalog.regexp_replace(s.t, '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/', ' ', 'g'), s.n OPERATOR(pg_catalog.+) 1
-    FROM funcs_sin s WHERE s.n OPERATOR(pg_catalog.<) 200 AND s.t OPERATOR(pg_catalog.~) '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/'
+-- Lector de SQL (Codex v6 H1) para el CUERPO de cada funcion propia: es el unico texto que PostgreSQL guarda tal cual lo
+-- escribio alguien (con comentarios, $etiqueta$, E'...', U&'...'). Vistas, indices, restricciones, disparadores, politicas y
+-- valores por defecto los vuelve a escribir PostgreSQL (sin comentarios, con los textos entre '...').
+-- El cuerpo se corta antes de cada caracter especial (' " $ - / * \ y los saltos de linea): cada pieza empieza con uno y el
+-- resto de la pieza no tiene ninguno. Despues se recorren las piezas en orden con un automata (el mismo de normalizarSql en
+-- armar.mjs, y una prueba compara los dos): codigo (c), texto '...' (s), texto E'...' (e), nombre "..." (i), texto $etiqueta$
+-- (d), comentario de linea (l) y comentario de bloque (b, con profundidad). "salta": el primer caracter de la pieza ya se uso.
+-- Salen dos versiones: n1, sin comentarios y con cada texto escrito como '...' (comillas duplicadas, tambien los $etiqueta$);
+-- y n2, solo el codigo: textos tapados ('~') y los nombres entre comillas sin comillas, con todo lo que no sea letra, numero,
+-- _ o $ cambiado por ~ (asi "net"."http_post"( se lee net.http_post( pero un alias "net.http_post(" no).
+-- Todo con la intercalacion "C" (la de prosrc): se compara caracter por caracter, igual en cualquier servidor.
+-- Rendimiento: las piezas de cada funcion van en listas de a 50 (posicion 1: la pieza anterior; 2 a 51: las 50 piezas; 52: la
+-- siguiente). Cada paso lleva su lista y lee su pieza por posicion; solo al empezar una lista nueva (cada 50 piezas) la busca.
+-- Asi todo el recorrido es lineal (una busqueda por paso en todas las piezas lo hacia cuadratico).
+lex_piezas AS MATERIALIZED (
+  SELECT f.oid, p.n, p.t
+    FROM funcs f CROSS JOIN LATERAL pg_catalog.regexp_split_to_table(f.cuerpo COLLATE pg_catalog."C", '(?=[-''"$/*\\\r\n])') WITH ORDINALITY AS p(t, n)
 ),
-funcs_variantes(oid, t) AS (
-  SELECT f.oid, f.cuerpo FROM funcs f
-  UNION ALL
-  SELECT f.oid, pg_catalog.regexp_replace(f.cuerpo, '--[^\n]*', ' ', 'g') FROM funcs f WHERE f.cuerpo OPERATOR(pg_catalog.~) '--'
-  UNION ALL
-  SELECT s.oid, s.t FROM funcs_sin s WHERE s.n OPERATOR(pg_catalog.>) 0 AND NOT (s.t OPERATOR(pg_catalog.~) '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/')
-  UNION ALL
-  SELECT s.oid, pg_catalog.regexp_replace(s.t, '--[^\n]*', ' ', 'g') FROM funcs_sin s WHERE s.n OPERATOR(pg_catalog.>) 0 AND NOT (s.t OPERATOR(pg_catalog.~) '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/')
-  UNION ALL
-  -- Comentarios demasiado anidados para sacarlos: se considera que llama.
-  SELECT s.oid, 'net.' FROM funcs_sin s WHERE s.n OPERATOR(pg_catalog.=) 200 AND s.t OPERATOR(pg_catalog.~) '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/'
+lex_bloques AS MATERIALIZED (
+  SELECT u.oid, u.b, pg_catalog.array_agg(u.t ORDER BY u.k) AS a
+    FROM (SELECT p.oid, ((p.n OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog./) 50) AS b, ((p.n OPERATOR(pg_catalog.-) (((p.n OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog./) 50) OPERATOR(pg_catalog.*) 50)) OPERATOR(pg_catalog.+) 1) AS k, p.t FROM lex_piezas p
+          UNION ALL
+          SELECT p.oid, (p.n OPERATOR(pg_catalog./) 50), 1, p.t FROM lex_piezas p WHERE (p.n OPERATOR(pg_catalog.%) 50) OPERATOR(pg_catalog.=) 0
+          UNION ALL
+          SELECT p.oid, ((p.n OPERATOR(pg_catalog.-) 51) OPERATOR(pg_catalog./) 50), 52, p.t FROM lex_piezas p WHERE p.n OPERATOR(pg_catalog.>) 50 AND ((p.n OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.%) 50) OPERATOR(pg_catalog.=) 0
+          UNION ALL
+          SELECT f.oid, 0, 1, NULL::pg_catalog.text COLLATE pg_catalog."C" FROM funcs f) u
+   GROUP BY u.oid, u.b
 ),
--- Funciones propias que mencionan una llamada a internet en su cuerpo (codigo, comentarios o textos).
+lex(oid, n, e, tag, prof, salta, blq, o1, o2) AS (
+  SELECT f.oid, 0::pg_catalog.int8, 'c'::pg_catalog.text, ''::pg_catalog.text COLLATE pg_catalog."C", 0, false, NULL::pg_catalog.text[] COLLATE pg_catalog."C",
+         ''::pg_catalog.text COLLATE pg_catalog."C", ''::pg_catalog.text COLLATE pg_catalog."C" FROM funcs f
+  UNION ALL
+  SELECT l.oid, p.n,
+         CASE WHEN k.k OPERATOR(pg_catalog.=) ANY (ARRAY['abre_s', 'abre_e', 'abre_i', 'abre_d', 'abre_l', 'abre_b']) THEN pg_catalog.substr(k.k, 6, 1)
+              WHEN k.k OPERATOR(pg_catalog.=) ANY (ARRAY['cierra', 'cierra_d', 'fin_l']) THEN 'c'
+              WHEN k.k OPERATOR(pg_catalog.=) 'menos_b' AND l.prof OPERATOR(pg_catalog.=) 1 THEN 'c'
+              ELSE l.e END,
+         CASE WHEN k.k OPERATOR(pg_catalog.=) 'abre_d' THEN p.r WHEN k.k OPERATOR(pg_catalog.=) 'cierra_d' THEN '' ELSE l.tag END,
+         CASE WHEN k.k OPERATOR(pg_catalog.=) 'abre_b' THEN 1 WHEN k.k OPERATOR(pg_catalog.=) 'mas_b' THEN l.prof OPERATOR(pg_catalog.+) 1 WHEN k.k OPERATOR(pg_catalog.=) 'menos_b' THEN l.prof OPERATOR(pg_catalog.-) 1 ELSE l.prof END,
+         k.k OPERATOR(pg_catalog.=) ANY (ARRAY['abre_d', 'abre_l', 'abre_b', 'esc', 'doble', 'cierra_d', 'mas_b', 'menos_b']),
+         y.a,
+         CASE WHEN k.k OPERATOR(pg_catalog.=) 'resto' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) ANY (ARRAY['c', 's', 'e', 'i', 'd']) THEN p.r ELSE '' END
+           WHEN k.k OPERATOR(pg_catalog.=) 'codigo' THEN p.t
+           WHEN k.k OPERATOR(pg_catalog.=) 'abre_s' THEN '''' OPERATOR(pg_catalog.||) p.r WHEN k.k OPERATOR(pg_catalog.=) 'abre_e' THEN '''' OPERATOR(pg_catalog.||) p.r WHEN k.k OPERATOR(pg_catalog.=) 'abre_i' THEN '"' OPERATOR(pg_catalog.||) p.r
+           WHEN k.k OPERATOR(pg_catalog.=) 'abre_d' THEN '''' WHEN k.k OPERATOR(pg_catalog.=) 'abre_l' THEN '' WHEN k.k OPERATOR(pg_catalog.=) 'abre_b' THEN ' '
+           WHEN k.k OPERATOR(pg_catalog.=) 'esc' THEN '\' OPERATOR(pg_catalog.||) CASE WHEN p.sig OPERATOR(pg_catalog.=) '''' THEN '''''' ELSE coalesce(p.sig, '') END
+           WHEN k.k OPERATOR(pg_catalog.=) 'contenido' THEN CASE WHEN p.c OPERATOR(pg_catalog.=) '''' THEN '''''' OPERATOR(pg_catalog.||) p.r ELSE p.t END
+           WHEN k.k OPERATOR(pg_catalog.=) 'doble' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) 'i' THEN '""' ELSE '''''' END
+           WHEN k.k OPERATOR(pg_catalog.=) 'cierra' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) 'i' THEN '"' ELSE '''' END OPERATOR(pg_catalog.||) p.r
+           WHEN k.k OPERATOR(pg_catalog.=) 'cierra_d' THEN ''''
+           WHEN k.k OPERATOR(pg_catalog.=) 'fin_l' THEN p.t
+           WHEN k.k OPERATOR(pg_catalog.=) 'menos_b' THEN CASE WHEN l.prof OPERATOR(pg_catalog.=) 1 THEN ' ' ELSE '' END
+           ELSE '' END,
+         CASE WHEN k.k OPERATOR(pg_catalog.=) 'resto' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) 'c' THEN p.r WHEN l.e OPERATOR(pg_catalog.=) 'i' THEN pg_catalog.regexp_replace(p.r, '[^A-Za-z0-9_$\u0080-\U0010FFFF]', '~', 'g') ELSE '' END
+           WHEN k.k OPERATOR(pg_catalog.=) 'codigo' THEN p.t
+           WHEN k.k OPERATOR(pg_catalog.=) 'abre_s' THEN '''~' WHEN k.k OPERATOR(pg_catalog.=) 'abre_e' THEN '''~' WHEN k.k OPERATOR(pg_catalog.=) 'abre_d' THEN '''~'
+           WHEN k.k OPERATOR(pg_catalog.=) 'abre_i' THEN pg_catalog.regexp_replace(p.r, '[^A-Za-z0-9_$\u0080-\U0010FFFF]', '~', 'g')
+           WHEN k.k OPERATOR(pg_catalog.=) 'abre_b' THEN ' '
+           WHEN k.k OPERATOR(pg_catalog.=) 'contenido' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) 'i' THEN pg_catalog.regexp_replace(p.t, '[^A-Za-z0-9_$\u0080-\U0010FFFF]', '~', 'g') ELSE '' END
+           WHEN k.k OPERATOR(pg_catalog.=) 'doble' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) 'i' THEN '~' ELSE '' END
+           WHEN k.k OPERATOR(pg_catalog.=) 'cierra' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) 'i' THEN p.r ELSE '''' OPERATOR(pg_catalog.||) p.r END
+           WHEN k.k OPERATOR(pg_catalog.=) 'cierra_d' THEN ''''
+           WHEN k.k OPERATOR(pg_catalog.=) 'fin_l' THEN p.t
+           WHEN k.k OPERATOR(pg_catalog.=) 'menos_b' THEN CASE WHEN l.prof OPERATOR(pg_catalog.=) 1 THEN ' ' ELSE '' END
+           ELSE '' END
+    FROM lex l
+    CROSS JOIN LATERAL (SELECT CASE WHEN (l.n OPERATOR(pg_catalog.%) 50) OPERATOR(pg_catalog.=) 0 THEN (SELECT x.a FROM lex_bloques x WHERE x.oid OPERATOR(pg_catalog.=) l.oid AND x.b OPERATOR(pg_catalog.=) (l.n OPERATOR(pg_catalog./) 50)) ELSE l.blq END AS a OFFSET 0) y
+    CROSS JOIN LATERAL (SELECT l.n OPERATOR(pg_catalog.+) 1 AS n, q.t, pg_catalog.substr(q.t, 1, 1) AS c, pg_catalog.substr(q.t, 2) AS r, pg_catalog.length(q.t) AS largo,
+                               q.ant, pg_catalog.substr(q.sig, 1, 1) AS sig
+                          FROM (SELECT y.a[(l.n OPERATOR(pg_catalog.%) 50) OPERATOR(pg_catalog.+) 2] AS t, y.a[(l.n OPERATOR(pg_catalog.%) 50) OPERATOR(pg_catalog.+) 1] AS ant, y.a[(l.n OPERATOR(pg_catalog.%) 50) OPERATOR(pg_catalog.+) 3] AS sig OFFSET 0) q
+                         WHERE q.t IS NOT NULL) p
+    CROSS JOIN LATERAL (SELECT CASE WHEN l.salta THEN 'resto'
+      WHEN l.e OPERATOR(pg_catalog.=) 'c' THEN CASE WHEN p.c OPERATOR(pg_catalog.=) '''' AND coalesce(p.ant, '') OPERATOR(pg_catalog.~) '(^|[^A-Za-z0-9_$\u0080-\U0010FFFF])[Ee]$' THEN 'abre_e'
+        WHEN p.c OPERATOR(pg_catalog.=) '''' THEN 'abre_s'
+        WHEN p.c OPERATOR(pg_catalog.=) '"' THEN 'abre_i'
+        WHEN p.c OPERATOR(pg_catalog.=) '$' AND p.sig OPERATOR(pg_catalog.=) '$' AND p.t OPERATOR(pg_catalog.~) '^\$([A-Za-z_\u0080-\U0010FFFF][A-Za-z0-9_\u0080-\U0010FFFF]*)?$'
+             AND coalesce(p.ant, '') OPERATOR(pg_catalog.!~) '[A-Za-z0-9_$\u0080-\U0010FFFF]$' THEN 'abre_d'
+        WHEN p.t OPERATOR(pg_catalog.=) '-' AND p.sig OPERATOR(pg_catalog.=) '-' THEN 'abre_l'
+        WHEN p.t OPERATOR(pg_catalog.=) '/' AND p.sig OPERATOR(pg_catalog.=) '*' THEN 'abre_b'
+        ELSE 'codigo' END
+      WHEN l.e OPERATOR(pg_catalog.=) ANY (ARRAY['s', 'e', 'i']) THEN CASE WHEN l.e OPERATOR(pg_catalog.=) 'e' AND p.c OPERATOR(pg_catalog.=) '\' THEN CASE WHEN p.largo OPERATOR(pg_catalog.=) 1 THEN 'esc' ELSE 'contenido' END
+        WHEN p.c OPERATOR(pg_catalog.=) CASE WHEN l.e OPERATOR(pg_catalog.=) 'i' THEN '"' ELSE '''' END THEN CASE WHEN p.largo OPERATOR(pg_catalog.=) 1 AND p.sig OPERATOR(pg_catalog.=) p.c THEN 'doble' ELSE 'cierra' END
+        ELSE 'contenido' END
+      WHEN l.e OPERATOR(pg_catalog.=) 'd' THEN CASE WHEN p.c OPERATOR(pg_catalog.=) '$' AND p.sig OPERATOR(pg_catalog.=) '$' AND p.t OPERATOR(pg_catalog.=) ('$' OPERATOR(pg_catalog.||) l.tag) THEN 'cierra_d' ELSE 'contenido' END
+      WHEN l.e OPERATOR(pg_catalog.=) 'l' THEN CASE WHEN p.c OPERATOR(pg_catalog.=) ANY (ARRAY[E'\n', E'\r']) THEN 'fin_l' ELSE 'nada' END
+      ELSE CASE WHEN p.t OPERATOR(pg_catalog.=) '/' AND p.sig OPERATOR(pg_catalog.=) '*' THEN 'mas_b' WHEN p.t OPERATOR(pg_catalog.=) '*' AND p.sig OPERATOR(pg_catalog.=) '/' THEN 'menos_b' ELSE 'nada' END
+    END AS k) k
+),
+lex_res AS (
+  SELECT l.oid, pg_catalog.string_agg(l.o1, '' ORDER BY l.n) AS n1, pg_catalog.string_agg(l.o2, '' ORDER BY l.n) AS n2,
+         (pg_catalog.array_agg(l.e ORDER BY l.n DESC))[1] OPERATOR(pg_catalog.=) ANY (ARRAY['c', 'l']) AND NOT (pg_catalog.array_agg(l.salta ORDER BY l.n DESC))[1] AS ok
+    FROM lex l GROUP BY l.oid
+),
+-- Funciones propias que mencionan una llamada a internet en su cuerpo: tal cual (tambien en comentarios y textos), sin
+-- comentarios (n1) y solo el codigo (n2). Un cuerpo que no se puede leer entero se considera que llama (y ademas se rechaza).
 llaman_directa(oid) AS (
-  SELECT DISTINCT v.oid FROM funcs_variantes v JOIN patrones pt ON pt.categoria OPERATOR(pg_catalog.=) 'llamada' AND v.t OPERATOR(pg_catalog.~*) pt.re
+  SELECT DISTINCT v.oid
+    FROM (SELECT f.oid, f.cuerpo AS t FROM funcs f
+          UNION ALL SELECT x.oid, x.n1 FROM lex_res x
+          UNION ALL SELECT x.oid, x.n2 FROM lex_res x
+          UNION ALL SELECT x.oid, 'net.' FROM lex_res x WHERE NOT x.ok) v
+    JOIN patrones pt ON pt.categoria OPERATOR(pg_catalog.=) 'llamada' AND v.t OPERATOR(pg_catalog.~*) pt.re
 ),
--- Y las que NOMBRAN en su cuerpo a una de esas, a cualquier profundidad. Es por mencion: ante la duda se considera que llama
--- (solo hace que se excluyan mas disparadores; la herramienta confirma despues cada exclusion o frena para revisarla).
+-- Y, a cualquier profundidad, las que NOMBRAN en su cuerpo a una de esas (por mencion: ante la duda se considera que llama), o
+-- dependen de una de esas en el catalogo (por ejemplo, en el valor por defecto de un argumento), tambien a traves de un operador
+-- (Codex v6 H4). Solo hace que se excluyan mas disparadores; la herramienta confirma despues cada exclusion o frena.
 llaman(oid) AS (
   SELECT d.oid FROM llaman_directa d
   UNION
-  SELECT f.oid FROM llaman l JOIN funcs g ON g.oid OPERATOR(pg_catalog.=) l.oid
-    CROSS JOIN LATERAL (SELECT '(^|[^A-Za-z0-9_$])' OPERATOR(pg_catalog.||) pg_catalog.regexp_replace(g.proname, '([^A-Za-z0-9_])', '\\\1', 'g') OPERATOR(pg_catalog.||) '([^A-Za-z0-9_$]|$)' AS re) q
-    JOIN funcs f ON f.cuerpo OPERATOR(pg_catalog.~*) q.re
+  SELECT x.oid FROM llaman l CROSS JOIN LATERAL (
+      SELECT f.oid FROM funcs g
+        CROSS JOIN LATERAL (SELECT '(^|[^A-Za-z0-9_$])' OPERATOR(pg_catalog.||) pg_catalog.regexp_replace(g.proname, '([^A-Za-z0-9_])', '\\\1', 'g') OPERATOR(pg_catalog.||) '([^A-Za-z0-9_$]|$)' AS re) q
+        JOIN funcs f ON f.cuerpo OPERATOR(pg_catalog.~*) q.re
+       WHERE g.oid OPERATOR(pg_catalog.=) l.oid
+      UNION
+      SELECT d.objid FROM pg_catalog.pg_depend d
+       WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.refobjid OPERATOR(pg_catalog.=) l.oid
+         AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT f.oid FROM funcs f)
+      UNION
+      SELECT d.objid FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_depend d ON d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_operator'::pg_catalog.regclass AND d.refobjid OPERATOR(pg_catalog.=) o.oid
+       WHERE o.oprcode::pg_catalog.oid OPERATOR(pg_catalog.=) l.oid AND d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT f.oid FROM funcs f)) x
 ),
--- Las funciones de cada disparador: la que ejecuta y las de su condicion WHEN (por sus dependencias en pg_depend).
+-- Las funciones de cada disparador: la que ejecuta y las de su condicion WHEN (por sus dependencias en pg_depend: funciones, y
+-- las que implementan los operadores que usa).
 trig_funcs AS (
   SELECT tg.oid AS tg, x.fn, x.principal, f.oid::pg_catalog.regprocedure::pg_catalog.text AS nombre,
          (n.nspname OPERATOR(pg_catalog.=) ANY (ARRAY['supabase_functions', 'net'])
@@ -149,7 +241,11 @@ trig_funcs AS (
                         UNION
                         SELECT d.refobjid, false FROM pg_catalog.pg_depend d
                          WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_trigger'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) tg.oid
-                           AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.refobjid OPERATOR(pg_catalog.<>) tg.tgfoid) x
+                           AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.refobjid OPERATOR(pg_catalog.<>) tg.tgfoid
+                        UNION
+                        SELECT o.oprcode::pg_catalog.oid, false FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_operator o ON o.oid OPERATOR(pg_catalog.=) d.refobjid
+                         WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_trigger'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) tg.oid
+                           AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_operator'::pg_catalog.regclass) x
     JOIN pg_catalog.pg_proc f ON f.oid OPERATOR(pg_catalog.=) x.fn
     JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) f.pronamespace
    WHERE NOT tg.tgisinternal
@@ -160,7 +256,7 @@ disparadores AS (
          EXISTS (SELECT 1 FROM trig_funcs x WHERE x.tg OPERATOR(pg_catalog.=) tg.oid AND x.otro) AS otro_esquema,
          -- Por que se excluye (para que la herramienta lo confirme): la funcion que lo causa y como.
          (SELECT x.nombre FROM trig_funcs x WHERE x.tg OPERATOR(pg_catalog.=) tg.oid AND (x.externa OR x.llama) ORDER BY x.principal DESC, x.externa DESC, x.nombre LIMIT 1) AS causa_funcion,
-         (SELECT CASE WHEN x.externa THEN 'externa' WHEN NOT x.principal THEN 'condicion' WHEN x.directa THEN 'llama' ELSE 'cadena' END
+         (SELECT CASE WHEN NOT x.principal THEN 'condicion' WHEN x.externa THEN 'externa' WHEN x.directa THEN 'llama' ELSE 'cadena' END
             FROM trig_funcs x WHERE x.tg OPERATOR(pg_catalog.=) tg.oid AND (x.externa OR x.llama) ORDER BY x.principal DESC, x.externa DESC, x.nombre LIMIT 1) AS causa_por
     FROM pg_catalog.pg_trigger tg
     JOIN rel r ON r.oid OPERATOR(pg_catalog.=) tg.tgrelid
@@ -416,24 +512,13 @@ textos_crudos AS (
   SELECT 'politica', p.tabla OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) p.nombre,
          p.nombre OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) pg_catalog.array_to_string(p.roles, ' ') OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) coalesce(p.usando, '') OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) coalesce(p.chequeo, '') FROM politicas p
 ),
--- Los mismos textos SIN comentarios, tambien anidados (se sacan de adentro hacia afuera, de a un nivel por vuelta), para que un
--- comentario en el medio no esconda una clave. Se revisan los dos: el texto tal cual y el sin comentarios.
-sin_coment(clase, nombre, t, n) AS (
-  SELECT x.clase, x.nombre, x.t, 0 FROM textos_crudos x WHERE x.t OPERATOR(pg_catalog.~) '/\*'
-  UNION ALL
-  SELECT s.clase, s.nombre, pg_catalog.regexp_replace(s.t, '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/', ' ', 'g'), s.n OPERATOR(pg_catalog.+) 1
-    FROM sin_coment s WHERE s.n OPERATOR(pg_catalog.<) 200 AND s.t OPERATOR(pg_catalog.~) '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/'
-),
--- Cuatro versiones de cada texto: tal cual, sin los comentarios de linea, sin los de bloque y sin ninguno (un "--" o un "/*"
--- dentro de un texto puede hacer que sacar comentarios se coma codigo: por eso se revisan todas).
+-- Los textos que se revisan: tal cual, y el cuerpo de cada funcion leido con el lector de SQL (lex_res.n1: sin comentarios y
+-- con cada texto escrito como '...'), para que ni un comentario ni una forma rara de escribir un texto escondan una clave.
 textos AS (
   SELECT x.clase, x.nombre, x.t FROM textos_crudos x
   UNION ALL
-  SELECT x.clase, x.nombre, pg_catalog.regexp_replace(x.t, '--[^\n]*', ' ', 'g') FROM textos_crudos x WHERE x.t OPERATOR(pg_catalog.~) '--'
-  UNION ALL
-  SELECT s.clase, s.nombre, s.t FROM sin_coment s WHERE s.n OPERATOR(pg_catalog.>) 0 AND NOT (s.t OPERATOR(pg_catalog.~) '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/')
-  UNION ALL
-  SELECT s.clase, s.nombre, pg_catalog.regexp_replace(s.t, '--[^\n]*', ' ', 'g') FROM sin_coment s WHERE s.n OPERATOR(pg_catalog.>) 0 AND NOT (s.t OPERATOR(pg_catalog.~) '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/')
+  SELECT CASE WHEN f.prokind OPERATOR(pg_catalog.=) 'p' THEN 'procedimiento' ELSE 'funcion' END, f.oid::pg_catalog.regprocedure::pg_catalog.text, x.n1
+    FROM lex_res x JOIN funcs f ON f.oid OPERATOR(pg_catalog.=) x.oid
 ),
 config AS (
   SELECT CASE WHEN f.prokind OPERATOR(pg_catalog.=) 'p' THEN 'procedimiento' ELSE 'funcion' END AS clase, f.oid::pg_catalog.regprocedure::pg_catalog.text AS nombre,
@@ -444,9 +529,10 @@ sospechas_obj AS (
   SELECT DISTINCT x.clase, x.nombre, pt.tipo AS que
     FROM textos x JOIN patrones pt ON pt.categoria OPERATOR(pg_catalog.=) ANY (ARRAY['credencial', 'personal']) AND CASE WHEN pt.i THEN x.t OPERATOR(pg_catalog.~*) pt.re ELSE x.t OPERATOR(pg_catalog.~) pt.re END
   UNION
-  -- Si los comentarios estan demasiado anidados para sacarlos todos, no se pudo revisar: no se entrega.
-  SELECT s.clase, s.nombre, 'comentarios demasiado anidados para revisarlos' FROM sin_coment s
-   WHERE s.n OPERATOR(pg_catalog.=) 200 AND s.t OPERATOR(pg_catalog.~) '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/'
+  -- Un cuerpo de funcion que el lector no puede leer entero (comillas o comentarios sin cerrar) no se pudo revisar: no se entrega.
+  SELECT CASE WHEN f.prokind OPERATOR(pg_catalog.=) 'p' THEN 'procedimiento' ELSE 'funcion' END, f.oid::pg_catalog.regprocedure::pg_catalog.text,
+         'definicion que no se pudo leer entera (comillas o comentarios sin cerrar)'
+    FROM lex_res x JOIN funcs f ON f.oid OPERATOR(pg_catalog.=) x.oid WHERE NOT x.ok
   UNION
   SELECT c.clase, c.nombre,
          CASE WHEN c.param OPERATOR(pg_catalog.=) ANY (ARRAY['search_path', 'statement_timeout', 'lock_timeout', 'work_mem']) THEN 'configuracion propia de la funcion (' OPERATOR(pg_catalog.||) c.param OPERATOR(pg_catalog.||) ' con un valor raro)'

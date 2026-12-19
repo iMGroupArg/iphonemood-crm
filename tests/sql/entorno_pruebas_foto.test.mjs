@@ -20,7 +20,7 @@ import { SQL } from './lib/base_meli.mjs';
 import {
   sentencias, leerCsv, unirPartes, fotoDeCsv, validarFoto, revisarFoto, compararFotos, consultaFoto, patronesFoto, sanear, otrosDuenos,
   sinClavesRepetidas, nivelSuperior, rolesNoContemplados, errorCorto, funcionesQueLlaman, clasificarLlamadas, conValoresPorDefecto, sinComentariosSql, esArchivoDeFoto,
-  FORMATO_FOTO, EXT_PROHIBIDAS, EXT_PERMITIDAS, leerSql, exclusionesSinConfirmar, disparadoresConLlamadas, rolesConPermisosNoCopiados, revisarInertes,
+  FORMATO_FOTO, EXT_PROHIBIDAS, EXT_PERMITIDAS, normalizarSql, llamaAFirma, cuerpoDe, exclusionesSinConfirmar, disparadoresConLlamadas, rolesConPermisosNoCopiados, revisarInertes,
   revisarFinalInertes, FORMAS_LLAMADA, nombreBase,
 } from '../../db/entorno-pruebas/armar.mjs';
 
@@ -59,13 +59,17 @@ const SQL_FOTO = consultaFoto();
   const sinEsquema = /(?<![.\w"])(pg_[a-z_]+)\b(?!\s*\()/g, tablasSin = [...sinTextos.matchAll(sinEsquema)].map((x) => x[1]).filter((x) => !/^pg_catalog$/.test(x));
   check('La consulta nombra todas las tablas del catálogo con pg_catalog. (Codex H5)', tablasSin.length === 0, [...new Set(tablasSin)].join(','));
   const llamadas = [...sinTextos.matchAll(/(?<![.\w"])([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map((x) => x[1].toLowerCase())
-    .filter((x) => !['coalesce', 'exists', 'in', 'as', 'values', 'over', 'filter', 'any', 'all', 'and', 'or', 'not', 'on', 'array', 'recursive', 'from', 'where', 'then', 'else', 'when', 'case', 'select', 'join', 'lateral', 'union', 'by', 'operator'].includes(x))
-    .filter((x) => !/^(patrones|pub|yo|rel|funcs|identidad|columnas|funcs_sin|funcs_variantes|llaman_directa|llaman|trig_funcs|disparadores|objetos|perm_o|perm_todos|perm_filas|acl_esquema|acl_tipos|predeterminados|rls_tablas|politicas|contemplados|foto|textos_crudos|sin_coment|textos|config|sospechas_obj|hojas|sospechas|rechazo|k|n|cfg|h)$/.test(x));
+    .filter((x) => !['coalesce', 'exists', 'in', 'as', 'values', 'over', 'filter', 'any', 'all', 'and', 'or', 'not', 'on', 'array', 'recursive', 'from', 'where', 'then', 'else', 'when', 'case', 'select', 'join', 'lateral', 'union', 'by', 'operator', 'materialized'].includes(x))
+    .filter((x) => !/^(patrones|pub|yo|rel|funcs|identidad|columnas|lex_piezas|lex_bloques|lex|lex_res|llaman_directa|llaman|trig_funcs|disparadores|objetos|perm_o|perm_todos|perm_filas|acl_esquema|acl_tipos|predeterminados|rls_tablas|politicas|contemplados|foto|textos_crudos|textos|config|sospechas_obj|hojas|sospechas|rechazo|k|n|cfg|h|p)$/.test(x));
   check('La consulta llama a todas las funciones con pg_catalog. (Codex H5)', llamadas.length === 0, [...new Set(llamadas)].join(','));
   // Codex v3 H3: un operador sin esquema se resuelve por el search_path (un operador de public con la firma exacta ganaría).
   const sinOps = sinTextos.replace(/OPERATOR\(pg_catalog\.[+\-*/<>=~!@#%^&|]+\)/g, ' ').replace(/\(\*\)/g, ' ');
   const opSueltos = [...sinOps.matchAll(/[+\-*/<>=~!@#%^&|]+/g)].map((x) => x[0]);
   check('La consulta escribe cada operador como OPERATOR(pg_catalog.x) (Codex v3 H3)', opSueltos.length === 0, [...new Set(opSueltos)].join(' '));
+  // Todos los OPERATOR(...) tienen la misma precedencia (de izquierda a derecha): a = b + 1 se leería (a = b) + 1. Una comparación
+  // seguida de otro operador, sin paréntesis, palabra clave ni coma en el medio, está mal escrita.
+  const encadenados = [...sinTextos.matchAll(/OPERATOR\(pg_catalog\.(?:=|<>|<|>|<=|>=|~\*?|!~\*?)\)((?:(?!\b(?:AND|OR|THEN|ELSE|END|WHEN|ON|WHERE|AS|NOT)\b)[^,();])*)OPERATOR\(/g)].map((m) => m[0]);
+  check('La consulta no encadena una comparación con otro operador sin paréntesis (todos los OPERATOR(...) tienen la misma precedencia)', encadenados.length === 0, encadenados.slice(0, 3).join(' · '));
   const implicitos = /\bIN\s*\(|\b(BETWEEN|LIKE|ILIKE|SIMILAR|NULLIF|OVERLAPS)\b|\bIS\s+(NOT\s+)?DISTINCT\b|\bUSING\s*\(|\bCASE\s+(?!WHEN\b)/i.exec(sinOps);
   check('La consulta no usa construcciones que buscan un operador por su cuenta (IN, BETWEEN, LIKE, CASE x WHEN, NULLIF, IS DISTINCT, JOIN USING) (Codex v3 H3)', !implicitos, implicitos && implicitos[0]);
 }
@@ -118,10 +122,19 @@ const SQL_FOTO = consultaFoto();
     check('Llamadas: una función propia llamada http_get se conserva y quien la llama es "dudosa"; un literal con una llamada, http_header y supabase_functions sin llamar son "dudosas"; "net"."http_post"( queda inerte (Codex v5 H6)',
       c6.inertes.map((o) => o.nombre).join(',') === 'citada()' && c6.dudosas.map((o) => o.nombre).sort().join(',') === 'con_sf(),devuelve_ejemplo(),usa_header(),usa_mi_http()',
       JSON.stringify([c6.inertes.map((o) => o.nombre), c6.dudosas.map((o) => o.nombre)]));
-    check('Lector: el cuerpo se lee aparte; un $q$--$q$ adentro es un texto (no un comentario) y lo que sigue es código; sin cerrar → no se pudo leer (Codex v5 H1)', (() => {
-      const l = leerSql("CREATE FUNCTION public.f()\n RETURNS void\n LANGUAGE plpgsql\nAS $function$ BEGIN PERFORM $q$--$q$; PERFORM net.http_post(url := u); END $function$\n", { textos: true });
-      const m = leerSql("CREATE FUNCTION public.f()\n RETURNS void\n LANGUAGE plpgsql\nAS $function$ BEGIN PERFORM 'sin cerrar; END $function$\n");
-      return /net\.http_post\(url := u\)/.test(l.cuerpo) && l.ok && !m.ok && nombreBase('"Raro"(integer)') === 'Raro' && nombreBase('public.encolar_aviso(text)') === 'encolar_aviso'; })());
+    check('Lector: el cuerpo se lee aparte; un $q$--$q$ adentro es un texto (no un comentario) y lo que sigue es código; sin cerrar → no se pudo leer (Codex v5 H1, v6 H1)', (() => {
+      const l = normalizarSql(cuerpoDe("CREATE FUNCTION public.f()\n RETURNS void\n LANGUAGE plpgsql\nAS $function$ BEGIN PERFORM $q$--$q$; PERFORM net.http_post(url := u); END $function$\n"));
+      const m = normalizarSql(cuerpoDe("CREATE FUNCTION public.f()\n RETURNS void\n LANGUAGE plpgsql\nAS $function$ BEGIN PERFORM 'sin cerrar; END $function$\n"));
+      const a = normalizarSql("SELECT jsonb_build_array(\n  '--', jsonb_build_object('apikey', -- nota\n  'ejemplo12345'))"), b = normalizarSql("SELECT jsonb_build_array('/*', jsonb_build_object('apikey', /* nota */ 'ejemplo12345'), '*/')");
+      return /net\.http_post\(url := u\)/.test(l.n2) && l.ok && !m.ok && /'apikey', \n  'ejemplo12345'/.test(a.n1) && /'apikey',\s+'ejemplo12345'\), '\*\/'/.test(b.n1)
+        && nombreBase('"Raro"(integer)') === 'Raro' && nombreBase('public.encolar_aviso(text)') === 'encolar_aviso'; })());
+    // Codex v6 H6, H8: a quién se llama (esquema, tabla, mayúsculas), y un alias con forma de llamada.
+    check('A quién se llama: pg_catalog.lower no es public.lower; INSERT INTO encolar_aviso(...) no es una llamada; "Avisar"() no es avisar(); public."Avisar"() sí (Codex v6 H6, H8)',
+      !llamaAFirma('PERFORM pg_catalog.lower(NEW.nombre);', 'lower(text)') && llamaAFirma('PERFORM lower(x);', 'lower(text)')
+      && !llamaAFirma('INSERT INTO public.encolar_aviso(id) VALUES (NEW.id);', 'encolar_aviso(text)') && llamaAFirma('PERFORM public.encolar_aviso(NEW.id);', 'encolar_aviso(text)')
+      && !llamaAFirma('PERFORM public.avisar();', '"Avisar"()') && llamaAFirma('EXECUTE FUNCTION public."Avisar"()', '"Avisar"()') && !llamaAFirma('PERFORM public."Avisar"();', 'avisar()'));
+    const alias = clasificarLlamadas({ objetos: [fn('alias_raro()', 'BEGIN PERFORM 1 AS "net.http_post("; END')] });
+    check('Un alias "net.http_post(" no deja la función inerte (queda "dudosa") (Codex v6 H8)', !alias.inertes.length && alias.dudosas.length === 1);
     // Codex v5 H7: disparadores excluidos que se confirman (o no).
     const ov = [fn('encolar_aviso()', 'BEGIN END'), { ...conArgsFn('encolar_aviso(text)', 't text', 'BEGIN PERFORM net.http_post(url := t); END') }, fn('usa_aviso()', 'BEGIN PERFORM public.encolar_aviso(); RETURN NULL; END')];
     const exc = [{ clase: 'disparador', nombre: 'public.t.t1', motivo: 'm', funcion: 'usa_aviso()', por: 'cadena' }, { clase: 'disparador', nombre: 'public.t.t2', motivo: 'm', funcion: 'encolar_aviso(text)', por: 'llama' },
@@ -129,16 +142,23 @@ const SQL_FOTO = consultaFoto();
     const f7 = { objetos: ov, excluidos: exc }, f7b = { objetos: ov.slice(1), excluidos: exc };
     check('Exclusiones: con una sobrecarga que no llama, la exclusión "por cadena" no se confirma (frena); sin esa sobrecarga, sí; las externas y las de inertes, siempre (Codex v5 H7)',
       exclusionesSinConfirmar(f7, clasificarLlamadas(f7).inertes).map((x) => x.nombre).join(',') === 'public.t.t1' && exclusionesSinConfirmar(f7b, clasificarLlamadas(f7b).inertes).length === 0);
-    check('Un disparador que se copiaría con una función inerte o dudosa se ve', disparadoresConLlamadas({ objetos: [{ clase: 'disparador', nombre: 'public.t.x', ddl: 'CREATE TRIGGER x AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION encolar_aviso()' }] }, [ov[0]]).join(',') === 'public.t.x');
+    check('Un disparador que se copiaría con una función inerte o dudosa se ve, también con el nombre entre comillas (Codex v6 H8)', disparadoresConLlamadas({ objetos: [{ clase: 'disparador', nombre: 'public.t.x', ddl: 'CREATE TRIGGER x AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION encolar_aviso()' }] }, [ov[0]]).join(',') === 'public.t.x'
+      && disparadoresConLlamadas({ objetos: [{ clase: 'disparador', nombre: 'public.t.y', ddl: 'CREATE TRIGGER y AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public."Avisar"()' }] }, [{ nombre: '"Avisar"()' }]).join(',') === 'public.t.y');
+    // Codex v6 H6, H7: una tabla con el nombre de la función, y las exclusiones por la condición WHEN, nunca se confirman solas.
+    const f7c = { objetos: [...ov.slice(1), { clase: 'tabla', nombre: 'public.encolar_aviso', ddl: '', dueno: 'postgres', estado: null }], excluidos: exc };
+    const f7d = { objetos: ov.slice(1), excluidos: [{ clase: 'disparador', nombre: 'public.t.t4', motivo: 'm', funcion: 'encolar_aviso(text)', por: 'condicion' }] };
+    check('Exclusiones: con una tabla propia del mismo nombre que la función, la cadena no se confirma; una por la condición WHEN nunca se confirma sola (Codex v6 H6, H7)',
+      exclusionesSinConfirmar(f7c, clasificarLlamadas(f7c).inertes).map((x) => x.nombre).join(',') === 'public.t.t1' && exclusionesSinConfirmar(f7d, clasificarLlamadas(f7d).inertes).length === 1);
   // Codex v5 H4: un rol de la API que usa o puede asumir un rol cuyos permisos no se copian.
-  check('Roles: authenticated que hereda agentes_ro (permisos que no se copian) se ve; el usuario que carga no cuenta (Codex v5 H4)', rolesConPermisosNoCopiados({ usuario: 'postgres', otros_roles: ['agentes_ro'],
-    roles: [{ rol: 'authenticated', efectivos: [{ rol: 'agentes_ro', usa: true, set: false }] }, { rol: 'anon', efectivos: [{ rol: 'agentes_ro', usa: false, set: false }] }, { rol: 'postgres', efectivos: [{ rol: 'agentes_ro', usa: true, set: true }] }] }).join(',') === 'authenticated → agentes_ro');
+  check('Roles: un rol de la API que pertenece a agentes_ro de cualquier forma (también sin heredar ni poder asumirlo directo, por ejemplo con SET a un rol intermedio que lo hereda) se ve; el usuario que carga no cuenta (Codex v5 H4, v6 H5)', rolesConPermisosNoCopiados({ usuario: 'postgres', otros_roles: ['agentes_ro'],
+    roles: [{ rol: 'authenticated', efectivos: [{ rol: 'agentes_ro', usa: true, set: false }] }, { rol: 'anon', efectivos: [{ rol: 'puente', usa: false, set: true }, { rol: 'agentes_ro', usa: false, set: false }] }, { rol: 'postgres', efectivos: [{ rol: 'agentes_ro', usa: true, set: true }] }] }).join(',') === 'authenticated → agentes_ro,anon → agentes_ro');
   // Codex v5 H8: las comprobaciones de las inertes, con casos que tienen que fallar.
   {
     const a = new Map([['1', { k: 'f', retset: false, ident: 'a integer', args: 'a integer', res: 'void', nom: 'public.f' }]]), e = new Map([['1', 'CUERPO']]);
-    const bien = { oid: '1', k: 'f', retset: false, ident: 'a integer', args: 'a integer', res: 'void', prosrc: 'CUERPO', prosecdef: false, sin_config: true, nd: 0, lang: 'plpgsql' };
-    const casos = [[{ args: 'a bigint', ident: 'a bigint' }, 'cambió'], [{ res: 'text' }, 'cambió'], [{ retset: true }, 'cambió'], [{ prosrc: 'otro' }, 'cuerpo'], [{ prosecdef: true }, 'atributos'], [{ sin_config: false }, 'atributos'], [{ lang: 'sql' }, 'atributos']];
-    check('Inertes: el estado previsto pasa; cambiar argumentos, resultado, SETOF, cuerpo, SECURITY DEFINER, configuración o lenguaje FALLA; falta o sobra una → FALLA (Codex v5 H8)',
+    const bien = { oid: '1', k: 'f', retset: false, ident: 'a integer', args: 'a integer', res: 'void', prosrc: 'CUERPO', prosecdef: false, sin_config: true, nd: 0, lang: 'plpgsql', estricta: false, volatil: 'v', paralelo: 'u', sin_fugas: false };
+    const casos = [[{ args: 'a bigint', ident: 'a bigint' }, 'cambió'], [{ res: 'text' }, 'cambió'], [{ retset: true }, 'cambió'], [{ prosrc: 'otro' }, 'cuerpo'], [{ prosecdef: true }, 'atributos'], [{ sin_config: false }, 'atributos'], [{ lang: 'sql' }, 'atributos'],
+      [{ estricta: true }, 'atributos'], [{ volatil: 'i' }, 'atributos'], [{ paralelo: 's' }, 'atributos'], [{ sin_fugas: true }, 'atributos']];
+    check('Inertes: el estado previsto pasa; cambiar argumentos, resultado, SETOF, cuerpo, SECURITY DEFINER, configuración, lenguaje, STRICT, volatilidad, PARALLEL o LEAKPROOF FALLA; falta o sobra una → FALLA (Codex v5 H8, v6 H11)',
       revisarInertes(a, [bien], e).length === 0 && casos.every(([cambio, que]) => revisarInertes(a, [{ ...bien, ...cambio }], e).some((x) => x.includes(que)))
       && revisarInertes(a, [], e).length > 0 && revisarInertes(a, [bien, { ...bien, oid: '2' }], e).length > 0);
     const o = (nombre, ddl, dueno = 'postgres') => ({ clase: 'funcion', nombre, ddl, dueno, estado: null });
@@ -212,6 +232,16 @@ const CASOS = [
   ['refresh_token en una dirección web (Codex v5 H2)', `SELECT 'https://example.invalid/x?refresh_token=ejemplo12345'`],
   ['id_token en una dirección web (Codex v5 H2)', `SELECT 'https://example.invalid/x?a=1&id_token=ejemplo12345'`],
   ['client_secret en una dirección web (Codex v5 H2)', `SELECT 'https://example.invalid/x?client_secret=ejemplo12345'`],
+  // Vuelta 6 (Codex H1, H2, H9):
+  ['un "--" en un texto, la clave y un comentario de línea de verdad (Codex v6 H1)', "SELECT jsonb_build_array(\n  '--', jsonb_build_object('apikey', -- nota\n  'ejemplo12345'))"],
+  ['textos "/*" y "*/" alrededor de una clave con un comentario de verdad (Codex v6 H1)', "SELECT jsonb_build_array(\n  '/*',\n  jsonb_build_object('apikey', /* nota */ 'ejemplo12345'),\n  '*/')"],
+  ['clave JSON con ::text (Codex v6 H2)', `SELECT jsonb_build_object('apikey'::text, 'ejemplo12345')`],
+  ['valor U&\'\' (Codex v6 H2)', `v_token := U&'ejemplo12345';`],
+  ['valor entre $ñ$ (Codex v6 H2)', 'v_token := $ñ$ejemplo12345$ñ$;'],
+  ['dos textos cortos pegados por un salto de línea (Codex v6 H2)', "v_token := 'abcd'\n           'efghijkl';"],
+  ['ocho caracteres con una barra invertida común (Codex v6 H2)', "v_token := 'abc\\defg';"],
+  ['textos cortos concatenados (Codex v6 H2)', `SELECT jsonb_build_object('apikey', 'abc' || 'defghijk')`],
+  ['un nombre de metadato con un valor que no es una palabra (Codex v6 H9)', `DECLARE v_token_header text := 'ejemplo12345';`],
 ];
 // Textos legítimos que NO tienen que frenar (falsos positivos que encontró Codex en la vuelta 2):
 const NEGATIVOS = [
@@ -227,6 +257,12 @@ const NEGATIVOS = [
   ['un UUID en una ruta', `SELECT 'https://example.invalid/items/54321abc-1234-4234-8234-abcd12345678'`],
   ['el nombre de un encabezado en una variable de token (Codex v5)', `DECLARE v_token_header text := 'Authorization';`],
   ['el tipo de token en una variable (Codex v5)', `DECLARE v_token_type text := 'refresh_token';`],
+  ['un estado de token (Codex v6 H9)', `DECLARE v_token_status text := 'pendiente';`],
+  ['un vencimiento de token (Codex v6 H9)', `DECLARE v_token_expiration text := 'infinity';`],
+  ['una columna entre comillas como valor de un JSON (Codex v6 H9)', `SELECT jsonb_build_object('token', "token_actual") FROM public.integraciones`],
+  ['otra columna con el mismo nombre (Codex v6 H9)', `SELECT jsonb_build_object('refresh_token', "refresh_token") FROM public.integraciones`],
+  ['un texto corto entre $q$ en una variable de token (Codex v6 H9)', 'v_token := $q$x$q$; PERFORM $q$y$q$;'],
+  ['un texto vacío entre $q$ (Codex v6 H9)', 'DECLARE v_token text := $q$$q$;'],
 ];
 const PERSONALES = [
   ['correo', `SELECT 'ana@gmail.com'`], ['teléfono internacional', `SELECT '+54 9 11 5555-1234'`],
@@ -425,7 +461,7 @@ try {
     // disparador ya quedó afuera), con cualquier cosa delante.
     const muestras = ['net.http_post(', '"net"."http_get" (', 'NET . http_delete(', 'http(', 'http_get(', '"http_post"(', 'extensions.http_get(', '"extensions"."http"(',
       'dblink(', 'dblink_exec (', 'cron.schedule(', '"cron"."unschedule"(', 'cron . alter_job(', 'supabase_functions.http_request(', 'pg_background_launch(', 'pg_background_result ('];
-    const antes = ['', ' ', '(', ',', ';', '=', ':=', '/', '*/', '\n', 'PERFORM ', 'SELECT ', '||', '['];
+    const antes = ['', ' ', '(', ',', ';', '=', ':=', '/', '*/', '\n', 'PERFORM ', 'SELECT ', '||', '[', '-', '@', '.', '+', '*', '%', '^', '0-', 'postgres.', 'PERFORM -']; // los diez últimos: Codex v6 H3
     const combos = muestras.flatMap((m) => antes.map((a) => `${a}${m}`));
     const reJs = new RegExp(FORMAS_LLAMADA.join('|'), 'i');
     const llam = patronesFoto().find((p) => p.categoria === 'llamada');
@@ -433,6 +469,20 @@ try {
     const vistos = new Set(men.map((r) => r.x));
     const faltan = combos.filter((x) => reJs.test(x) && (!vistos.has(x) || !llam.re.test(x)));
     check(`Llamadas: cada una de las ${combos.length} formas que la herramienta deja inertes también es una mención para la consulta (PostgreSQL y JS) (Codex v5 H3)`, faltan.length === 0 && combos.every((x) => reJs.test(x)), faltan.slice(0, 6).join(' · '));
+    // Codex v6 H1/H10: el lector de SQL de la consulta (sus CTE, tal cual, sobre estos textos) y normalizarSql dan EXACTAMENTE lo
+    // mismo (n1, n2 y si se pudo leer), en los casos, los scripts del repo y una lista de bordes.
+    const BORDES = ['', "'", "''", "'''", "''''", "'it''s'", "E'a\\'b'", "E'a\\\\'", "e'x\\\\\\'y'", "U&'d\\0061t'", "x E'a'", "xE'a'", '"a""b"', '"net.http_post("', '$$a$$',
+      '$a$ $b$ x $b$ $a$', '$ñ$x$ñ$', 'a$b$c', '$1 + $2', '$$', '$q$ sin cerrar', '-- c\nx', '-- c\r\nx', '-- c\rx', 'a--b', 'a - -b', '/* a /* b */ c */ x', '/*/ x */ y', '/* ** */ z', '**/',
+      '/* sin cerrar', 'x /* a */ /* b */ y', "'--' -- c\n'v'", "'/*' /* c */ '*/'", "E'\\\\' 'x'", "'😀😀😀😀'", '"😀"', '$😀$x$😀$', "SELECT 'a'\n'b'", '\\', 'x\\y', "E'\\\n'",
+      "v_token := E'abc\\\ndefghijk';", "PERFORM -cron.schedule('* * * * *', TG_ARGV[0]);", "PERFORM '/*'; PERFORM cron /* nota */ .schedule('a'); PERFORM '*/';", '"a"."b"("c")', "'a'::text || 'b'",
+      "$f$ $g$ $f$", "$$ '' $$", '-', '/', '*', '-/', '/-', "E'\\'", "'\\'", 'x"y', "$a$b$a$c$a$"];
+    const ini = SQL_FOTO.indexOf('lex_piezas AS MATERIALIZED ('), fin = SQL_FOTO.indexOf('-- Funciones propias que mencionan una llamada');
+    const lexSql = SQL_FOTO.slice(ini, fin).trim().replace(/,$/, '');
+    const corpus = [...textos, ...DEL_REPO.filter((o) => o.clase === 'funcion' || o.clase === 'procedimiento').map((o) => cuerpoDe(o.ddl)), ...BORDES];
+    const { rows: lx } = await real.c.query(`WITH RECURSIVE funcs(oid, cuerpo) AS (SELECT u.n::oid, u.t FROM unnest($1::text[]) WITH ORDINALITY AS u(t, n)), ${lexSql}
+      SELECT oid::int AS k, n1, n2, ok FROM lex_res ORDER BY 1`, [corpus]);
+    const distintos = corpus.map((t, k) => { const j = normalizarSql(t), p = lx[k]; return p && p.k === k + 1 && p.n1 === j.n1 && p.n2 === j.n2 && p.ok === j.ok ? null : `${JSON.stringify(t).slice(0, 60)} → PG ${JSON.stringify(p && [p.n1, p.n2, p.ok]).slice(0, 120)} · JS ${JSON.stringify([j.n1, j.n2, j.ok]).slice(0, 120)}`; }).filter(Boolean);
+    check(`Lector de SQL: la consulta (PostgreSQL) y la herramienta dan exactamente lo mismo en ${corpus.length} textos (casos, scripts del repo y ${BORDES.length} bordes) (Codex v6 H1, H10)`, lx.length === corpus.length && distintos.length === 0, distintos.slice(0, 4).join(' ¦ '));
   }
 
   await real.c.query(SUPABASE_NUEVO); await real.c.query(estructuraPublic);
@@ -498,16 +548,30 @@ try {
     CREATE FUNCTION public.v5_dolar() RETURNS jsonb LANGUAGE plpgsql AS $c$ BEGIN PERFORM $q$--$q$; RETURN jsonb_build_object('apikey', /* nota */ 'ejemplo12345'); END $c$;
     CREATE FUNCTION public.v5_multilinea() RETURNS text LANGUAGE plpgsql AS $c$ DECLARE v_token text := $q$abcd
 efghijkl$q$; BEGIN RETURN v_token; END $c$;
-    CREATE FUNCTION public.v5_anidado() RETURNS int LANGUAGE sql AS $c$ SELECT 1 ${'/*'.repeat(201)} x ${'*/'.repeat(201)} $c$`);
+    CREATE FUNCTION public.v5_anidado() RETURNS int LANGUAGE sql AS $c$ SELECT 1 ${'/*'.repeat(201)} x ${'*/'.repeat(201)} $c$;
+    CREATE FUNCTION public.v6_guion_linea() RETURNS jsonb LANGUAGE sql AS $c$ SELECT jsonb_build_array(
+      '--', jsonb_build_object('apikey', -- nota
+      'ejemplo12345')) $c$;
+    CREATE FUNCTION public.v6_bloques() RETURNS jsonb LANGUAGE sql AS $c$ SELECT jsonb_build_array(
+      '/*',
+      jsonb_build_object('apikey', /* nota */ 'ejemplo12345'),
+      '*/') $c$;
+    SET check_function_bodies = off;
+    CREATE FUNCTION public.v6_sin_cerrar() RETURNS int LANGUAGE plpgsql AS $c$ BEGIN /* sin cerrar RETURN 1; END $c$;
+    RESET check_function_bodies`);
   {
     const fv5 = await fotoDe(real.c), cont = fv5.length === 1 ? fv5[0].contenido : '';
     check('La consulta rechaza un "--" o un $q$--$q$ en un texto con la clave después de un comentario, y una clave entre $ en varias líneas, sin entregar el valor (Codex v5 H1, H2)',
       fv5.length === 1 && fv5[0].marca === 'mm-foto-RECHAZADA' && /v5_guion\(\)/.test(cont) && /v5_dolar\(\)/.test(cont) && /v5_multilinea\(\)/.test(cont) && !/ejemplo12345|efghijkl/.test(JSON.stringify(fv5)), cont.slice(0, 600));
-    check('La consulta rechaza comentarios demasiado anidados (201 niveles) para revisarlos (Codex v5 H5)', /v5_anidado\(\)", "que" : "comentarios demasiado anidados para revisarlos"/.test(cont), cont.slice(0, 600));
+    check('La consulta rechaza tus dos casos de la vuelta 6 ("--" en un texto + comentario de línea; "/*" y "*/" en textos + comentario de bloque), sin entregar el valor (Codex v6 H1)',
+      /v6_guion_linea\(\)/.test(cont) && /v6_bloques\(\)/.test(cont) && !/ejemplo12345/.test(JSON.stringify(fv5)), cont.slice(0, 600));
+    check('Con el lector de SQL, 201 niveles de comentarios se leen bien (no hay límite) y un comentario sin cerrar se rechaza como "no se pudo leer entera" (Codex v5 H5, v6 H1)',
+      !/v5_anidado/.test(cont) && /v6_sin_cerrar\(\)", "que" : "definicion que no se pudo leer entera/.test(cont), cont.slice(0, 600));
     const ddlDolar = (await real.c.query(`SELECT pg_get_functiondef('public.v5_dolar()'::regprocedure) AS d`)).rows[0].d;
     check('La herramienta también ve la clave detrás de $q$--$q$ en la definición real (Codex v5 H1)', revisarFoto(conDdl(ddlDolar)).credenciales.length > 0);
   }
-  await real.c.query(`DROP FUNCTION public.v5_guion(); DROP FUNCTION public.v5_dolar(); DROP FUNCTION public.v5_multilinea(); DROP FUNCTION public.v5_anidado()`);
+  await real.c.query(`DROP FUNCTION public.v5_guion(); DROP FUNCTION public.v5_dolar(); DROP FUNCTION public.v5_multilinea(); DROP FUNCTION public.v5_anidado();
+    DROP FUNCTION public.v6_guion_linea(); DROP FUNCTION public.v6_bloques(); DROP FUNCTION public.v6_sin_cerrar()`);
   // ── Codex v5 H3, H6, H7: disparadores con llamadas escondidas, por su condición WHEN, o por una sobrecarga ──
   await real.c.query(`CREATE TABLE public.v5_t (id int);
     CREATE FUNCTION public.v5_cron_coment() RETURNS trigger LANGUAGE plpgsql AS $c$ BEGIN PERFORM cron /* nota */ .schedule('a', '* * * * *', 'SELECT 1'); RETURN NEW; END $c$;
@@ -521,24 +585,43 @@ efghijkl$q$; BEGIN RETURN v_token; END $c$;
     CREATE TRIGGER v5_b AFTER INSERT ON public.v5_t FOR EACH ROW EXECUTE FUNCTION public.v5_cron_pegado();
     CREATE TRIGGER v5_c AFTER INSERT ON public.v5_t FOR EACH ROW EXECUTE FUNCTION public.v5_schedule();
     CREATE TRIGGER v5_d AFTER INSERT ON public.v5_t FOR EACH ROW WHEN (public.v5_cond(NEW.id)) EXECUTE FUNCTION public.v5_nada();
-    CREATE TRIGGER v5_e AFTER INSERT ON public.v5_t FOR EACH ROW EXECUTE FUNCTION public.v5_sobrecarga()`);
+    CREATE TRIGGER v5_e AFTER INSERT ON public.v5_t FOR EACH ROW EXECUTE FUNCTION public.v5_sobrecarga();
+    CREATE FUNCTION public.v6_menos() RETURNS trigger LANGUAGE plpgsql AS $c$ BEGIN PERFORM -cron.schedule('* * * * *', TG_ARGV[0]); RETURN NEW; END $c$;
+    CREATE FUNCTION public.v6_arroba() RETURNS trigger LANGUAGE plpgsql AS $c$ BEGIN PERFORM @cron.schedule('* * * * *', TG_ARGV[0]); RETURN NEW; END $c$;
+    CREATE FUNCTION public.v6_entre() RETURNS trigger LANGUAGE plpgsql AS $c$ BEGIN
+      PERFORM '/*';
+      PERFORM cron /* nota */ .schedule('* * * * *', TG_ARGV[0]);
+      PERFORM '*/';
+      RETURN NEW; END $c$;
+    CREATE FUNCTION public.v6_cond_local(permitido boolean DEFAULT public.v5_cond(1)) RETURNS boolean LANGUAGE sql AS $c$ SELECT permitido $c$;
+    CREATE TRIGGER v6_f AFTER INSERT ON public.v5_t FOR EACH ROW EXECUTE FUNCTION public.v6_menos('arg-v6-menos');
+    CREATE TRIGGER v6_g AFTER INSERT ON public.v5_t FOR EACH ROW EXECUTE FUNCTION public.v6_arroba('arg-v6-arroba');
+    CREATE TRIGGER v6_h AFTER INSERT ON public.v5_t FOR EACH ROW EXECUTE FUNCTION public.v6_entre('arg-v6-entre');
+    CREATE TRIGGER v6_i AFTER INSERT ON public.v5_t FOR EACH ROW WHEN (public.v6_cond_local()) EXECUTE FUNCTION public.v5_nada('arg-v6-defecto');
+    CREATE TRIGGER v6_j AFTER INSERT ON public.v5_t FOR EACH ROW WHEN (NEW.id::oid = 'public.v5_cond(integer)'::regprocedure::oid) EXECUTE FUNCTION public.v5_nada()`);
   {
     const fl = await fotoDe(real.c), fv = unirPartes(fl).foto, ex = (n) => fv.excluidos.find((x) => x.nombre === `public.v5_t.${n}`);
     check('Un comentario entre cron y el punto, o pegado antes de cron.schedule: el disparador queda afuera, sin sus argumentos (Codex v5 H3)', ex('v5_a') && ex('v5_b') && !/arg-v5-escondido/.test(JSON.stringify(fl)), JSON.stringify(fv.excluidos));
     check('schedule() sin esquema (cron en el search_path): el disparador queda afuera y la función es "dudosa" (frena para revisarla) (Codex v5 H3)', ex('v5_c') && clasificarLlamadas(fv).dudosas.some((o) => o.nombre === 'v5_schedule()'));
     check('Un disparador cuya condición WHEN usa una función que llama a internet: queda afuera, "por su condición" (Codex v5 H3)', ex('v5_d') && ex('v5_d').por === 'condicion' && ex('v5_d').funcion === 'v5_cond(integer)', JSON.stringify(ex('v5_d')));
+    check('-cron.schedule(, @cron.schedule( y cron /* nota */ .schedule( entre textos "/*" y "*/": los disparadores quedan afuera, sin sus argumentos (Codex v6 H3)',
+      ex('v6_f') && ex('v6_g') && ex('v6_h') && !/arg-v6-(menos|arroba|entre)/.test(JSON.stringify(fl)), JSON.stringify(fv.excluidos.map((x) => x.nombre)));
+    check('WHEN con una función cuyo valor por defecto llama a internet: queda afuera, sin sus argumentos (Codex v6 H4)', ex('v6_i') && ex('v6_i').por === 'condicion' && !/arg-v6-defecto/.test(JSON.stringify(fl)), JSON.stringify(ex('v6_i')));
+    check('WHEN que solo compara un regprocedure: queda afuera "por su condición" y la herramienta NO lo confirma sola (frena) (Codex v6 H7)',
+      ex('v6_j') && ex('v6_j').por === 'condicion' && exclusionesSinConfirmar(fv, clasificarLlamadas(fv).inertes).some((x) => x.nombre === 'public.v5_t.v6_j'), JSON.stringify(ex('v6_j')));
     const iv = clasificarLlamadas(fv).inertes;
     check('Una sobrecarga que no llama (encolar_aviso()) con la misma función que sí (encolar_aviso(text)): la exclusión "por cadena" no se confirma (Codex v5 H7)',
-      ex('v5_e') && ex('v5_e').por === 'cadena' && (() => { const sc = exclusionesSinConfirmar(fv, iv).map((x) => x.nombre); return ['v5_c', 'v5_e'].every((n) => sc.includes('public.v5_t.' + n)) && !['v5_a', 'v5_b', 'v5_d'].some((n) => sc.includes('public.v5_t.' + n)); })(), JSON.stringify(exclusionesSinConfirmar(fv, iv).map((x) => x.nombre)));
-    const conLlamada = fv.objetos.filter((o) => (o.clase === 'funcion' || o.clase === 'procedimiento') && new RegExp(FORMAS_LLAMADA.join('|'), 'i').test(leerSql(o.ddl, { textos: true }).cuerpo));
+      ex('v5_e') && ex('v5_e').por === 'cadena' && (() => { const sc = exclusionesSinConfirmar(fv, iv).map((x) => x.nombre); return ['v5_c', 'v5_e', 'v5_d'].every((n) => sc.includes('public.v5_t.' + n)) && !['v5_a', 'v5_b', 'v6_f', 'v6_g', 'v6_h'].some((n) => sc.includes('public.v5_t.' + n)); })(), JSON.stringify(exclusionesSinConfirmar(fv, iv).map((x) => x.nombre)));
+    const conLlamada = fv.objetos.filter((o) => (o.clase === 'funcion' || o.clase === 'procedimiento') && new RegExp(FORMAS_LLAMADA.join('|'), 'i').test(normalizarSql(cuerpoDe(o.ddl)).n2));
     check('Ningún disparador que viaja ejecuta una función con una llamada en su código (Codex v5 H3)', conLlamada.length >= 3 && disparadoresConLlamadas(fv, conLlamada).length === 0, conLlamada.map((o) => o.nombre).join(','));
     await real.c.query(`DROP TRIGGER v5_c ON public.v5_t; DROP FUNCTION public.v5_schedule()`);
     const fl2 = await fotoDe(real.c), arch2 = path.join(tmp, 'v5-sobrecarga.csv'); fs.writeFileSync(arch2, aCsv(fl2));
     const r5 = correr('foto', [unirPartes(fl2).huella, prueba.uri, 'no'], arch2);
     check('La herramienta con una exclusión sin confirmar: FRENA antes de pedir la base y la nombra (Codex v5 H7)', r5.code === 1 && /no se pudo confirmar que la llame de verdad/.test(r5.out) && /v5_e/.test(r5.out) && !/Dirección de la base/.test(r5.out), r5.out.slice(-500));
   }
-  await real.c.query(`DROP TABLE public.v5_t; DROP FUNCTION public.v5_cron_coment(); DROP FUNCTION public.v5_cron_pegado(); DROP FUNCTION public.v5_cond(integer);
-    DROP FUNCTION public.v5_nada(); DROP FUNCTION public.encolar_aviso(); DROP FUNCTION public.v5_sobrecarga()`);
+  await real.c.query(`DROP TABLE public.v5_t; DROP FUNCTION public.v6_cond_local(boolean); DROP FUNCTION public.v5_cron_coment(); DROP FUNCTION public.v5_cron_pegado(); DROP FUNCTION public.v5_cond(integer);
+    DROP FUNCTION public.v5_nada(); DROP FUNCTION public.encolar_aviso(); DROP FUNCTION public.v5_sobrecarga(); DROP FUNCTION public.v6_menos(); DROP FUNCTION public.v6_arroba();
+    DROP FUNCTION public.v6_entre();`);
   // ── Codex v5 H9: la consulta como un usuario que NO es superusuario (como postgres en Supabase), con y sin opción de dar permisos ──
   {
     await real.c.query(`CREATE ROLE editor_v5 NOLOGIN; GRANT USAGE, CREATE ON SCHEMA public TO editor_v5`);

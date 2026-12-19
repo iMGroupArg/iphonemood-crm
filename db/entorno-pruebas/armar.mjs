@@ -393,7 +393,7 @@ export function patronesFoto(sql = consultaFoto()) {
   const out = [];
   for (const m of sql.slice(ini, fin).matchAll(/\(\s*'((?:[^']|'')*)'\s*,\s*'((?:[^']|'')*)'\s*,\s*'((?:[^']|'')*)'\s*,\s*(true|false)\s*\)/g)) {
     const des = (s) => s.replace(/''/g, "'");
-    out.push({ categoria: des(m[1]), tipo: des(m[2]), re: new RegExp(des(m[3]), m[4] === 'true' ? 'i' : '') });
+    out.push({ categoria: des(m[1]), tipo: des(m[2]), re: new RegExp(des(m[3]), m[4] === 'true' ? 'iu' : 'u') }); // u: cuenta caracteres como PostgreSQL (Codex v6 H10)
   }
   if (out.length < 15) throw new Error('la lista de patrones quedó incompleta');
   return out;
@@ -745,15 +745,69 @@ function partesDe(s) {
   return { cabeza: s.slice(0, m.index) + ' ' + s.slice(b + m[1].length), cuerpo: s.slice(a, b) };
 }
 export const cuerpoDe = (s) => partesDe(s).cuerpo;
-/** Lee una definición como SQL: el encabezado y el cuerpo, cada uno con el lector normal (los $q$...$q$ de adentro del cuerpo
- *  son textos). Devuelve sin comentarios (también anidados) el todo y el cuerpo, con los textos tal cual (textos:false) o
- *  tapados (textos:true), y si se pudo leer entero (comillas o comentarios sin cerrar: ok=false). */
-export function leerSql(s, { textos = false } = {}) {
-  const { cabeza, cuerpo } = partesDe(s);
-  const c = esqueleto(cabeza, { textos, nombres: true }), b = esqueleto(cuerpo, { textos, nombres: true });
-  return { sk: `${c.sk} ${b.sk}`, cuerpo: b.sk, ok: c.ok && b.ok };
+/** El lector de SQL de la consulta (lex_piezas / lex en foto_estructura.sql), igual paso por paso (una prueba compara los dos
+ *  sobre muchos textos): corta antes de cada caracter especial y recorre las piezas con el mismo autómata. Devuelve n1 (sin
+ *  comentarios; cada texto escrito como '...' con las comillas duplicadas), n2 (solo el código: textos '~', nombres entre comillas
+ *  sin comillas y con lo que no es letra, número, _ o $ cambiado por ~), n3 (como n2 pero con los nombres entre comillas tal
+ *  cual: para reconocer a quién se llama) y ok (se pudo leer entero). */
+const RE_PIEZAS = /(?=[-'"$/*\\\r\n])/;
+const RE_ETIQUETA = /^\$(?:[A-Za-z_\u0080-\u{10FFFF}][A-Za-z0-9_\u0080-\u{10FFFF}]*)?$/u;
+const RE_FIN_NOMBRE = /[A-Za-z0-9_$\u0080-\u{10FFFF}]$/u;
+const RE_PREFIJO_E = /(?:^|[^A-Za-z0-9_$\u0080-\u{10FFFF}])[Ee]$/u;
+const NO_NOMBRE = /[^A-Za-z0-9_$\u0080-\u{10FFFF}]/gu;
+export function normalizarSql(texto) {
+  const ps = String(texto).split(RE_PIEZAS);
+  let e = 'c', tag = '', prof = 0, salta = false;
+  const o1 = [], o2 = [], o3 = [];
+  for (let k = 0; k < ps.length; k++) {
+    const t = ps[k], c = t.slice(0, 1), r = t.slice(1), ant = k ? ps[k - 1] : '', sig = k + 1 < ps.length ? ps[k + 1].slice(0, 1) : null, largo = t.length;
+    let q;
+    if (salta) q = 'resto';
+    else if (e === 'c') {
+      if (c === "'" && RE_PREFIJO_E.test(ant)) q = 'abre_e';
+      else if (c === "'") q = 'abre_s';
+      else if (c === '"') q = 'abre_i';
+      else if (c === '$' && sig === '$' && RE_ETIQUETA.test(t) && !RE_FIN_NOMBRE.test(ant)) q = 'abre_d';
+      else if (t === '-' && sig === '-') q = 'abre_l';
+      else if (t === '/' && sig === '*') q = 'abre_b';
+      else q = 'codigo';
+    } else if (e === 's' || e === 'e' || e === 'i') {
+      if (e === 'e' && c === '\\') q = largo === 1 ? 'esc' : 'contenido';
+      else if (c === (e === 'i' ? '"' : "'")) q = largo === 1 && sig === c ? 'doble' : 'cierra';
+      else q = 'contenido';
+    } else if (e === 'd') q = c === '$' && sig === '$' && t === `$${tag}` ? 'cierra_d' : 'contenido';
+    else if (e === 'l') q = c === '\n' || c === '\r' ? 'fin_l' : 'nada';
+    else q = t === '/' && sig === '*' ? 'mas_b' : t === '*' && sig === '/' ? 'menos_b' : 'nada';
+    const sinNombre = (x) => x.replace(NO_NOMBRE, '~');
+    let a1 = '', a2 = '', a3 = '';
+    switch (q) {
+      case 'resto': a1 = ['c', 's', 'e', 'i', 'd'].includes(e) ? r : ''; a2 = e === 'c' ? r : e === 'i' ? sinNombre(r) : ''; a3 = e === 'c' || e === 'i' ? r : ''; break;
+      case 'codigo': a1 = a2 = a3 = t; break;
+      case 'abre_s': case 'abre_e': a1 = `'${r}`; a2 = a3 = "'~"; break;
+      case 'abre_i': a1 = `"${r}`; a2 = sinNombre(r); a3 = `"${r}`; break;
+      case 'abre_d': a1 = "'"; a2 = a3 = "'~"; break;
+      case 'abre_b': a1 = a2 = a3 = ' '; break;
+      case 'esc': a1 = `\\${sig === "'" ? "''" : (sig ?? '')}`; break;
+      case 'contenido': a1 = c === "'" ? `''${r}` : t; if (e === 'i') { a2 = sinNombre(t); a3 = t; } break;
+      case 'doble': a1 = e === 'i' ? '""' : "''"; if (e === 'i') { a2 = '~'; a3 = '""'; } break;
+      case 'cierra': a1 = (e === 'i' ? '"' : "'") + r; a2 = e === 'i' ? r : `'${r}`; a3 = (e === 'i' ? '"' : "'") + r; break;
+      case 'cierra_d': a1 = a2 = a3 = "'"; break;
+      case 'fin_l': a1 = a2 = a3 = t; break;
+      case 'menos_b': a1 = a2 = a3 = prof === 1 ? ' ' : ''; break;
+      default: break;
+    }
+    o1.push(a1); o2.push(a2); o3.push(a3);
+    // El estado nuevo (igual que en la consulta).
+    if (['abre_s', 'abre_e', 'abre_i', 'abre_d', 'abre_l', 'abre_b'].includes(q)) e = q.slice(5, 6);
+    else if (['cierra', 'cierra_d', 'fin_l'].includes(q) || (q === 'menos_b' && prof === 1)) e = 'c';
+    if (q === 'abre_d') tag = r; else if (q === 'cierra_d') tag = '';
+    if (q === 'abre_b') prof = 1; else if (q === 'mas_b') prof++; else if (q === 'menos_b') prof--;
+    salta = ['abre_d', 'abre_l', 'abre_b', 'esc', 'doble', 'cierra_d', 'mas_b', 'menos_b'].includes(q);
+  }
+  return { n1: o1.join(''), n2: o2.join(''), n3: o3.join(''), ok: (e === 'c' || e === 'l') && !salta };
 }
-export const sinComentariosSql = (s) => leerSql(s).sk;
+/** Sin comentarios (con el lector de SQL), el cuerpo de una definición: los textos quedan tal cual, como '...'. */
+export const sinComentariosSql = (s) => normalizarSql(cuerpoDe(s)).n1;
 // Una llamada DE VERDAD en el código (sin comentarios ni textos): con esto, y si además la consulta la vio, la función queda inerte.
 // Cada forma tiene que estar también entre las menciones de la consulta (que es más amplia): ver la prueba "superconjunto".
 const HTTP_FN = 'http(?:_(?:get|post|put|patch|delete|head|request|set_curlopt|reset_curlopt|list_curlopt))?';
@@ -775,11 +829,23 @@ export function nombreBase(firma) {
   return m ? (m[1].startsWith('"') ? m[1].slice(1, -1).replace(/""/g, '"') : m[1].toLowerCase()) : null;
 }
 const llamaPorNombre = (codigo, n) => new RegExp(`(?<![A-Za-z0-9_$])"?${esc(n)}"?\\s*\\(`, 'i').test(codigo);
+// Mayúsculas y minúsculas sin la bandera i (para que un nombre entre comillas se compare exacto).
+const sinCaso = (x) => esc(x).replace(/[A-Za-z]/g, (l) => `[${l.toLowerCase()}${l.toUpperCase()}]`);
+/** ¿El código (n3 del lector: sin comentarios ni textos, nombres entre comillas tal cual) LLAMA a la función de esta firma?
+ *  Sin otro esquema delante (solo public), sin una palabra de tabla delante (INTO, UPDATE, FROM…), y un nombre entre comillas
+ *  se compara exacto (Codex v6 H6). */
+export function llamaAFirma(codigo, firma) {
+  const m = /^(?:(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\.)?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\(/.exec(String(firma));
+  if (!m) return true; // una firma que no se entiende: se toma como que sí (frena en vez de confirmar a ciegas)
+  const nombre = m[1].startsWith('"') ? esc(m[1]) : `(?:${sinCaso(m[1])}|"${esc(m[1].toLowerCase())}")`;
+  const tabla = ['INTO', 'UPDATE', 'FROM', 'JOIN', 'TABLE', 'ONLY', 'REFERENCES', 'TRUNCATE'].map(sinCaso).join('|');
+  return new RegExp(`(?<![A-Za-z0-9_$."])(?<!(?<![A-Za-z0-9_$])(?:${tabla})\\s+)(?:(?:${sinCaso('public')}|"public")\\s*\\.\\s*)?${nombre}\\s*\\(`).test(String(codigo));
+}
 
 // Revisión de lo que se va a cargar: nunca se imprime el valor encontrado, solo el objeto y qué tipo de cosa parece.
 export function revisarFoto(f, patrones = patronesFoto()) {
   const textos = [
-    ...(f.objetos || []).map((o) => [`${o.clase} ${o.nombre}`, `${o.nombre} ${o.ddl}`]),
+    ...(f.objetos || []).map((o) => [`${o.clase} ${o.nombre}`, `${o.nombre} ${o.ddl}`, o.clase === 'funcion' || o.clase === 'procedimiento' ? o.ddl : null]),
     ...((f.rls && f.rls.politicas) || []).map((p) => [`política ${p.tabla} · ${p.nombre}`, `${p.nombre} ${(p.roles || []).join(' ')} ${p.usando ?? ''} ${p.chequeo ?? ''}`]),
   ];
   // Y cualquier otro texto de la foto (nombres, motivos, roles…), de a uno, como hace la consulta: ninguno tendría que parecer una credencial.
@@ -788,11 +854,11 @@ export function revisarFoto(f, patrones = patronesFoto()) {
   for (const h of hojas) textos.push(['otra parte de la foto', h]);
   const out = { credenciales: [], personales: [], llamadas: [], direcciones: [] };
   const visto = new Set(); const sumar = (lista, x) => { const k = `${lista} ${x.objeto} ${x.tipo || ''}`; if (!visto.has(k)) { visto.add(k); out[lista].push(x); } };
-  const leidos = new Set(textos.slice(0, (f.objetos || []).length + ((f.rls && f.rls.politicas) || []).length).map(([o]) => o));
-  for (const [objeto, t] of textos) {
-    const s = String(t || ''), l = leerSql(s), sc = l.sk;
-    // Una definición que no se puede leer entera (comillas o comentarios sin cerrar) no se puede revisar: no se carga.
-    if (!l.ok && leidos.has(objeto)) sumar('credenciales', { objeto, tipo: 'definición que no se pudo leer entera (comillas o comentarios sin cerrar)' });
+  for (const [objeto, t, ddlFuncion] of textos) {
+    // Como la consulta: el texto tal cual y, en una función, su cuerpo leído con el lector de SQL (n1). Un cuerpo que no se puede
+    // leer entero (comillas o comentarios sin cerrar) no se puede revisar: no se carga.
+    const s = String(t || ''), l = ddlFuncion == null ? null : normalizarSql(cuerpoDe(ddlFuncion)), sc = l ? l.n1 : '';
+    if (l && !l.ok) sumar('credenciales', { objeto, tipo: 'definición que no se pudo leer entera (comillas o comentarios sin cerrar)' });
     for (const p of patrones) {
       if (!(p.re.test(s) || (p.categoria !== 'llamada' && p.re.test(sc)))) continue;
       if (p.categoria === 'credencial') sumar('credenciales', { objeto, tipo: p.tipo });
@@ -815,49 +881,54 @@ export function clasificarLlamadas(f, patrones = patronesFoto()) {
   const chocan = [...new Set(funcs.map((o) => nombreBase(o.nombre)).filter((n) => n && RE_NOMBRE_DE_LLAMADA.test(n)))];
   const inertes = [], dudosas = [];
   for (const o of funcs) {
-    const crudo = cuerpoDe(o.ddl), conTextos = leerSql(o.ddl), tapado = leerSql(o.ddl, { textos: true });
-    const menciona = ll.some((p) => p.re.test(crudo) || p.re.test(conTextos.cuerpo));
-    const enCodigo = RE_LLAMADA_CODIGO.test(tapado.cuerpo), enTexto = RE_LLAMADA_CODIGO.test(conTextos.cuerpo);
-    const ambiguo = chocan.some((n) => llamaPorNombre(conTextos.cuerpo, n));
-    if (!conTextos.ok || !tapado.ok) { if (menciona || enTexto) dudosas.push(o); }
+    const crudo = cuerpoDe(o.ddl), l = normalizarSql(crudo);
+    // Como la consulta: la mención en el cuerpo tal cual, sin comentarios (n1) o solo el código (n2). La llamada de verdad, en el
+    // código (n2); si solo está dentro de un texto (n1), es dudosa.
+    const menciona = ll.some((p) => p.re.test(crudo) || p.re.test(l.n1) || p.re.test(l.n2));
+    const enCodigo = RE_LLAMADA_CODIGO.test(l.n2), enTexto = RE_LLAMADA_CODIGO.test(l.n1);
+    const ambiguo = chocan.some((n) => llamaPorNombre(l.n1, n));
+    if (!l.ok) dudosas.push(o);
     else if (menciona && enCodigo && !ambiguo) inertes.push(o);
     else if (menciona || enCodigo || enTexto) dudosas.push(o);
   }
   return { inertes, dudosas };
 }
-/** Disparadores que la consulta excluyó y que no se pueden confirmar: los de una función de la plataforma (externa) o de una
- *  inerte quedan confirmados, y también los de una función que LLAMA (en el código, fuera de textos y comentarios) a otra
- *  confirmada, siempre que todas las funciones de ese nombre (las sobrecargas) estén confirmadas. El resto frena. */
+/** Disparadores que la consulta excluyó y que no se pueden confirmar. Se confirman: los de una función de la plataforma que el
+ *  disparador ejecuta (externa), los de una función inerte, y los de una función que LLAMA (en el código, fuera de textos y
+ *  comentarios, sin otro esquema delante, no como tabla) a otra confirmada, siempre que todas las funciones de ese nombre (las
+ *  sobrecargas) estén confirmadas y no haya una tabla o vista propia con ese nombre. Los que se excluyen por la condición WHEN
+ *  nunca se confirman solos (una dependencia no prueba una llamada: Codex v6 H7). El resto frena. */
 export function exclusionesSinConfirmar(f, inertes) {
   const funcs = funcionesDe(f);
+  const relaciones = new Set((f.objetos || []).filter((o) => o.clase === 'tabla' || o.clase === 'vista').map((o) => String(o.nombre).replace(/^(?:public|"public")\./, '').replace(/^"(.*)"$/, '$1').toLowerCase()));
   const confirmadas = new Set(inertes.map((o) => o.nombre));
   const porNombre = new Map(); for (const o of funcs) { const n = nombreBase(o.nombre); if (n) porNombre.set(n, [...(porNombre.get(n) || []), o]); }
-  const codigo = new Map(funcs.map((o) => [o.nombre, leerSql(o.ddl, { textos: true }).cuerpo]));
+  const codigo = new Map(funcs.map((o) => [o.nombre, normalizarSql(cuerpoDe(o.ddl)).n3]));
   for (let cambio = true; cambio;) {
     cambio = false;
     for (const [n, grupo] of porNombre) {
-      if (!grupo.every((g) => confirmadas.has(g.nombre))) continue;
-      for (const o of funcs) if (!confirmadas.has(o.nombre) && llamaPorNombre(codigo.get(o.nombre), n)) { confirmadas.add(o.nombre); cambio = true; }
+      if (relaciones.has(n.toLowerCase()) || !grupo.every((g) => confirmadas.has(g.nombre))) continue;
+      for (const o of funcs) if (!confirmadas.has(o.nombre) && llamaAFirma(codigo.get(o.nombre), grupo[0].nombre)) { confirmadas.add(o.nombre); cambio = true; }
     }
   }
-  return (f.excluidos || []).filter((x) => !(x.por === 'externa' || confirmadas.has(x.funcion)));
+  return (f.excluidos || []).filter((x) => !(x.por === 'externa' || ((x.por === 'llama' || x.por === 'cadena') && confirmadas.has(x.funcion))));
 }
 /** Disparadores que SÍ se copian pero ejecutan una función que quedaría inerte o que es dudosa (no tendría que pasar nunca: la
  *  consulta excluye los de cualquier función que mencione una llamada). */
 export function disparadoresConLlamadas(f, funciones) {
-  const nombres = funciones.map((o) => nombreBase(o.nombre)).filter(Boolean);
-  return (f.objetos || []).filter((o) => o.clase === 'disparador' && nombres.some((n) => llamaPorNombre(esqueleto(o.ddl).sk, n))).map((o) => o.nombre);
+  return (f.objetos || []).filter((o) => o.clase === 'disparador' && funciones.some((x) => llamaAFirma(normalizarSql(o.ddl).n3, x.nombre))).map((o) => o.nombre);
 }
-/** Roles de la API (y de la plataforma) que en la real usan o pueden asumir un rol cuyos permisos no se copian: en la de pruebas
- *  tendrían otros permisos efectivos. */
+/** Roles de la API (y de la plataforma) que en la real pertenecen, de cualquier forma (aunque no hereden ni puedan asumirlo
+ *  directamente: Codex v6 H5), a un rol cuyos permisos no se copian: en la de pruebas podrían tener otros permisos efectivos. */
 export const rolesConPermisosNoCopiados = (f) => {
   const otros = new Set(f.otros_roles || []);
-  return (f.roles || []).filter((r) => r.rol !== f.usuario).flatMap((r) => r.efectivos.filter((e) => otros.has(e.rol) && (e.usa || e.set)).map((e) => `${r.rol} → ${e.rol}`));
+  return (f.roles || []).filter((r) => r.rol !== f.usuario).flatMap((r) => r.efectivos.filter((e) => otros.has(e.rol)).map((e) => `${r.rol} → ${e.rol}`));
 };
 // Lo que se mira de cada función que queda inerte, antes y después de dejarla inerte.
 export const SQL_ESTADO_INERTES = `SELECT p.oid::pg_catalog.int8 AS oid, p.prokind::pg_catalog.text AS k, p.proretset AS retset,
     pg_catalog.pg_get_function_identity_arguments(p.oid) AS ident, pg_catalog.pg_get_function_arguments(p.oid) AS args, pg_catalog.pg_get_function_result(p.oid) AS res,
-    p.prosrc, p.prosecdef, p.proconfig IS NULL AS sin_config, p.pronargdefaults::pg_catalog.int4 AS nd, l.lanname::pg_catalog.text AS lang
+    p.prosrc, p.prosecdef, p.proconfig IS NULL AS sin_config, p.pronargdefaults::pg_catalog.int4 AS nd, l.lanname::pg_catalog.text AS lang,
+    p.proisstrict AS estricta, p.provolatile::pg_catalog.text AS volatil, p.proparallel::pg_catalog.text AS paralelo, p.proleakproof AS sin_fugas
   FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) p.prolang WHERE p.oid OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.oid[])`;
 /** ¿Las funciones quedaron inertes exactamente como se previó? antes: Map oid → fila de antes (con nom); ahora: filas de después;
  *  esperado: Map oid → cuerpo. Misma clase, argumentos y resultado; el cuerpo previsto; sin SECURITY DEFINER ni configuración. */
@@ -869,7 +940,9 @@ export function revisarInertes(antes, ahora, esperado) {
     const cambio = ['k', 'retset', 'ident', 'args', 'res'].filter((k) => h[k] !== a[k]);
     if (cambio.length) mal.push(`${a.nom}: cambió ${cambio.join(', ')}`);
     if (h.prosrc !== esperado.get(String(h.oid))) mal.push(`${a.nom}: el cuerpo no es el previsto`);
-    if (h.prosecdef !== false || h.sin_config !== true || h.nd !== 0 || h.lang !== 'plpgsql') mal.push(`${a.nom}: quedó con atributos no previstos`);
+    // Sin STRICT (devolvería NULL sin ejecutar el cuerpo), VOLATILE, PARALLEL UNSAFE y sin LEAKPROOF: lo que da CREATE OR REPLACE.
+    if (h.prosecdef !== false || h.sin_config !== true || h.nd !== 0 || h.lang !== 'plpgsql' || h.estricta !== false || h.volatil !== 'v' || h.paralelo !== 'u' || h.sin_fugas !== false)
+      mal.push(`${a.nom}: quedó con atributos no previstos`);
   }
   return mal;
 }
@@ -1452,7 +1525,7 @@ async function cargarDesdeArchivo(texto) {
           FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace WHERE p.oid OPERATOR(pg_catalog.=) $1::pg_catalog.regprocedure`, [o.nombre]);
         const { rows: [e] } = await cp.query(SQL_ESTADO_INERTES, [[x.oid]]);
         if (e.nd !== 0) throw new Error(`${o.nombre} tiene valores por defecto: no puede quedar inerte`);
-        const cuerpo = `$mm_inerte$${cuerpoInerte(x.nom)}$mm_inerte$`;
+        const cuerpo = pg.escapeLiteral(cuerpoInerte(x.nom)); // un texto escapado: ningún nombre puede cerrarlo antes (Codex v6 H11)
         await cp.query(e.k === 'p' ? `CREATE OR REPLACE PROCEDURE ${x.nom}(${e.args}) LANGUAGE plpgsql AS ${cuerpo}`
           : `CREATE OR REPLACE FUNCTION ${x.nom}(${e.args}) RETURNS ${e.res} LANGUAGE plpgsql AS ${cuerpo}`);
         oids.push(x.oid); esperado.set(String(x.oid), cuerpoInerte(x.nom)); antes.set(String(x.oid), { ...e, nom: x.nom });

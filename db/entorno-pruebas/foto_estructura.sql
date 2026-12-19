@@ -30,9 +30,12 @@ patrones(categoria, tipo, re, i) AS (VALUES
   ('credencial', 'direccion de base de datos con clave', 'postgres(ql)?://[^\s:''"/]+:[^\s@''"]+@', true),
   ('credencial', 'Bearer con un token escrito', 'bearer\s+[A-Za-z0-9._~+/=-]{16,}', true),
   ('credencial', 'encabezado de autenticacion escrito', '''(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}''', true),
-  ('credencial', 'clave o secreto asignado', '(password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena|private_?key)[A-Za-z0-9_]*\s*(:=|=>|=|:)\s*([Ee]?''[^'']{8,}''|\$([A-Za-z_][A-Za-z0-9_]*)?\$[^$]{8,}\$)', true),
-  ('credencial', 'clave en una variable declarada', '(password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena)[A-Za-z0-9_]*\s+[A-Za-z][A-Za-z0-9_ ()]*\s*(:=|=|default)\s*([Ee]?''[^'']{8,}''|\$([A-Za-z_][A-Za-z0-9_]*)?\$[^$]{8,}\$)', true),
-  ('credencial', 'clave en un JSON o en un encabezado', '[''"](x-)?(api[_-]?key|apikey|authorization|token|secret|password|access[_-]?token|client[_-]?secret|private[_-]?key)[''"]\s*[:,]\s*([Ee]?[''"](?!(bearer|basic)\s*[''"])[^''"]{6,}[''"]|\$([A-Za-z_][A-Za-z0-9_]*)?\$[^$]{6,}\$)', true),
+  ('credencial', 'encabezado de autenticacion concatenado con un valor escrito', '''(?:bearer|basic)\s*''\s*\|\|\s*(?:[Ee]?''|\$[A-Za-z0-9_]*\$)', true),
+  -- Valores: '...' (con E opcional y '' adentro) o $etiqueta$...$etiqueta$ (con $ adentro): el (1) es la etiqueta, la unica
+  -- captura del patron (todo lo demas es (?:...), para que \1 sea lo mismo en PostgreSQL y en JavaScript).
+  ('credencial', 'clave o secreto asignado', '(?:password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena|private_?key)[A-Za-z0-9_]*\s*(?::=|=>|=|:)\s*(?:[Ee]?''(?:[^'']|''''){8,}''|\$([A-Za-z_][A-Za-z0-9_]*|)\$[^\n]{8,}?\$\1\$)', true),
+  ('credencial', 'clave en una variable declarada', '(?:password|passwd|pwd|secret|secreto|token|api_?key|apikey|contrasena)[A-Za-z0-9_]*\s+[A-Za-z][A-Za-z0-9_ ()]*\s*(?::=|=|default)\s*(?:[Ee]?''(?:[^'']|''''){8,}''|\$([A-Za-z_][A-Za-z0-9_]*|)\$[^\n]{8,}?\$\1\$)', true),
+  ('credencial', 'clave en un JSON o en un encabezado', '[''"](?:x-)?(?:api[_-]?key|apikey|authorization|token|secret|password|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key)[''"]\s*[:,]\s*(?:[Ee]?[''"](?!(?:bearer|basic)\s*[''"])(?:[^''"]|''''){6,}[''"]|\$([A-Za-z_][A-Za-z0-9_]*|)\$[^\n]{6,}?\$\1\$)', true),
   ('credencial', 'clave en una cadena de conexion', '(host|dbname|user)\s*=\s*[^\s'']+[^'']*(?<![A-Za-z0-9_])password\s*=\s*[^\s''&;]{4,}|(?<![A-Za-z0-9_])password\s*=\s*[^\s''&;]{4,}[^'']*\s(host|dbname|user)\s*=', true),
   ('credencial', 'clave en una direccion web', '[?&](token|key|apikey|api_key|secret|password|access_token|sig|signature|auth|code)=[^&''"\s]{6,}', true),
   ('credencial', 'posible clave en la ruta de una direccion web', 'https?://[^\s''"/]+(/[^\s''"/?#]*)*/(?=[A-Za-z0-9_]*[0-9])(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]{10,}(?![A-Za-z0-9_-])', true),
@@ -43,7 +46,10 @@ patrones(categoria, tipo, re, i) AS (VALUES
   ('personal', 'correo electronico', '[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}', false),
   ('personal', 'telefono', '\+[0-9][0-9 -]{9,16}[0-9]|(?<![0-9A-Za-z-])549?[0-9]{10}(?![0-9A-Za-z-])|(?<![0-9A-Za-z-])[0-9]{2,4}[ -][0-9]{3,4}[ -][0-9]{4}(?![0-9A-Za-z-])|(?<![A-Za-z])(tel|telefono|celular|whatsapp|phone|movil)[^0-9\n]{0,15}[0-9]{8,13}(?![0-9])', true),
   ('personal', 'CUIT o DNI', '(?<![0-9])[0-9]{2}-[0-9]{8}-[0-9](?![0-9])|(?<![0-9.])[0-9]{1,2}\.[0-9]{3}\.(?!000)[0-9]{3}(?![0-9.])|(?<![A-Za-z])(cuit|cuil)[^0-9\n]{0,15}[0-9]{11}(?![0-9])|(?<![A-Za-z])(dni|documento)[^0-9\n]{0,15}([0-9]{7,8}|[0-9]{1,2}\.[0-9]{3}\.[0-9]{3})(?![0-9])', true),
-  ('llamada', 'llama a internet o a tareas programadas', '(?<![A-Za-z0-9_])"?net"?\s*\.\s*"?[a-z_]+"?\s*\(|"?http_(get|post|put|patch|delete|head|request)"?\s*\(|"?extensions"?\s*\.\s*"?http[a-z_]*"?\s*\(|dblink[a-z_]*"?\s*\(|"?cron"?\s*\.\s*"?[a-z_]+"?\s*\(|"?supabase_functions"?\s*\.|pg_background[a-z_]*"?\s*\(', true)
+  -- Llamadas: a proposito MAS amplio que una llamada (cualquier mencion, tambien en comentarios o textos): ante la duda se
+  -- considera que llama y su disparador no viaja. La herramienta distingue despues las llamadas de verdad (quedan inertes) de
+  -- las menciones dudosas (frena para revisarlas).
+  ('llamada', 'llama a internet o a tareas programadas', '(?<![A-Za-z0-9_$./@-])"?net"?\s*\.|(?<![A-Za-z0-9_$])"?http_(?:get|post|put|patch|delete|head|request|set_curlopt|reset_curlopt|list_curlopt)(?![A-Za-z0-9_$])|(?<![A-Za-z0-9_$])"?http"?\s*(?:\(|/\*|--)|"?extensions"?\s*\.\s*"?http|(?<![A-Za-z0-9_$])dblink[a-z_]*(?![A-Za-z0-9_$])|(?<![A-Za-z0-9_$./@-])"?cron"?\s*\.|"?supabase_functions"?\s*\.|(?<![A-Za-z0-9_$])pg_background[a-z_]*(?![A-Za-z0-9_$])', true)
 -- PATRONES-FIN
 ),
 pub AS (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname OPERATOR(pg_catalog.=) 'public'),
@@ -56,8 +62,7 @@ rel AS (
      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) c.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')
 ),
 funcs AS (
-  SELECT p.oid, p.proname, p.prosrc, p.prokind, p.prolang, p.proowner, p.proacl, p.proconfig, x.def,
-         pg_catalog.regexp_replace(x.def, '/\*([^*]|\*+[^*/])*\*+/|--[^\n]*', ' ', 'g') AS def_sin
+  SELECT p.oid, p.proname, p.prosrc, p.prokind, p.prolang, p.proowner, p.proacl, p.proconfig, x.def
     FROM pg_catalog.pg_proc p
     CROSS JOIN LATERAL (SELECT CASE WHEN p.prokind OPERATOR(pg_catalog.=) ANY (ARRAY['f', 'p']) THEN pg_catalog.pg_get_functiondef(p.oid) ELSE p.prosrc END AS def) x
    WHERE p.pronamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub)
@@ -91,15 +96,15 @@ columnas AS (
     LEFT JOIN identidad i ON i.tabla OPERATOR(pg_catalog.=) a.attrelid AND i.col OPERATOR(pg_catalog.=) a.attnum
    WHERE a.attrelid OPERATOR(pg_catalog.=) ANY (SELECT r.oid FROM rel r WHERE r.relkind OPERATOR(pg_catalog.=) 'r') AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped
 ),
--- Funciones propias que llaman a internet, directa o indirectamente (una funcion propia que nombra a otra que llama, a
--- cualquier profundidad, con o sin esquema, entre comillas o con comentarios en el medio; se busca en la definicion completa y
--- sin comentarios). Es por nombre: ante la duda se considera que llama (solo hace que se excluyan mas disparadores).
+-- Funciones propias que llaman a internet, directa o indirectamente (una funcion propia que NOMBRA a otra que llama, a
+-- cualquier profundidad, en cualquier parte de su definicion: codigo, comentarios o textos). Es por mencion: ante la duda se
+-- considera que llama (solo hace que se excluyan mas disparadores; no cambia la funcion).
 llaman(oid) AS (
-  SELECT f.oid FROM funcs f WHERE EXISTS (SELECT 1 FROM patrones pt WHERE pt.categoria OPERATOR(pg_catalog.=) 'llamada' AND (f.def OPERATOR(pg_catalog.~*) pt.re OR f.def_sin OPERATOR(pg_catalog.~*) pt.re))
+  SELECT f.oid FROM funcs f WHERE EXISTS (SELECT 1 FROM patrones pt WHERE pt.categoria OPERATOR(pg_catalog.=) 'llamada' AND f.def OPERATOR(pg_catalog.~*) pt.re)
   UNION
   SELECT f.oid FROM llaman l JOIN funcs g ON g.oid OPERATOR(pg_catalog.=) l.oid
-    CROSS JOIN LATERAL (SELECT '(^|[^A-Za-z0-9_$])("?[A-Za-z_][A-Za-z0-9_$]*"?\s*\.\s*)?"?' OPERATOR(pg_catalog.||) pg_catalog.regexp_replace(g.proname, '([^A-Za-z0-9_])', '\\\1', 'g') OPERATOR(pg_catalog.||) '"?\s*\(' AS re) q
-    JOIN funcs f ON f.def OPERATOR(pg_catalog.~*) q.re OR f.def_sin OPERATOR(pg_catalog.~*) q.re
+    CROSS JOIN LATERAL (SELECT '(^|[^A-Za-z0-9_$])' OPERATOR(pg_catalog.||) pg_catalog.regexp_replace(g.proname, '([^A-Za-z0-9_])', '\\\1', 'g') OPERATOR(pg_catalog.||) '([^A-Za-z0-9_$]|$)' AS re) q
+    JOIN funcs f ON f.def OPERATOR(pg_catalog.~*) q.re
 ),
 disparadores AS (
   SELECT tg.oid, r.nombre AS tabla, tg.tgname, tg.tgenabled, fn.nspname AS esquema_funcion, f.proname AS funcion,
@@ -176,7 +181,7 @@ objetos AS (
                               OR (r.relreplident OPERATOR(pg_catalog.=) 'i' AND EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid OPERATOR(pg_catalog.=) r.oid AND i.indisreplident)))
   UNION ALL
   SELECT 'disparador', pg_catalog.format('%s.%I', dp.tabla, dp.tgname), pg_catalog.pg_get_triggerdef(dp.oid), NULL, dp.tgenabled::pg_catalog.text
-    FROM disparadores dp WHERE NOT dp.externo
+    FROM disparadores dp WHERE NOT dp.externo AND NOT dp.otro_esquema
 ),
 -- Permisos (las mismas consultas que armar.mjs usa para compararlos: SQL_OBJETOS_BASE y SQL_PERMISOS; aca con el dueno).
 perm_o AS (
@@ -272,6 +277,12 @@ foto AS (
         'agregados_o_ventana', (SELECT pg_catalog.count(*) FROM funcs f WHERE f.prokind OPERATOR(pg_catalog.=) ANY (ARRAY['a', 'w'])),
         'funciones_con_cuerpo_sql_estandar', (SELECT pg_catalog.count(*) FROM funcs f JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) f.oid WHERE p.prosqlbody IS NOT NULL),
         'disparadores_con_funcion_de_otro_esquema', (SELECT pg_catalog.count(*) FROM disparadores dp WHERE dp.otro_esquema AND NOT dp.externo),
+        -- Disparadores sobre tablas de otros esquemas (por ejemplo auth.users) que usan una funcion propia de public: la foto no
+        -- los trae; si los hay, frena hasta decidir si el CRM los necesita (solo se lee el catalogo, ninguna fila).
+        'disparadores_de_otros_esquemas_con_funcion_propia', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_trigger tg
+                          JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) tg.tgrelid JOIN pg_catalog.pg_proc f ON f.oid OPERATOR(pg_catalog.=) tg.tgfoid
+                         WHERE NOT tg.tgisinternal AND c.relnamespace OPERATOR(pg_catalog.<>) (SELECT oid FROM pub) AND f.pronamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub)
+                           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) f.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')),
         'otros_lenguajes', (SELECT pg_catalog.count(*) FROM funcs f JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) f.prolang WHERE f.prokind OPERATOR(pg_catalog.=) ANY (ARRAY['f', 'p']) AND l.lanname OPERATOR(pg_catalog.<>) ALL (ARRAY['sql', 'plpgsql'])),
         'operadores', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_operator o WHERE o.oprnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM pub)
                           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_operator'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) o.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')),
@@ -328,7 +339,13 @@ foto AS (
                         'miembro_de', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('rol', g.rol, 'hereda', g.hereda, 'set', g.puede_set, 'admin', g.admin) ORDER BY g.rol), '[]'::pg_catalog.json)
                                          FROM (SELECT gr.rolname::pg_catalog.text AS rol, pg_catalog.bool_or(m.inherit_option) AS hereda, pg_catalog.bool_or(m.set_option) AS puede_set,
                                                       pg_catalog.bool_or(m.admin_option) AS admin
-                                                 FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles gr ON gr.oid OPERATOR(pg_catalog.=) m.roleid WHERE m.member OPERATOR(pg_catalog.=) r.oid GROUP BY gr.rolname) g)) ORDER BY r.rolname), '[]'::pg_catalog.json)
+                                                 FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles gr ON gr.oid OPERATOR(pg_catalog.=) m.roleid WHERE m.member OPERATOR(pg_catalog.=) r.oid GROUP BY gr.rolname) g),
+                        -- Pertenencias EFECTIVAS (tambien a traves de otros roles, a cualquier profundidad) y permisos sobre el esquema public.
+                        'efectivos', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('rol', g.rolname::pg_catalog.text, 'usa', pg_catalog.pg_has_role(r.oid, g.oid, 'USAGE'),
+                                                                                  'set', pg_catalog.pg_has_role(r.oid, g.oid, 'SET')) ORDER BY g.rolname), '[]'::pg_catalog.json)
+                                        FROM pg_catalog.pg_roles g WHERE g.oid OPERATOR(pg_catalog.<>) r.oid AND pg_catalog.pg_has_role(r.oid, g.oid, 'MEMBER')),
+                        'esquema', pg_catalog.json_build_object('usage', pg_catalog.has_schema_privilege(r.oid, 'public', 'USAGE'), 'create', pg_catalog.has_schema_privilege(r.oid, 'public', 'CREATE')))
+                     ORDER BY r.rolname), '[]'::pg_catalog.json)
                 FROM pg_catalog.pg_roles r WHERE r.rolname OPERATOR(pg_catalog.=) ANY (ARRAY['anon', 'authenticated', 'service_role', current_user::pg_catalog.text])),
     'rls', pg_catalog.json_build_object(
         'tablas', (SELECT coalesce(pg_catalog.json_agg(pg_catalog.row_to_json(x) ORDER BY x.tabla), '[]'::pg_catalog.json) FROM rls_tablas x),
@@ -343,11 +360,25 @@ foto AS (
 ),
 -- La revision ANTES de entregar: si algo de lo que se entregaria coincide con un patron de credencial o de dato personal,
 -- o una funcion tiene una configuracion propia fuera de la lista revisada, NO se entrega la foto.
-textos AS (
+textos_crudos AS (
   SELECT o.clase, o.nombre, o.nombre OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) o.ddl AS t FROM objetos o
   UNION ALL
   SELECT 'politica', p.tabla OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) p.nombre,
          p.nombre OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) pg_catalog.array_to_string(p.roles, ' ') OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) coalesce(p.usando, '') OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) coalesce(p.chequeo, '') FROM politicas p
+),
+-- Los mismos textos SIN comentarios, tambien anidados (se sacan de adentro hacia afuera, de a un nivel por vuelta), para que un
+-- comentario en el medio no esconda una clave. Se revisan los dos: el texto tal cual y el sin comentarios.
+sin_coment(clase, nombre, t, n) AS (
+  SELECT x.clase, x.nombre, x.t, 0 FROM textos_crudos x WHERE x.t OPERATOR(pg_catalog.~) '/\*|--'
+  UNION ALL
+  SELECT s.clase, s.nombre, pg_catalog.regexp_replace(s.t, '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/', ' ', 'g'), s.n OPERATOR(pg_catalog.+) 1
+    FROM sin_coment s WHERE s.n OPERATOR(pg_catalog.<) 200 AND s.t OPERATOR(pg_catalog.~) '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/'
+),
+textos AS (
+  SELECT x.clase, x.nombre, x.t FROM textos_crudos x
+  UNION ALL
+  SELECT s.clase, s.nombre, pg_catalog.regexp_replace(s.t, '--[^\n]*', ' ', 'g') FROM sin_coment s
+   WHERE NOT (s.t OPERATOR(pg_catalog.~) '/\*(?:[^*/]|\*(?!/)|/(?!\*))*\*/')
 ),
 config AS (
   SELECT CASE WHEN f.prokind OPERATOR(pg_catalog.=) 'p' THEN 'procedimiento' ELSE 'funcion' END AS clase, f.oid::pg_catalog.regprocedure::pg_catalog.text AS nombre,

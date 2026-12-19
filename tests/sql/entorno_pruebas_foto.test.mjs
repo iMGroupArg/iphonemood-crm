@@ -19,7 +19,8 @@ import { ESQUEMA_MINIMO } from './lib/base_mm.mjs';
 import { SQL } from './lib/base_meli.mjs';
 import {
   sentencias, leerCsv, unirPartes, fotoDeCsv, validarFoto, revisarFoto, compararFotos, consultaFoto, patronesFoto, sanear, otrosDuenos,
-  sinClavesRepetidas, nivelSuperior, rolesNoContemplados, errorCorto, funcionesQueLlaman, FORMATO_FOTO, EXT_PROHIBIDAS, EXT_PERMITIDAS,
+  sinClavesRepetidas, nivelSuperior, rolesNoContemplados, errorCorto, funcionesQueLlaman, clasificarLlamadas, conValoresPorDefecto, sinComentariosSql, esArchivoDeFoto,
+  FORMATO_FOTO, EXT_PROHIBIDAS, EXT_PERMITIDAS,
 } from '../../db/entorno-pruebas/armar.mjs';
 
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
@@ -58,7 +59,7 @@ const SQL_FOTO = consultaFoto();
   check('La consulta nombra todas las tablas del catálogo con pg_catalog. (Codex H5)', tablasSin.length === 0, [...new Set(tablasSin)].join(','));
   const llamadas = [...sinTextos.matchAll(/(?<![.\w"])([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map((x) => x[1].toLowerCase())
     .filter((x) => !['coalesce', 'exists', 'in', 'as', 'values', 'over', 'filter', 'any', 'all', 'and', 'or', 'not', 'on', 'array', 'recursive', 'from', 'where', 'then', 'else', 'when', 'case', 'select', 'join', 'lateral', 'union', 'by', 'operator'].includes(x))
-    .filter((x) => !/^(patrones|pub|yo|rel|funcs|identidad|columnas|llaman|disparadores|objetos|perm_o|perm_todos|perm_filas|acl_esquema|acl_tipos|predeterminados|rls_tablas|politicas|contemplados|foto|textos|config|sospechas_obj|hojas|sospechas|rechazo|k|n|cfg|h)$/.test(x));
+    .filter((x) => !/^(patrones|pub|yo|rel|funcs|identidad|columnas|llaman|disparadores|objetos|perm_o|perm_todos|perm_filas|acl_esquema|acl_tipos|predeterminados|rls_tablas|politicas|contemplados|foto|textos_crudos|sin_coment|textos|config|sospechas_obj|hojas|sospechas|rechazo|k|n|cfg|h)$/.test(x));
   check('La consulta llama a todas las funciones con pg_catalog. (Codex H5)', llamadas.length === 0, [...new Set(llamadas)].join(','));
   // Codex v3 H3: un operador sin esquema se resuelve por el search_path (un operador de public con la firma exacta ganaría).
   const sinOps = sinTextos.replace(/OPERATOR\(pg_catalog\.[+\-*/<>=~!@#%^&|]+\)/g, ' ').replace(/\(\*\)/g, ' ');
@@ -95,6 +96,26 @@ const SQL_FOTO = consultaFoto();
   check('Lector de SQL: comas y ";" de primer nivel, paréntesis, textos y $$', (() => {
     const a = nivelSuperior("ALTER TABLE t ADD CONSTRAINT c CHECK (a IN ('x,y', 'z')), ADD COLUMN n text"), b = nivelSuperior("x = ')' AND y = $$;$$"), c = nivelSuperior('true) OR (true');
     return a.comas === 1 && a.balanceado && b.balanceado && b.puntoycoma === 0 && !c.balanceado; })());
+  check('Lector de SQL: las comas dentro de ARRAY[...] no separan (también anidados) (Codex v4 H8)', nivelSuperior('ARRAY[1, 2], ARRAY[[1, 2], [3, 4]]').comas === 1 && nivelSuperior("ARRAY['a', 'b']").comas === 0);
+  check('Sin comentarios: anidados, dentro del cuerpo de la función, y sin confundir un "--" dentro de un texto (Codex v4 H2)', (() => {
+    const a = sinComentariosSql("AS $function$ BEGIN PERFORM net.http_post /* nota /* interna */ fin */ (url := u); END $function$");
+    const b = sinComentariosSql("PERFORM 'hola--'; PERFORM public.f /* x */ (1);");
+    return /net\.http_post\s+\(url/.test(a) && /'hola--'; PERFORM public\.f\s+\(1\)/.test(b); })());
+  {
+    const fn = (nombre, cuerpo) => ({ clase: 'funcion', nombre, ddl: `CREATE OR REPLACE FUNCTION public.${nombre.replace(/\(.*$/, '')}()\n RETURNS void\n LANGUAGE plpgsql\nAS $function$ ${cuerpo} $function$`, dueno: 'postgres', estado: null });
+    const objetos = [fn('audit_http_get()', 'SELECT 1'), fn('solo_comentario()', 'BEGIN\n  -- antes usábamos net.http_post(url := u)\n  RETURN; END'),
+      fn('con_http()', 'BEGIN PERFORM http((\'GET\', u, NULL, NULL, NULL)::extensions.http_request); END'), fn('anidada()', 'BEGIN PERFORM net.http_post /* nota /* interna */ fin */ (url := u); END'),
+      fn('dinamica()', "BEGIN EXECUTE 'SELECT net.http_get(''x'')'; END")];
+    const c = clasificarLlamadas({ objetos });
+    check('Llamadas: http() sin esquema, con comentarios anidados y en SQL dinámico quedan inertes; un nombre que contiene http_get no; una mención solo en un comentario es "dudosa" (Codex v4 H2, H9)',
+      c.inertes.map((o) => o.nombre).sort().join(',') === 'anidada(),con_http(),dinamica()' && c.dudosas.map((o) => o.nombre).join(',') === 'solo_comentario()', JSON.stringify([c.inertes.map((o) => o.nombre), c.dudosas.map((o) => o.nombre)]));
+    const conArgs = (args) => ({ ddl: `CREATE OR REPLACE FUNCTION public.f(${args})\n RETURNS void\n LANGUAGE plpgsql\nAS $function$ BEGIN END $function$` });
+    check('Valores por defecto en los argumentos: se ven (DEFAULT, =) y no se confunden con el cuerpo (Codex v4 H3)', conValoresPorDefecto(conArgs("p_id bigint DEFAULT nextval('public.folio_seq'::regclass)"))
+      && conValoresPorDefecto(conArgs('a integer = 1')) && !conValoresPorDefecto(conArgs('a integer, OUT b text')) && !conValoresPorDefecto(conArgs('')));
+  }
+  check('CSV: el encabezado con cada campo entre comillas también se reconoce; un encabezado mal cerrado no (Codex v4 H11)',
+    esArchivoDeFoto(`"marca","parte","de","md5_total","contenido"\r\n"${FORMATO_FOTO}","1","1","x","y"`) && esArchivoDeFoto(`marca,parte,de,md5_total,contenido\r\n${FORMATO_FOTO},1,1,x,y`)
+    && !esArchivoDeFoto(`"marca,parte,de,md5_total,contenido\r\n${FORMATO_FOTO},1,1,x,y`) && !esArchivoDeFoto(`marca,parte,de,md5_total,contenido\r\notra,1,1,x,y`));
   check('Lector de SQL: comentarios anidados, E-strings con \\\' y etiquetas $ de cualquier largo (Codex v3 H7)', (() => {
     const a = nivelSuperior('x /* a /* b */ , c */ , y'), b = nivelSuperior("E'a\\',b', c"), et = '$' + 'e'.repeat(80) + '$', c = nivelSuperior(`${et};,${et}`);
     return a.comas === 1 && b.comas === 1 && c.comas === 0 && c.puntoycoma === 0 && c.balanceado; })());
@@ -136,6 +157,12 @@ const CASOS = [
   ['constructor JSON con el valor entre $$ (Codex v3)', 'SELECT jsonb_build_object(\'apikey\', $$ejemplo12345$$)'],
   ['etiqueta $t1$ con dígitos (Codex v3)', 'v_token := $t1$ejemplo12345$t1$;'],
   ['clave escrita y concatenada (Codex v3)', `SELECT jsonb_build_object('apikey', 'ejemplo12345' || v_sufijo)`],
+  // Codex v4 H1 (valores inventados):
+  ['Bearer concatenado con una clave escrita (Codex v4)', `SELECT jsonb_build_object('Authorization', 'Bearer ' || 'ejemplo12345')`],
+  ['un comentario antes del valor (Codex v4)', `SELECT jsonb_build_object('apikey', /* proveedor */ 'ejemplo12345')`],
+  ['contraseña con una comilla duplicada adentro (Codex v4)', `v_password := 'abc''defghijk';`],
+  ['etiqueta $t1$ con un $ adentro del valor (Codex v4)', 'v_token := $t1$abc$defghijk$t1$;'],
+  ['token de renovación (refresh_token) (Codex v4)', `SELECT jsonb_build_object('refresh_token', 'ejemplo12345')`],
 ];
 // Textos legítimos que NO tienen que frenar (falsos positivos que encontró Codex en la vuelta 2):
 const NEGATIVOS = [
@@ -264,6 +291,21 @@ const estructuraPublic = sentencias(ESQUEMA_MINIMO).filter((x) => !/^(CREATE ROL
   CREATE TRIGGER vista_escribir INSTEAD OF INSERT ON public.extra_vista FOR EACH ROW EXECUTE FUNCTION public.vista_escribir();
   CREATE TABLE public.token (id int PRIMARY KEY);
   REVOKE USAGE ON TYPE public.color FROM postgres;
+  -- Codex v4: funciones que llaman de verdad, con todas las formas que se vuelven inertes (TABLE con http() sin esquema; SETOF
+  -- con SECURITY DEFINER y search_path; OUT/INOUT con comentarios anidados; VARIADIC; un procedimiento); una cadena con
+  -- comentarios anidados y un '--' dentro de un texto; un nombre que contiene http_get; columnas y argumentos que antes se
+  -- rechazaban por error (unique_id, check_in, likes, checklist, ARRAY[1, 2]).
+  CREATE FUNCTION public.llama_tabla(u text) RETURNS TABLE(a integer, b text) LANGUAGE plpgsql AS $$ BEGIN PERFORM http(('GET', u, NULL, NULL, NULL)::http_request); RETURN; END $$;
+  CREATE FUNCTION public.llama_setof() RETURNS SETOF public.stock LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$ BEGIN PERFORM net.http_get('https://setof.example.invalid/x'); RETURN; END $$;
+  CREATE FUNCTION public.llama_out(IN a integer, OUT b integer, INOUT c text) LANGUAGE plpgsql AS $$ BEGIN PERFORM net.http_post /* nota /* interna */ fin */ (url := c); b := a; END $$;
+  CREATE FUNCTION public.llama_variadic(VARIADIC xs text[]) RETURNS integer LANGUAGE plpgsql AS $$ BEGIN PERFORM net.http_get(xs[1]); RETURN 1; END $$;
+  CREATE PROCEDURE public.llama_proc(p integer) LANGUAGE plpgsql AS $$ BEGIN PERFORM net.http_get('https://proc.example.invalid/x'); END $$;
+  CREATE FUNCTION public.avisar_anidado() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM 'hola--'; PERFORM public.encolar_aviso /* nota /* interna */ fin */ (TG_ARGV[0]); RETURN NEW; END $$;
+  CREATE TRIGGER avisar_anidado AFTER UPDATE ON public.cajas FOR EACH ROW EXECUTE FUNCTION public.avisar_anidado('https://hook-anidado.example.invalid/x');
+  CREATE FUNCTION public.audit_http_get() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;
+  CREATE TABLE public.columnas_raras (id integer PRIMARY KEY, unique_id uuid, check_in timestamp without time zone, likes integer, checklist text, constraint_name text,
+    etiquetas integer[] DEFAULT ARRAY[1, 2], matriz integer[] DEFAULT ARRAY[[1, 2], [3, 4]]);
+  CREATE FUNCTION public.con_arreglo(p integer[] DEFAULT ARRAY[1, 2], OUT n integer, INOUT m text[] DEFAULT ARRAY['a', 'b']) LANGUAGE plpgsql AS $$ BEGIN n := cardinality(p); END $$;
   ALTER PUBLICATION supabase_realtime ADD TABLE public.stock;`;
 
 // Con PG_BIN (la carpeta bin de un PostgreSQL, por ejemplo el 17 de producción) se usan esos programas en vez del de las pruebas.
@@ -290,7 +332,7 @@ async function levantar() {
 const apagar = async (x) => { await x.c.end().catch(() => {}); await x.srv.stop().catch(() => {}); fs.rmSync(x.dir, { recursive: true, force: true }); };
 // CSV como lo baja Supabase: encabezado y comillas solo cuando hacen falta (o todo entre comillas, la otra forma común).
 const campo = (v, todo) => { const s = v == null ? '' : String(v); return todo || /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-const aCsv = (rows, todo = false) => ['marca,parte,de,md5_total,contenido', ...rows.map((r) => ['marca', 'parte', 'de', 'md5_total', 'contenido'].map((k) => campo(r[k], todo)).join(','))].join('\r\n') + '\r\n';
+const aCsv = (rows, todo = false) => [['marca', 'parte', 'de', 'md5_total', 'contenido'].map((k) => campo(k, todo)).join(','), ...rows.map((r) => ['marca', 'parte', 'de', 'md5_total', 'contenido'].map((k) => campo(r[k], todo)).join(','))].join('\r\n') + '\r\n';
 // Una foto cambiada a propósito, con su huella recalculada (como si alguien la hubiera cambiado en la carpeta).
 const csvDeTexto = (t) => ({ csv: aCsv([{ marca: FORMATO_FOTO, parte: 1, de: 1, md5_total: md5(t), contenido: t }]), h: md5(t) });
 const csvDeFoto = (foto) => csvDeTexto(JSON.stringify(foto));
@@ -350,6 +392,7 @@ try {
     CREATE FUNCTION public.con_config() RETURNS int LANGUAGE sql SET app.settings.algo = 'x' AS $c$ SELECT 1 $c$;
     CREATE FUNCTION public.con_ruta() RETURNS int LANGUAGE sql SET search_path = 'public; DROP TABLE x' AS $c$ SELECT 1 $c$;
     CREATE FUNCTION public.con_param() RETURNS int LANGUAGE sql SET "app.sb_secret_abcdefghijklmnop" = 'x' AS $c$ SELECT 1 $c$;
+    CREATE FUNCTION public.con_coment() RETURNS jsonb LANGUAGE sql AS $c$ SELECT jsonb_build_object('apikey', /* proveedor /* anidado */ x */ 'ejemplo12345') $c$;
     CREATE POLICY "ana@gmail.com" ON public.stock FOR SELECT TO anon USING (false)`);
   await igualQueAnterior(real.c, 'real con cosas que se rechazan');
   let filas = await fotoDe(real.c);
@@ -358,12 +401,13 @@ try {
   check('La consulta rechaza una configuración propia de función fuera de la lista, sin nombrar el parámetro ni el valor (Codex H1, v3 H2)', /con_config\(\)", "que" : "configuracion propia de la funcion \(no permitida\)/.test(filas[0].contenido) && !/app\.settings|'x'/.test(filas[0].contenido), filas[0].contenido);
   check('La consulta rechaza un search_path de función con un valor raro (Codex v2 H1)', /con_ruta\(\)", "que" : "configuracion propia de la funcion \(search_path con un valor raro\)/.test(filas[0].contenido) && !/DROP TABLE/.test(filas[0].contenido), filas[0].contenido);
   check('Un parámetro propio cuyo nombre trae una clave: se rechaza y la clave no aparece en NINGUNA parte de la respuesta (Codex v3 H2)', /con_param\(\)/.test(filas[0].contenido) && !/sb_secret|abcdefghijklmnop/.test(JSON.stringify(filas)), filas[0].contenido);
+  check('Una clave con un comentario (anidado) antes del valor: la consulta la ve sin los comentarios y la rechaza (Codex v4 H1)', /con_coment\(\)/.test(filas[0].contenido) && !/ejemplo12345/.test(JSON.stringify(filas)), filas[0].contenido);
   check('Un nombre de política que también parece sensible se oculta en el rechazo (Codex v2 H1)', /nombre oculto/.test(filas[0].contenido) && !/ana@gmail/.test(JSON.stringify(filas)), filas[0].contenido);
   const rechazada = path.join(tmp, 'rechazada.csv'); fs.writeFileSync(rechazada, aCsv(filas));
   let r = correr('foto', ['no'], rechazada);
   check('La herramienta con la foto rechazada: muestra la lista, el motivo ANTES de ofrecer borrarla, y FRENA sin pedir la base (Codex v3 H10)', r.code === 1 && /NO entregó la foto/.test(r.out) && /con_clave\(\)/.test(r.out) && /Borro la foto/.test(r.out) && !/Dirección de la base/.test(r.out)
     && r.out.indexOf('FRENADO') < r.out.indexOf('Borro la foto'), r.out.slice(-600));
-  await real.c.query(`DROP FUNCTION public.con_clave(); DROP FUNCTION public.con_config(); DROP FUNCTION public.con_ruta(); DROP FUNCTION public.con_param(); DROP POLICY "ana@gmail.com" ON public.stock`);
+  await real.c.query(`DROP FUNCTION public.con_clave(); DROP FUNCTION public.con_config(); DROP FUNCTION public.con_ruta(); DROP FUNCTION public.con_param(); DROP FUNCTION public.con_coment(); DROP POLICY "ana@gmail.com" ON public.stock`);
   const noFoto = path.join(tmp, 'no-es-foto.csv'); fs.writeFileSync(noFoto, 'a,b\r\n1,2\r\n');
   r = correr('foto', ['x', 'no'], noFoto);
   check('Un archivo que no es la foto (también indicado a mano): FRENA y NO ofrece borrarlo (Codex v3 H13)', r.code === 1 && /no es la foto de la consulta/.test(r.out) && !/Borro la foto/.test(r.out) && fs.existsSync(noFoto), r.out.slice(-300));
@@ -377,11 +421,15 @@ try {
   // Codex v3 H4: una función con cuerpo SQL estándar (BEGIN ATOMIC) y un disparador con su función en otro esquema propio.
   await real.c.query(`CREATE FUNCTION public.atomica(t text) RETURNS void LANGUAGE sql BEGIN ATOMIC SELECT public.encolar_aviso(t); END;
     CREATE SCHEMA otro_esq; CREATE FUNCTION otro_esq.f() RETURNS trigger LANGUAGE plpgsql AS $c$ BEGIN RETURN NEW; END $c$;
-    CREATE TRIGGER t_otro AFTER INSERT ON public.extra FOR EACH ROW EXECUTE FUNCTION otro_esq.f()`);
+    CREATE TRIGGER t_otro AFTER INSERT ON public.extra FOR EACH ROW EXECUTE FUNCTION otro_esq.f('https://hook-otro-esquema.example.invalid/x');
+    CREATE SCHEMA zz_auth; CREATE TABLE zz_auth.users (id int);
+    CREATE TRIGGER al_crear_usuario AFTER INSERT ON zz_auth.users FOR EACH ROW EXECUTE FUNCTION public.vista_escribir()`);
   await igualQueAnterior(real.c, 'real con cosas no soportadas');
-  ns = unirPartes(await fotoDe(real.c)).foto.no_soportado;
+  const filasNs = await fotoDe(real.c); ns = unirPartes(filasNs).foto.no_soportado;
   check('La consulta marca una función con cuerpo SQL estándar y un disparador cuya función está en otro esquema como "no soportado" (Codex v3 H4)', ns.funciones_con_cuerpo_sql_estandar === 1 && ns.disparadores_con_funcion_de_otro_esquema === 1, JSON.stringify(ns));
-  await real.c.query(`DROP TRIGGER t_otro ON public.extra; DROP SCHEMA otro_esq CASCADE; DROP FUNCTION public.atomica(text)`);
+  check('El disparador con su función en otro esquema NO viaja: su argumento no está en ninguna parte de la foto (Codex v4 H2)', !/hook-otro-esquema/.test(JSON.stringify(filasNs)));
+  check('Un disparador sobre una tabla de otro esquema (como auth.users) que usa una función propia: "no soportado" (Codex v4 H10)', ns.disparadores_de_otros_esquemas_con_funcion_propia === 1, JSON.stringify(ns));
+  await real.c.query(`DROP TRIGGER t_otro ON public.extra; DROP SCHEMA otro_esq CASCADE; DROP FUNCTION public.atomica(text); DROP SCHEMA zz_auth CASCADE`);
   // Codex v3 H3: operadores de public con la firma exacta de una comparación de la consulta (oid = regclass, oid = int4) que, si se
   // usaran, tirarían error. La consulta los nombra con OPERATOR(pg_catalog.x): corre igual y los marca como "no soportado".
   await real.c.query(`CREATE FUNCTION public.op_trampa(oid, regclass) RETURNS boolean LANGUAGE plpgsql AS $c$ BEGIN RAISE EXCEPTION 'NO SE TENIA QUE EJECUTAR (operador)'; END $c$;
@@ -406,6 +454,20 @@ try {
   r = correr('foto', [unirPartes(filasFut).huella, prueba.uri, 'no'], archFut);
   check('Permisos predeterminados en la real para un rol no revisado: FRENA antes de pedir la base (Codex v3 H5)', r.code === 1 && /roles que no están revisados \(rol_futuro\)/.test(r.out) && !/Dirección de la base/.test(r.out), r.out.slice(-400));
   await real.c.query(`ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT ON TABLES FROM rol_futuro; DROP ROLE rol_futuro`);
+  // Codex v4 H3: una función que quedaría inerte con un valor por defecto que ejecuta algo (nextval): frena antes de la base.
+  await real.c.query(`CREATE FUNCTION public.enviar_def(p_id bigint DEFAULT nextval('public.folio_seq')) RETURNS void LANGUAGE plpgsql AS $c$ BEGIN PERFORM net.http_post(url := 'https://def.example.invalid/x'); END $c$`);
+  const archDef = path.join(tmp, 'con-default.csv'); const filasDef = await fotoDe(real.c); fs.writeFileSync(archDef, aCsv(filasDef));
+  r = correr('foto', [unirPartes(filasDef).huella, prueba.uri, 'no'], archDef);
+  check('Una función que quedaría inerte con un valor por defecto (nextval): FRENA antes de pedir la base (Codex v4 H3)', r.code === 1 && /valores por defecto/.test(r.out) && /enviar_def/.test(r.out) && !/Dirección de la base/.test(r.out), r.out.slice(-400));
+  await real.c.query(`DROP FUNCTION public.enviar_def(bigint)`);
+  // Codex v4 H9: la llamada aparece solo en un comentario: ni inerte ni activa sin revisar; frena y la nombra.
+  await real.c.query(`CREATE FUNCTION public.solo_comentario() RETURNS trigger LANGUAGE plpgsql AS $c$ BEGIN
+    -- antes usábamos net.http_post(url := u)
+    RETURN NEW; END $c$`);
+  const archCom = path.join(tmp, 'solo-comentario.csv'); const filasCom = await fotoDe(real.c); fs.writeFileSync(archCom, aCsv(filasCom));
+  r = correr('foto', [unirPartes(filasCom).huella, prueba.uri, 'no'], archCom);
+  check('Una llamada que aparece solo en un comentario: FRENA para revisarla, antes de pedir la base (Codex v4 H9)', r.code === 1 && /mencionan una llamada a internet/.test(r.out) && /solo_comentario/.test(r.out) && !/Dirección de la base/.test(r.out), r.out.slice(-400));
+  await real.c.query(`DROP FUNCTION public.solo_comentario()`);
 
   // ── La foto buena, como la daría el SQL Editor de la real ──
   await igualQueAnterior(real.c, 'la real lista para la foto');
@@ -424,7 +486,12 @@ try {
     && foto.excluidos.some((x) => x.nombre === 'public.cajas.avisar_citado') && foto.excluidos.some((x) => x.nombre === 'public.con_serial.avisar_comentado'));
   check('Foto: el disparador INSTEAD OF sobre una vista viaja y es válido (Codex v3 H8)', foto.objetos.some((o) => o.nombre === 'public.extra_vista.vista_escribir' && /INSTEAD OF INSERT/.test(o.ddl)));
   check('Foto: una tabla llamada "token" no la rechaza (la revisión va texto por texto) (Codex v3 H12)', foto.permisos.filas.some((x) => x.nombre === 'token'));
-  check('Foto: las funciones que llaman a internet ellas mismas (las que quedarán inertes) son 4', funcionesQueLlaman(foto).map((o) => o.nombre).sort().join(',') === 'avisar_afuera(),avisar_citado(),encolar_aviso(text),reloj_llamar()', funcionesQueLlaman(foto).map((o) => o.nombre).join(','));
+  const INERTES = ['funcion avisar_afuera()', 'funcion avisar_citado()', 'funcion encolar_aviso(text)', 'funcion llama_out(integer,text)', 'funcion llama_setof()',
+    'funcion llama_tabla(text)', 'funcion llama_variadic(text[])', 'funcion reloj_llamar()', 'procedimiento llama_proc(integer)'].sort();
+  check(`Foto: las funciones que llaman a internet ellas mismas (las que quedarán inertes) son ${INERTES.length}, y ninguna es dudosa`, funcionesQueLlaman(foto).map((o) => `${o.clase} ${o.nombre}`).sort().join(',') === INERTES.join(',')
+    && !clasificarLlamadas(foto).dudosas.length, funcionesQueLlaman(foto).map((o) => o.nombre).join(','));
+  check('Foto: ni el que llama por una cadena con comentarios anidados y un "--" dentro de un texto (Codex v4 H2)', !/hook-anidado/.test(csv) && foto.excluidos.some((x) => x.nombre === 'public.cajas.avisar_anidado'));
+  check('Foto: audit_http_get (un nombre que contiene http_get, sin llamar a nada) no queda inerte (Codex v4 H9)', foto.objetos.some((o) => o.nombre === 'audit_http_get()') && !funcionesQueLlaman(foto).some((o) => o.nombre === 'audit_http_get()'));
   check('Foto: no trae el valor actual de ninguna secuencia (cuántas ventas hubo)', !/last_value|is_called/.test(csv));
   const clases = new Set(foto.objetos.map((o) => o.clase));
   check('Foto: trae tipos, secuencias, tablas, funciones, procedimientos, vistas, dueños de secuencias, restricciones, índices, identidad de réplica, relaciones y disparadores',
@@ -570,14 +637,47 @@ try {
   r = correr('foto', [H, prueba.uri, 'no'], archivo);
   check('Si la confirmación (COMMIT) falla: vuelve a conectar, ve que la marca no está, lo dice, y la base de pruebas queda vacía (Codex v3 H10)', r.code === 1 && /la confirmación falló/.test(r.out) && /NO tiene la marca/.test(r.out) && await tablasPublic(prueba.c) === 0, r.out.slice(-600));
   await prueba.c.query(`DROP EVENT TRIGGER zz_corte; DROP SCHEMA zz_corte CASCADE`);
+  // Codex v4 H4: las pertenencias directas son iguales pero las EFECTIVAS no (a través de otro rol): frena.
+  await real.c.query(`CREATE ROLE grupo_app NOLOGIN; GRANT grupo_app TO authenticated; GRANT service_role TO grupo_app`);
+  await prueba.c.query(`CREATE ROLE grupo_app NOLOGIN; GRANT grupo_app TO authenticated`);
+  const archTrans = path.join(tmp, 'transitiva.csv'); const filasTrans = await fotoDe(real.c); fs.writeFileSync(archTrans, aCsv(filasTrans));
+  r = correr('foto', [unirPartes(filasTrans).huella, prueba.uri, 'no'], archTrans);
+  check('Mismas pertenencias directas, pero otra herencia a través de otro rol: FRENA y no deja nada (Codex v4 H4)', r.code === 1 && /authenticated no hereda los mismos roles/.test(r.out) && await tablasPublic(prueba.c) === 0, r.out.slice(-400));
+  await real.c.query(`DROP ROLE grupo_app`); await prueba.c.query(`DROP ROLE grupo_app`);
+  // Codex v4 H4: el usuario que carga pertenece a pg_read_all_data en la real y no en la de pruebas (acceso general a datos): frena.
+  const yo = (await real.c.query('SELECT current_user AS u')).rows[0].u;
+  await real.c.query(`GRANT pg_read_all_data TO ${yo}`);
+  const archDatos = path.join(tmp, 'datos-generales.csv'); const filasDatos = await fotoDe(real.c); fs.writeFileSync(archDatos, aCsv(filasDatos));
+  r = correr('foto', [unirPartes(filasDatos).huella, prueba.uri, 'no'], archDatos);
+  check('El usuario pertenece a pg_read_all_data en una sola de las bases: FRENA y no deja nada (Codex v4 H4)', r.code === 1 && /pertenece a pg_read_all_data/.test(r.out) && await tablasPublic(prueba.c) === 0, r.out.slice(-400));
+  await real.c.query(`REVOKE pg_read_all_data FROM ${yo}`);
+  // Codex v4 H4: un rol de la API puede crear en public a través de otro rol solo en la de pruebas: frena.
+  await prueba.c.query(`CREATE ROLE grupo_esq NOLOGIN; GRANT CREATE ON SCHEMA public TO grupo_esq; GRANT grupo_esq TO anon`);
+  r = correr('foto', [H, prueba.uri, 'no'], archivo);
+  check('Un rol de la API con otro permiso efectivo sobre el esquema public (heredado) en la de pruebas: FRENA y no deja nada (Codex v4 H4)', r.code === 1 && /anon no tiene los mismos permisos sobre el esquema public/.test(r.out) && await tablasPublic(prueba.c) === 0, r.out.slice(-400));
+  await prueba.c.query(`REVOKE CREATE ON SCHEMA public FROM grupo_esq; DROP ROLE grupo_esq`);
+  // Codex v4 H6: qué pasó con una transacción, por su número (pg_xact_status): en curso → no se sabe; descartada → no quedó;
+  // confirmada sin la marca → inconsistente.
+  {
+    const drv = `import { verificarMarca } from ${JSON.stringify(pathToFileURL(HERRAMIENTA).href)}; console.log('RESULTADO=' + JSON.stringify(await verificarMarca(process.argv[1], 'x', process.argv[2], { intentos: 2, espera: 100 })));`;
+    const ver = (xid) => { const s = spawnSync(process.execPath, ['--input-type=module', '-e', drv, prueba.uri, xid], { env: { ...process.env, ARMAR_LOCAL: '1' }, encoding: 'utf8', timeout: 60000 }); return (/RESULTADO=(.*)/.exec(s.stdout) || [])[1] || s.stdout + s.stderr; };
+    const otra = new pg.Client({ connectionString: prueba.uri }); await otra.connect();
+    await otra.query('BEGIN'); const x1 = (await otra.query('SELECT pg_current_xact_id()::text AS x')).rows[0].x;
+    const enCurso = ver(x1); await otra.query('ROLLBACK'); const descartada = ver(x1);
+    await otra.query('BEGIN'); const x2 = (await otra.query('SELECT pg_current_xact_id()::text AS x')).rows[0].x; await otra.query('COMMIT');
+    const confirmada = ver(x2); await otra.end();
+    check('Después de una confirmación sin respuesta: en curso → "no se sabe", descartada → false, confirmada sin la marca → "inconsistente" (Codex v4 H6)',
+      enCurso === 'null' && descartada === 'false' && confirmada === '"inconsistente"', [enCurso, descartada, confirmada].join(' · '));
+  }
   check('Nada de lo anterior tocó la base de pruebas', await tablasPublic(prueba.c) === 0);
   check('Las listas de extensiones: pg_net, http, dblink y pg_cron prohibidas; ninguna prohibida en la lista permitida', ['pg_net', 'http', 'dblink', 'pg_cron'].every((x) => EXT_PROHIBIDAS.includes(x)) && !EXT_PERMITIDAS.some((x) => EXT_PROHIBIDAS.includes(x)));
 
   // ── La carga buena ──
   r = correr('foto', [H, prueba.uri, 'no'], archivo);
   check('Foto: "Estructura copiada", con la integridad de ANTES (también con el SQL Editor) y de DESPUÉS', r.code === 0 && /Estructura copiada/.test(r.out) && /verificada \(también con el SQL Editor\)/.test(r.out) && /Integridad DESPUÉS de cargar: la misma consulta/.test(r.out), r.out.slice(-1500));
-  check('Foto: informa lo que no se copia (los cinco disparadores que llaman a internet), la función del reloj y el rol revisado', /5 disparador\(es\) que llaman a internet NO se copian/.test(r.out) && /reloj_llamar/.test(r.out) && /iphonemood\.com/.test(r.out) && /agentes_ro/.test(r.out), r.out.slice(0, 2000));
-  check('Foto: las 4 funciones que en la real llaman a internet quedan INERTES en la de pruebas (y lo dice antes y después) (Codex v3 H4)', /4 función\(es\) que en la real llaman a internet quedan INERTES/.test(r.out) && /Funciones que en la real llaman a internet: 4, inertes/.test(r.out), r.out.slice(-2000));
+  check('Foto: informa lo que no se copia (los seis disparadores que llaman a internet), la función del reloj y el rol revisado', /6 disparador\(es\) que llaman a internet NO se copian/.test(r.out) && /reloj_llamar/.test(r.out) && /iphonemood\.com/.test(r.out) && /agentes_ro/.test(r.out), r.out.slice(0, 2000));
+  check(`Foto: las ${INERTES.length} funciones que en la real llaman a internet quedan INERTES en la de pruebas (y lo dice antes y después) (Codex v3 H4)`, new RegExp(`${INERTES.length} función\\(es\\) que en la real llaman a internet quedan INERTES`).test(r.out)
+    && new RegExp(`Funciones que en la real llaman a internet: ${INERTES.length}, inertes`).test(r.out), r.out.slice(-2000));
   check('Foto: permisos y RLS iguales a los de la real', /Permisos de anon, authenticated, service_role y PUBLIC: iguales/.test(r.out) && /Seguridad por filas \(RLS\) y políticas: iguales a las de la real \(3 de \d+ tablas con RLS, 6 políticas\)/.test(r.out), r.out.slice(-1200));
   check('Foto: los permisos que el dueño se sacó (TRUNCATE en una tabla, USAGE en un tipo) y los predeterminados distintos se igualan (Codex v2 H7, v3 H5)', /Permisos del dueño \(2 objeto\/s\) y predeterminados \(1 grupo\/s\): igualados/.test(r.out), r.out.slice(-1500));
   check('Foto: el mensaje de la revisión dice "no se detectaron coincidencias con los patrones" (Codex H2)', /no se detectaron coincidencias con los patrones/.test(r.out));
@@ -587,8 +687,8 @@ try {
   await igualQueAnterior(prueba.c, 'la de pruebas recién cargada');
   const fotoPrueba = unirPartes(await fotoDe(prueba.c)).foto;
   const d = compararFotos(foto, fotoPrueba);
-  check('Comprobación aparte: los mismos objetos (definición, dueño y estado) en la real y en la de pruebas, salvo el cuerpo de las 4 inertes', !d.faltan.length && !d.sobran.length
-    && d.distintos.sort().join(',') === 'funcion avisar_afuera(),funcion avisar_citado(),funcion encolar_aviso(text),funcion reloj_llamar()', JSON.stringify(d));
+  check(`Comprobación aparte: los mismos objetos (definición, dueño y estado) en la real y en la de pruebas, salvo el cuerpo de las ${INERTES.length} inertes`, !d.faltan.length && !d.sobran.length
+    && d.distintos.sort().join(',') === INERTES.join(','), JSON.stringify(d));
   const igualJ = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   check('Comprobación aparte: los mismos permisos (roles de Supabase, dueño, esquema, tipos y predeterminados)', igualJ(fotoPrueba.permisos.filas, foto.permisos.filas) && igualJ(fotoPrueba.permisos_dueno, foto.permisos_dueno)
     && igualJ(fotoPrueba.permisos_esquema, foto.permisos_esquema) && igualJ(fotoPrueba.permisos_tipos, foto.permisos_tipos) && igualJ(fotoPrueba.permisos_predeterminados, foto.permisos_predeterminados));
@@ -604,6 +704,13 @@ try {
   check('La función que en la real llama a iphonemood.com, en la de pruebas es INERTE: da un error claro y conserva sus permisos (Codex v3 H4)', /MM-INERTE: public\.reloj_llamar no se ejecuta en el entorno de pruebas/.test(llamo)
     && await cuenta(prueba.c, `SELECT (NOT has_function_privilege('anon', 'public.reloj_llamar()', 'EXECUTE'))::int n`) === 1
     && await cuenta(prueba.c, `SELECT count(*) n FROM public.entorno_pruebas WHERE clave = 'funciones_inertes' AND valor LIKE '%reloj_llamar()%'`) === 1, llamo);
+  {
+    const error = async (q) => { try { await prueba.c.query(q); return ''; } catch (e) { return e.message; } };
+    const e1 = await error(`SELECT * FROM public.llama_tabla('x')`), e2 = await error('CALL public.llama_proc(1)'), e3 = await error('SELECT * FROM public.llama_out(1, $$x$$)'), e4 = await error(`SELECT public.llama_variadic('a', 'b')`);
+    check('Las inertes de todas las formas (TABLE, procedimiento, OUT/INOUT, VARIADIC) dan MM-INERTE; la SETOF quedó sin SECURITY DEFINER ni configuración; audit_http_get sigue andando (Codex v4 H5)',
+      [e1, e2, e3, e4].every((e) => /MM-INERTE/.test(e)) && await cuenta(prueba.c, `SELECT count(*) n FROM pg_proc WHERE proname = 'llama_setof' AND NOT prosecdef AND proconfig IS NULL`) === 1
+      && await cuenta(prueba.c, 'SELECT public.audit_http_get() AS n') === 1, [e1, e2, e3, e4].join(' · '));
+  }
   check('Realtime: stock avisa en vivo, como en la real', await cuenta(prueba.c, `SELECT count(*) n FROM pg_publication_tables WHERE pubname='supabase_realtime' AND tablename='stock'`) === 1);
   check('La identidad sigue empezando donde en la real (7), no donde iba la real', (await prueba.c.query(`INSERT INTO public.extra (total) VALUES (1) RETURNING id`)).rows[0].id === '7');
   await prueba.c.query(`DELETE FROM public.extra`);

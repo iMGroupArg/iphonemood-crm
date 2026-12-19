@@ -475,7 +475,20 @@ try {
       '$a$ $b$ x $b$ $a$', '$ñ$x$ñ$', 'a$b$c', '$1 + $2', '$$', '$q$ sin cerrar', '-- c\nx', '-- c\r\nx', '-- c\rx', 'a--b', 'a - -b', '/* a /* b */ c */ x', '/*/ x */ y', '/* ** */ z', '**/',
       '/* sin cerrar', 'x /* a */ /* b */ y', "'--' -- c\n'v'", "'/*' /* c */ '*/'", "E'\\\\' 'x'", "'😀😀😀😀'", '"😀"', '$😀$x$😀$', "SELECT 'a'\n'b'", '\\', 'x\\y', "E'\\\n'",
       "v_token := E'abc\\\ndefghijk';", "PERFORM -cron.schedule('* * * * *', TG_ARGV[0]);", "PERFORM '/*'; PERFORM cron /* nota */ .schedule('a'); PERFORM '*/';", '"a"."b"("c")', "'a'::text || 'b'",
-      "$f$ $g$ $f$", "$$ '' $$", '-', '/', '*', '-/', '/-', "E'\\'", "'\\'", 'x"y', "$a$b$a$c$a$"];
+      "$f$ $g$ $f$", "$$ '' $$", '-', '/', '*', '-/', '/-', "E'\\'", "'\\'", 'x"y', "$a$b$a$c$a$",
+      // Codex v7 H1: continuación de un E'...' (como xqs de PostgreSQL).
+      "SELECT E'a'\n'b\\'c'", "SELECT jsonb_build_array(E'a'\n'b\\'--', jsonb_build_object('apikey', /* nota */ 'ejemplo12345'))",
+      "BEGIN\n  PERFORM E'a'\n'b\\'--'; PERFORM cron /* nota */ .schedule('* * * * *', TG_ARGV[0]);\n  RETURN NEW;\nEND", "E'a' -- c\n  'b\\'c'", "E'a' /* c */\n'b\\'c'",
+      "E'a'\r\n'b\\'c'", "E'a'\n\n  'x\\'y' 'z'", "E'a' 'b'", "E'a'\nE'b\\'c'", "E'a' x\n'b'", "E'a'\n -- uno\n -- dos\n'b\\'c'", "'a'\n'b\\'c'"];
+    // Codex v7 (prueba 26): delimitadores justo en los bordes de las listas de a 50 piezas.
+    for (const pos of [47, 48, 49, 50, 51, 97, 98, 99, 100, 101]) for (const tk of ['--c\n', '/* c */', "''", '""', "E'\\''", "$t$ x $t$", "'a''b'", "E'a'\n'b\\'c'"]) BORDES.push(`x${'-y'.repeat(pos)}${tk} z`);
+    // Y JS contra el resultado esperado escrito a mano (la igualdad PG/JS no descubre un error compartido).
+    const ESPERADOS = [["SELECT E'a'\n'b\\'c'", "SELECT E'a'\n'b\\''c'", true],
+      ["SELECT jsonb_build_array(E'a'\n'b\\'--', jsonb_build_object('apikey', /* nota */ 'ejemplo12345'))", "SELECT jsonb_build_array(E'a'\n'b\\''--', jsonb_build_object('apikey',    'ejemplo12345'))", true],
+      ["E'a' -- c\n  'b\\'c'", "E'a' \n  'b\\''c'", true], ["E'a' /* c */\n'b\\'c'", "E'a'   \n'b\\'c'", false], ["'a'\n'b\\'c'", "'a'\n'b\\'c'", false],
+      ["x $q$ it's -- no $q$ -- si\ny", "x ' it''s -- no ' \ny", true], ['/* a /* b */ c */x', '  x', true], ["E'\\\\'", "E'\\\\'", true]];
+    const malEsperados = ESPERADOS.filter(([t, n1, ok]) => { const j = normalizarSql(t); return j.n1 !== n1 || j.ok !== ok; }).map(([t]) => JSON.stringify(t));
+    check('Lector: resultados esperados escritos a mano (continuación de E, comentarios, $etiqueta$) (Codex v7 H1)', malEsperados.length === 0, malEsperados.join(' · '));
     const ini = SQL_FOTO.indexOf('lex_piezas AS MATERIALIZED ('), fin = SQL_FOTO.indexOf('-- Funciones propias que mencionan una llamada');
     const lexSql = SQL_FOTO.slice(ini, fin).trim().replace(/,$/, '');
     const corpus = [...textos, ...DEL_REPO.filter((o) => o.clase === 'funcion' || o.clase === 'procedimiento').map((o) => cuerpoDe(o.ddl)), ...BORDES];

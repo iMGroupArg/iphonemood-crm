@@ -134,15 +134,21 @@ lex(oid, n, e, tag, prof, salta, blq, o1, o2) AS (
          ''::pg_catalog.text COLLATE pg_catalog."C", ''::pg_catalog.text COLLATE pg_catalog."C" FROM funcs f
   UNION ALL
   SELECT l.oid, p.n,
-         CASE WHEN k.k OPERATOR(pg_catalog.=) ANY (ARRAY['abre_s', 'abre_e', 'abre_i', 'abre_d', 'abre_l', 'abre_b']) THEN pg_catalog.substr(k.k, 6, 1)
-              WHEN k.k OPERATOR(pg_catalog.=) ANY (ARRAY['cierra', 'cierra_d', 'fin_l']) THEN 'c'
+         -- p: recien cerrado un E'...' (sin salto de linea todavia); q: ya hubo uno; m: comentario -- dentro de esa zona. Espacios,
+         -- saltos y comentarios -- la mantienen; un /* */ o cualquier otro codigo la termina (como el estado xqs de PostgreSQL).
+         CASE WHEN k.k OPERATOR(pg_catalog.=) ANY (ARRAY['abre_s', 'abre_e', 'abre_i', 'abre_d', 'abre_b']) THEN pg_catalog.substr(k.k, 6, 1)
+              WHEN k.k OPERATOR(pg_catalog.=) 'abre_l' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) ANY (ARRAY['p', 'q']) THEN 'm' ELSE 'l' END
+              WHEN k.k OPERATOR(pg_catalog.=) 'cierra' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) 'e' AND p.r OPERATOR(pg_catalog.~) '^[ \t\f\v]*$' THEN 'p' ELSE 'c' END
+              WHEN k.k OPERATOR(pg_catalog.=) 'fin_l' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) 'm' AND p.r OPERATOR(pg_catalog.~) '^[ \t\f\v]*$' THEN 'q' ELSE 'c' END
+              WHEN k.k OPERATOR(pg_catalog.=) 'codigo' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) ANY (ARRAY['p', 'q']) AND p.c OPERATOR(pg_catalog.=) ANY (ARRAY[E'\n', E'\r']) AND p.r OPERATOR(pg_catalog.~) '^[ \t\f\v]*$' THEN 'q' ELSE 'c' END
+              WHEN k.k OPERATOR(pg_catalog.=) 'cierra_d' THEN 'c'
               WHEN k.k OPERATOR(pg_catalog.=) 'menos_b' AND l.prof OPERATOR(pg_catalog.=) 1 THEN 'c'
               ELSE l.e END,
          CASE WHEN k.k OPERATOR(pg_catalog.=) 'abre_d' THEN p.r WHEN k.k OPERATOR(pg_catalog.=) 'cierra_d' THEN '' ELSE l.tag END,
          CASE WHEN k.k OPERATOR(pg_catalog.=) 'abre_b' THEN 1 WHEN k.k OPERATOR(pg_catalog.=) 'mas_b' THEN l.prof OPERATOR(pg_catalog.+) 1 WHEN k.k OPERATOR(pg_catalog.=) 'menos_b' THEN l.prof OPERATOR(pg_catalog.-) 1 ELSE l.prof END,
          k.k OPERATOR(pg_catalog.=) ANY (ARRAY['abre_d', 'abre_l', 'abre_b', 'esc', 'doble', 'cierra_d', 'mas_b', 'menos_b']),
          y.a,
-         CASE WHEN k.k OPERATOR(pg_catalog.=) 'resto' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) ANY (ARRAY['c', 's', 'e', 'i', 'd']) THEN p.r ELSE '' END
+         CASE WHEN k.k OPERATOR(pg_catalog.=) 'resto' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) ANY (ARRAY['c', 'p', 'q', 's', 'e', 'i', 'd']) THEN p.r ELSE '' END
            WHEN k.k OPERATOR(pg_catalog.=) 'codigo' THEN p.t
            WHEN k.k OPERATOR(pg_catalog.=) 'abre_s' THEN '''' OPERATOR(pg_catalog.||) p.r WHEN k.k OPERATOR(pg_catalog.=) 'abre_e' THEN '''' OPERATOR(pg_catalog.||) p.r WHEN k.k OPERATOR(pg_catalog.=) 'abre_i' THEN '"' OPERATOR(pg_catalog.||) p.r
            WHEN k.k OPERATOR(pg_catalog.=) 'abre_d' THEN '''' WHEN k.k OPERATOR(pg_catalog.=) 'abre_l' THEN '' WHEN k.k OPERATOR(pg_catalog.=) 'abre_b' THEN ' '
@@ -154,7 +160,7 @@ lex(oid, n, e, tag, prof, salta, blq, o1, o2) AS (
            WHEN k.k OPERATOR(pg_catalog.=) 'fin_l' THEN p.t
            WHEN k.k OPERATOR(pg_catalog.=) 'menos_b' THEN CASE WHEN l.prof OPERATOR(pg_catalog.=) 1 THEN ' ' ELSE '' END
            ELSE '' END,
-         CASE WHEN k.k OPERATOR(pg_catalog.=) 'resto' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) 'c' THEN p.r WHEN l.e OPERATOR(pg_catalog.=) 'i' THEN pg_catalog.regexp_replace(p.r, '[^A-Za-z0-9_$\u0080-\U0010FFFF]', '~', 'g') ELSE '' END
+         CASE WHEN k.k OPERATOR(pg_catalog.=) 'resto' THEN CASE WHEN l.e OPERATOR(pg_catalog.=) ANY (ARRAY['c', 'p', 'q']) THEN p.r WHEN l.e OPERATOR(pg_catalog.=) 'i' THEN pg_catalog.regexp_replace(p.r, '[^A-Za-z0-9_$\u0080-\U0010FFFF]', '~', 'g') ELSE '' END
            WHEN k.k OPERATOR(pg_catalog.=) 'codigo' THEN p.t
            WHEN k.k OPERATOR(pg_catalog.=) 'abre_s' THEN '''~' WHEN k.k OPERATOR(pg_catalog.=) 'abre_e' THEN '''~' WHEN k.k OPERATOR(pg_catalog.=) 'abre_d' THEN '''~'
            WHEN k.k OPERATOR(pg_catalog.=) 'abre_i' THEN pg_catalog.regexp_replace(p.r, '[^A-Za-z0-9_$\u0080-\U0010FFFF]', '~', 'g')
@@ -173,7 +179,8 @@ lex(oid, n, e, tag, prof, salta, blq, o1, o2) AS (
                           FROM (SELECT y.a[(l.n OPERATOR(pg_catalog.%) 50) OPERATOR(pg_catalog.+) 2] AS t, y.a[(l.n OPERATOR(pg_catalog.%) 50) OPERATOR(pg_catalog.+) 1] AS ant, y.a[(l.n OPERATOR(pg_catalog.%) 50) OPERATOR(pg_catalog.+) 3] AS sig OFFSET 0) q
                          WHERE q.t IS NOT NULL) p
     CROSS JOIN LATERAL (SELECT CASE WHEN l.salta THEN 'resto'
-      WHEN l.e OPERATOR(pg_catalog.=) 'c' THEN CASE WHEN p.c OPERATOR(pg_catalog.=) '''' AND coalesce(p.ant, '') OPERATOR(pg_catalog.~) '(^|[^A-Za-z0-9_$\u0080-\U0010FFFF])[Ee]$' THEN 'abre_e'
+      WHEN l.e OPERATOR(pg_catalog.=) ANY (ARRAY['c', 'p', 'q']) THEN CASE WHEN p.c OPERATOR(pg_catalog.=) '''' AND l.e OPERATOR(pg_catalog.=) 'q' THEN 'abre_e'
+        WHEN p.c OPERATOR(pg_catalog.=) '''' AND coalesce(p.ant, '') OPERATOR(pg_catalog.~) '(^|[^A-Za-z0-9_$\u0080-\U0010FFFF])[Ee]$' THEN 'abre_e'
         WHEN p.c OPERATOR(pg_catalog.=) '''' THEN 'abre_s'
         WHEN p.c OPERATOR(pg_catalog.=) '"' THEN 'abre_i'
         WHEN p.c OPERATOR(pg_catalog.=) '$' AND p.sig OPERATOR(pg_catalog.=) '$' AND p.t OPERATOR(pg_catalog.~) '^\$([A-Za-z_\u0080-\U0010FFFF][A-Za-z0-9_\u0080-\U0010FFFF]*)?$'
@@ -185,13 +192,13 @@ lex(oid, n, e, tag, prof, salta, blq, o1, o2) AS (
         WHEN p.c OPERATOR(pg_catalog.=) CASE WHEN l.e OPERATOR(pg_catalog.=) 'i' THEN '"' ELSE '''' END THEN CASE WHEN p.largo OPERATOR(pg_catalog.=) 1 AND p.sig OPERATOR(pg_catalog.=) p.c THEN 'doble' ELSE 'cierra' END
         ELSE 'contenido' END
       WHEN l.e OPERATOR(pg_catalog.=) 'd' THEN CASE WHEN p.c OPERATOR(pg_catalog.=) '$' AND p.sig OPERATOR(pg_catalog.=) '$' AND p.t OPERATOR(pg_catalog.=) ('$' OPERATOR(pg_catalog.||) l.tag) THEN 'cierra_d' ELSE 'contenido' END
-      WHEN l.e OPERATOR(pg_catalog.=) 'l' THEN CASE WHEN p.c OPERATOR(pg_catalog.=) ANY (ARRAY[E'\n', E'\r']) THEN 'fin_l' ELSE 'nada' END
+      WHEN l.e OPERATOR(pg_catalog.=) ANY (ARRAY['l', 'm']) THEN CASE WHEN p.c OPERATOR(pg_catalog.=) ANY (ARRAY[E'\n', E'\r']) THEN 'fin_l' ELSE 'nada' END
       ELSE CASE WHEN p.t OPERATOR(pg_catalog.=) '/' AND p.sig OPERATOR(pg_catalog.=) '*' THEN 'mas_b' WHEN p.t OPERATOR(pg_catalog.=) '*' AND p.sig OPERATOR(pg_catalog.=) '/' THEN 'menos_b' ELSE 'nada' END
     END AS k) k
 ),
 lex_res AS (
   SELECT l.oid, pg_catalog.string_agg(l.o1, '' ORDER BY l.n) AS n1, pg_catalog.string_agg(l.o2, '' ORDER BY l.n) AS n2,
-         (pg_catalog.array_agg(l.e ORDER BY l.n DESC))[1] OPERATOR(pg_catalog.=) ANY (ARRAY['c', 'l']) AND NOT (pg_catalog.array_agg(l.salta ORDER BY l.n DESC))[1] AS ok
+         (pg_catalog.array_agg(l.e ORDER BY l.n DESC))[1] OPERATOR(pg_catalog.=) ANY (ARRAY['c', 'l', 'p', 'q', 'm']) AND NOT (pg_catalog.array_agg(l.salta ORDER BY l.n DESC))[1] AS ok
     FROM lex l GROUP BY l.oid
 ),
 -- Funciones propias que mencionan una llamada a internet en su cuerpo: tal cual (tambien en comentarios y textos), sin

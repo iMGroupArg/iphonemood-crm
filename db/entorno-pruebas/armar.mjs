@@ -763,8 +763,10 @@ export function normalizarSql(texto) {
     const t = ps[k], c = t.slice(0, 1), r = t.slice(1), ant = k ? ps[k - 1] : '', sig = k + 1 < ps.length ? ps[k + 1].slice(0, 1) : null, largo = t.length;
     let q;
     if (salta) q = 'resto';
-    else if (e === 'c') {
-      if (c === "'" && RE_PREFIJO_E.test(ant)) q = 'abre_e';
+    else if (e === 'c' || e === 'p' || e === 'q') {
+      // q: después de cerrar un E'...' ya hubo un salto de línea: una comilla CONTINÚA el mismo texto E (como xqs de PostgreSQL).
+      if (c === "'" && e === 'q') q = 'abre_e';
+      else if (c === "'" && RE_PREFIJO_E.test(ant)) q = 'abre_e';
       else if (c === "'") q = 'abre_s';
       else if (c === '"') q = 'abre_i';
       else if (c === '$' && sig === '$' && RE_ETIQUETA.test(t) && !RE_FIN_NOMBRE.test(ant)) q = 'abre_d';
@@ -776,12 +778,12 @@ export function normalizarSql(texto) {
       else if (c === (e === 'i' ? '"' : "'")) q = largo === 1 && sig === c ? 'doble' : 'cierra';
       else q = 'contenido';
     } else if (e === 'd') q = c === '$' && sig === '$' && t === `$${tag}` ? 'cierra_d' : 'contenido';
-    else if (e === 'l') q = c === '\n' || c === '\r' ? 'fin_l' : 'nada';
+    else if (e === 'l' || e === 'm') q = c === '\n' || c === '\r' ? 'fin_l' : 'nada';
     else q = t === '/' && sig === '*' ? 'mas_b' : t === '*' && sig === '/' ? 'menos_b' : 'nada';
     const sinNombre = (x) => x.replace(NO_NOMBRE, '~');
     let a1 = '', a2 = '', a3 = '';
     switch (q) {
-      case 'resto': a1 = ['c', 's', 'e', 'i', 'd'].includes(e) ? r : ''; a2 = e === 'c' ? r : e === 'i' ? sinNombre(r) : ''; a3 = e === 'c' || e === 'i' ? r : ''; break;
+      case 'resto': { const cod = e === 'c' || e === 'p' || e === 'q'; a1 = cod || ['s', 'e', 'i', 'd'].includes(e) ? r : ''; a2 = cod ? r : e === 'i' ? sinNombre(r) : ''; a3 = cod || e === 'i' ? r : ''; break; }
       case 'codigo': a1 = a2 = a3 = t; break;
       case 'abre_s': case 'abre_e': a1 = `'${r}`; a2 = a3 = "'~"; break;
       case 'abre_i': a1 = `"${r}`; a2 = sinNombre(r); a3 = `"${r}`; break;
@@ -798,13 +800,20 @@ export function normalizarSql(texto) {
     }
     o1.push(a1); o2.push(a2); o3.push(a3);
     // El estado nuevo (igual que en la consulta).
-    if (['abre_s', 'abre_e', 'abre_i', 'abre_d', 'abre_l', 'abre_b'].includes(q)) e = q.slice(5, 6);
-    else if (['cierra', 'cierra_d', 'fin_l'].includes(q) || (q === 'menos_b' && prof === 1)) e = 'c';
+    // p: recién cerrado un E'...' (sin salto de línea todavía); q: ya hubo uno; m: comentario -- dentro de esa zona. Espacios,
+    // saltos y comentarios -- la mantienen; un /* */ o cualquier otro código la termina.
+    const horiz = /^[ \t\f\v]*$/.test(r);
+    if (['abre_s', 'abre_e', 'abre_i', 'abre_d', 'abre_b'].includes(q)) e = q.slice(5, 6);
+    else if (q === 'abre_l') e = e === 'p' || e === 'q' ? 'm' : 'l';
+    else if (q === 'cierra') e = e === 'e' && horiz ? 'p' : 'c';
+    else if (q === 'fin_l') e = e === 'm' && horiz ? 'q' : 'c';
+    else if (q === 'codigo') e = (e === 'p' || e === 'q') && (c === '\n' || c === '\r') && horiz ? 'q' : 'c';
+    else if (q === 'cierra_d' || (q === 'menos_b' && prof === 1)) e = 'c';
     if (q === 'abre_d') tag = r; else if (q === 'cierra_d') tag = '';
     if (q === 'abre_b') prof = 1; else if (q === 'mas_b') prof++; else if (q === 'menos_b') prof--;
     salta = ['abre_d', 'abre_l', 'abre_b', 'esc', 'doble', 'cierra_d', 'mas_b', 'menos_b'].includes(q);
   }
-  return { n1: o1.join(''), n2: o2.join(''), n3: o3.join(''), ok: (e === 'c' || e === 'l') && !salta };
+  return { n1: o1.join(''), n2: o2.join(''), n3: o3.join(''), ok: ['c', 'l', 'p', 'q', 'm'].includes(e) && !salta };
 }
 /** Sin comentarios (con el lector de SQL), el cuerpo de una definición: los textos quedan tal cual, como '...'. */
 export const sinComentariosSql = (s) => normalizarSql(cuerpoDe(s)).n1;

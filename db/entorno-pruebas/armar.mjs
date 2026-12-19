@@ -116,6 +116,8 @@ function conexion(uri, { soloLectura = false } = {}) {
     options: soloLectura ? '-c default_transaction_read_only=on' : undefined,
     application_name: 'mm-entorno-pruebas',
     statement_timeout: 120000,
+    connectionTimeoutMillis: 20000, // si la base no responde al conectar, no se queda esperando para siempre
+    query_timeout: 150000,
   });
 }
 
@@ -374,7 +376,8 @@ const NO_SOPORTADO = ['tablas_particionadas', 'herencia', 'vistas_materializadas
   'identidad_con_otro_tipo', 'indices_invalidos', 'identidad_replica_sin_indice', 'disparadores_internos_cambiados', 'publicacion_filtrada', 'publicacion_de_todas_las_tablas', 'publicacion_por_esquema',
   'disparadores_de_otros_esquemas_con_funcion_propia'];
 // Roles predefinidos que dan acceso a TODOS los datos aunque no aparezcan en ningún permiso (Codex v4 H4).
-const ROLES_DATOS_GENERALES = ['pg_read_all_data', 'pg_write_all_data'];
+const ROLES_DATOS_GENERALES = ['pg_read_all_data', 'pg_write_all_data', 'pg_maintain'];
+const POR_EXCLUSION = ['externa', 'llama', 'cadena', 'condicion'];
 const PRIVS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'USAGE', 'EXECUTE', 'MAINTAIN', 'CREATE'];
 const ROLES_FOTO = ['PUBLIC', 'anon', 'authenticated', 'service_role'];
 const TIPOS_PERMISO = ['TABLE', 'SEQUENCE', 'FUNCTION', 'PROCEDURE'];
@@ -491,7 +494,8 @@ export function fotoDeCsv(texto) {
 const RE_DOLAR = /\$([A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$/y;
 // Opciones: textos=false deja el contenido de los textos tal cual (solo saltea comentarios); dolarTransparente=true no toma
 // $etiqueta$ como comienzo de un texto (para leer el cuerpo de una función, que va entre $function$, como código).
-export function esqueleto(s, { textos = true, dolarTransparente = false } = {}) {
+// nombres=true deja los nombres entre comillas dobles ("net"."http_post") tal cual aunque tape los textos.
+export function esqueleto(s, { textos = true, dolarTransparente = false, nombres = false } = {}) {
   s = String(s); const out = s.split(''); const n = out.length; let i = 0, ok = true;
   const tapar = (a, b, x) => { for (let k = a; k < b; k++) if (out[k] !== '\n') out[k] = x; };
   while (i < n) {
@@ -517,8 +521,8 @@ export function esqueleto(s, { textos = true, dolarTransparente = false } = {}) 
     if (c === '"') {
       let j = i + 1, cerro = false;
       while (j < n) { if (s[j] === '"' && s[j + 1] === '"') { j += 2; continue; } if (s[j] === '"') { cerro = true; break; } j++; }
-      if (!cerro) { ok = false; if (textos) tapar(i + 1, n, '_'); break; }
-      if (textos) tapar(i + 1, j, '_'); i = j + 1; continue;
+      if (!cerro) { ok = false; if (textos && !nombres) tapar(i + 1, n, '_'); break; }
+      if (textos && !nombres) tapar(i + 1, j, '_'); i = j + 1; continue;
     }
     if (c === '$' && !/[A-Za-z0-9_$]/.test(s[i - 1] || ' ')) {
       RE_DOLAR.lastIndex = i; const m = RE_DOLAR.exec(s);
@@ -672,7 +676,8 @@ export function validarFoto(f) {
     if (conDueno ? !esTexto(o.dueno) : o.dueno !== null) { mal.push(`dueño raro en ${k}`); break; }
     if (o.clase === 'disparador' ? !['O', 'D', 'R', 'A'].includes(o.estado) : o.estado !== null) { mal.push(`estado raro en ${k}`); break; }
   }
-  if (!Array.isArray(f.excluidos) || f.excluidos.some((x) => !exactas(x, ['clase', 'nombre', 'motivo']) || !esTexto(x.nombre) || !esTexto(x.motivo)) || repetidos(f.excluidos || [], (x) => x.nombre)) mal.push('excluidos con un formato raro');
+  if (!Array.isArray(f.excluidos) || f.excluidos.some((x) => !exactas(x, ['clase', 'nombre', 'motivo', 'funcion', 'por']) || !esTexto(x.nombre) || !esTexto(x.motivo) || !esTexto(x.funcion) || !POR_EXCLUSION.includes(x.por))
+    || repetidos(f.excluidos || [], (x) => x.nombre)) mal.push('excluidos con un formato raro');
   const P = f.permisos;
   if (!exactas(P, ['objetos', 'filas']) || !Array.isArray(P.objetos) || !Array.isArray(P.filas)
     || P.objetos.some((o) => !exactas(o, ['tipo', 'nombre']) || !TIPOS_PERMISO.includes(o.tipo) || !nombreObjetoPermiso(o.tipo, o.nombre)) || repetidos(P.objetos, (o) => `${o.tipo} ${o.nombre}`)
@@ -693,7 +698,7 @@ export function validarFoto(f) {
   if (!Array.isArray(f.roles) || f.roles.some((r) => !exactas(r, ['rol', 'super', 'bypassrls', 'hereda', 'miembro_de', 'efectivos', 'esquema']) || !esTexto(r.rol) || !esBool(r.super) || !esBool(r.bypassrls) || !esBool(r.hereda)
     || !Array.isArray(r.miembro_de) || r.miembro_de.some((x) => !miembro(x)) || repetidos(r.miembro_de, (x) => x.rol)
     || !Array.isArray(r.efectivos) || r.efectivos.some((x) => !efectivo(x)) || repetidos(r.efectivos, (x) => x.rol)
-    || !exactas(r.esquema, ['usage', 'create']) || !esBool(r.esquema.usage) || !esBool(r.esquema.create)) || repetidos(f.roles || [], (r) => r.rol)
+    || !exactas(r.esquema, ['usage', 'create', 'da_usage', 'da_create']) || !Object.values(r.esquema).every(esBool)) || repetidos(f.roles || [], (r) => r.rol)
     || f.roles.length !== 4 || !['anon', 'authenticated', 'service_role', f.usuario].every((x) => f.roles.some((r) => r.rol === x))) mal.push('roles con un formato raro (tienen que estar anon, authenticated, service_role y el usuario)');
   if (!exactas(f.rls, ['tablas', 'politicas']) || !Array.isArray(f.rls.tablas) || !Array.isArray(f.rls.politicas)
     || f.rls.tablas.some((t) => !exactas(t, ['tabla', 'rls', 'forzada']) || !tablas.has(t.tabla) || !esBool(t.rls) || !esBool(t.forzada)) || repetidos(f.rls.tablas, (t) => t.tabla)
@@ -729,19 +734,47 @@ export const otrosDuenos = (f) => (f.objetos || []).filter((o) => o.dueno !== nu
 /** Roles con permisos en la real que no son los de Supabase ni están contemplados: frenan. */
 export const rolesNoContemplados = (f) => (f.otros_roles || []).filter((r) => !ROLES_CONTEMPLADOS.includes(r));
 
-// Sin comentarios (también anidados), con el mismo lector de SQL: los textos quedan tal cual (un SQL dinámico cuenta) y el cuerpo
-// de una función ($function$ ... $function$) se lee como código.
-export const sinComentariosSql = (s) => esqueleto(String(s), { textos: false, dolarTransparente: true }).sk;
-// Una llamada DE VERDAD en el código (sin comentarios): con esto, y si además la consulta la vio, la función queda inerte.
-const RE_LLAMADA_CODIGO = new RegExp([
+// El cuerpo de una definición de función: lo que va entre el $etiqueta$ de afuera (pg_get_functiondef elige una etiqueta que no
+// aparece adentro). Sin cuerpo entre $ (por ejemplo BEGIN ATOMIC), todo el texto.
+const RE_CUERPO = /\bAS\s+(\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)/i;
+function partesDe(s) {
+  s = String(s); const m = RE_CUERPO.exec(esqueleto(s).sk);
+  if (!m) return { cabeza: '', cuerpo: s };
+  const a = m.index + m[0].length, b = s.indexOf(m[1], a);
+  if (b < 0) return { cabeza: '', cuerpo: s };
+  return { cabeza: s.slice(0, m.index) + ' ' + s.slice(b + m[1].length), cuerpo: s.slice(a, b) };
+}
+export const cuerpoDe = (s) => partesDe(s).cuerpo;
+/** Lee una definición como SQL: el encabezado y el cuerpo, cada uno con el lector normal (los $q$...$q$ de adentro del cuerpo
+ *  son textos). Devuelve sin comentarios (también anidados) el todo y el cuerpo, con los textos tal cual (textos:false) o
+ *  tapados (textos:true), y si se pudo leer entero (comillas o comentarios sin cerrar: ok=false). */
+export function leerSql(s, { textos = false } = {}) {
+  const { cabeza, cuerpo } = partesDe(s);
+  const c = esqueleto(cabeza, { textos, nombres: true }), b = esqueleto(cuerpo, { textos, nombres: true });
+  return { sk: `${c.sk} ${b.sk}`, cuerpo: b.sk, ok: c.ok && b.ok };
+}
+export const sinComentariosSql = (s) => leerSql(s).sk;
+// Una llamada DE VERDAD en el código (sin comentarios ni textos): con esto, y si además la consulta la vio, la función queda inerte.
+// Cada forma tiene que estar también entre las menciones de la consulta (que es más amplia): ver la prueba "superconjunto".
+const HTTP_FN = 'http(?:_(?:get|post|put|patch|delete|head|request|set_curlopt|reset_curlopt|list_curlopt))?';
+export const FORMAS_LLAMADA = [
   '(?<![A-Za-z0-9_$])"?net"?\\s*\\.\\s*"?[a-z_]+"?\\s*\\(',
-  '(?<![A-Za-z0-9_$])"?http(?:_(?:get|post|put|patch|delete|head|request|set_curlopt|reset_curlopt|list_curlopt))?"?\\s*\\(',
-  '"?extensions"?\\s*\\.\\s*"?http[a-z_]*"?\\s*\\(',
+  `(?<![A-Za-z0-9_$])"?${HTTP_FN}"?\\s*\\(`,
+  `"?extensions"?\\s*\\.\\s*"?${HTTP_FN}"?\\s*\\(`,
   '(?<![A-Za-z0-9_$])dblink[a-z_]*"?\\s*\\(',
   '(?<![A-Za-z0-9_$])"?cron"?\\s*\\.\\s*"?[a-z_]+"?\\s*\\(',
-  '"?supabase_functions"?\\s*\\.',
+  '"?supabase_functions"?\\s*\\.\\s*"?[a-z_]+"?\\s*\\(',
   '(?<![A-Za-z0-9_$])pg_background[a-z_]*"?\\s*\\(',
-].join('|'), 'i');
+];
+const RE_LLAMADA_CODIGO = new RegExp(FORMAS_LLAMADA.join('|'), 'i');
+const RE_NOMBRE_DE_LLAMADA = new RegExp(`^(?:${HTTP_FN}|dblink[a-z_]*|pg_background[a-z_]*)$`, 'i');
+const funcionesDe = (f) => (f.objetos || []).filter((x) => x.clase === 'funcion' || x.clase === 'procedimiento');
+/** El nombre (sin esquema ni argumentos) de una firma como la da regprocedure: avisar(text) → avisar; "Raro"(int) → Raro. */
+export function nombreBase(firma) {
+  const m = /^(?:(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\.)?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\(/.exec(String(firma));
+  return m ? (m[1].startsWith('"') ? m[1].slice(1, -1).replace(/""/g, '"') : m[1].toLowerCase()) : null;
+}
+const llamaPorNombre = (codigo, n) => new RegExp(`(?<![A-Za-z0-9_$])"?${esc(n)}"?\\s*\\(`, 'i').test(codigo);
 
 // Revisión de lo que se va a cargar: nunca se imprime el valor encontrado, solo el objeto y qué tipo de cosa parece.
 export function revisarFoto(f, patrones = patronesFoto()) {
@@ -755,8 +788,11 @@ export function revisarFoto(f, patrones = patronesFoto()) {
   for (const h of hojas) textos.push(['otra parte de la foto', h]);
   const out = { credenciales: [], personales: [], llamadas: [], direcciones: [] };
   const visto = new Set(); const sumar = (lista, x) => { const k = `${lista} ${x.objeto} ${x.tipo || ''}`; if (!visto.has(k)) { visto.add(k); out[lista].push(x); } };
+  const leidos = new Set(textos.slice(0, (f.objetos || []).length + ((f.rls && f.rls.politicas) || []).length).map(([o]) => o));
   for (const [objeto, t] of textos) {
-    const s = String(t || ''), sc = sinComentariosSql(s);
+    const s = String(t || ''), l = leerSql(s), sc = l.sk;
+    // Una definición que no se puede leer entera (comillas o comentarios sin cerrar) no se puede revisar: no se carga.
+    if (!l.ok && leidos.has(objeto)) sumar('credenciales', { objeto, tipo: 'definición que no se pudo leer entera (comillas o comentarios sin cerrar)' });
     for (const p of patrones) {
       if (!(p.re.test(s) || (p.categoria !== 'llamada' && p.re.test(sc)))) continue;
       if (p.categoria === 'credencial') sumar('credenciales', { objeto, tipo: p.tipo });
@@ -769,16 +805,90 @@ export function revisarFoto(f, patrones = patronesFoto()) {
   return out;
 }
 
-/** Las funciones de la foto según sus llamadas a internet: inertes (llaman de verdad, y la consulta también lo vio: en la de pruebas
- *  quedan inertes) y dudosas (solo una de las dos cosas, por ejemplo una mención en un comentario: frena para revisarlas). */
+/** Las funciones de la foto según sus llamadas a internet, mirando solo su CUERPO: inertes (la consulta vio la mención y hay una
+ *  llamada de verdad en el código, fuera de textos y comentarios: en la de pruebas quedan inertes) y dudosas (frena para revisarlas):
+ *  solo una de las dos cosas, la llamada está solo dentro de un texto (un SQL dinámico), el cuerpo no se puede leer entero, o hay
+ *  una función propia con el nombre de una llamada (http_get, dblink…) y el cuerpo la nombra. */
 export function clasificarLlamadas(f, patrones = patronesFoto()) {
   const ll = patrones.filter((p) => p.categoria === 'llamada');
+  const funcs = funcionesDe(f);
+  const chocan = [...new Set(funcs.map((o) => nombreBase(o.nombre)).filter((n) => n && RE_NOMBRE_DE_LLAMADA.test(n)))];
   const inertes = [], dudosas = [];
-  for (const o of (f.objetos || []).filter((x) => x.clase === 'funcion' || x.clase === 'procedimiento')) {
-    const menciona = ll.some((p) => p.re.test(o.ddl)), llama = RE_LLAMADA_CODIGO.test(sinComentariosSql(o.ddl));
-    if (menciona && llama) inertes.push(o); else if (menciona || llama) dudosas.push(o);
+  for (const o of funcs) {
+    const crudo = cuerpoDe(o.ddl), conTextos = leerSql(o.ddl), tapado = leerSql(o.ddl, { textos: true });
+    const menciona = ll.some((p) => p.re.test(crudo) || p.re.test(conTextos.cuerpo));
+    const enCodigo = RE_LLAMADA_CODIGO.test(tapado.cuerpo), enTexto = RE_LLAMADA_CODIGO.test(conTextos.cuerpo);
+    const ambiguo = chocan.some((n) => llamaPorNombre(conTextos.cuerpo, n));
+    if (!conTextos.ok || !tapado.ok) { if (menciona || enTexto) dudosas.push(o); }
+    else if (menciona && enCodigo && !ambiguo) inertes.push(o);
+    else if (menciona || enCodigo || enTexto) dudosas.push(o);
   }
   return { inertes, dudosas };
+}
+/** Disparadores que la consulta excluyó y que no se pueden confirmar: los de una función de la plataforma (externa) o de una
+ *  inerte quedan confirmados, y también los de una función que LLAMA (en el código, fuera de textos y comentarios) a otra
+ *  confirmada, siempre que todas las funciones de ese nombre (las sobrecargas) estén confirmadas. El resto frena. */
+export function exclusionesSinConfirmar(f, inertes) {
+  const funcs = funcionesDe(f);
+  const confirmadas = new Set(inertes.map((o) => o.nombre));
+  const porNombre = new Map(); for (const o of funcs) { const n = nombreBase(o.nombre); if (n) porNombre.set(n, [...(porNombre.get(n) || []), o]); }
+  const codigo = new Map(funcs.map((o) => [o.nombre, leerSql(o.ddl, { textos: true }).cuerpo]));
+  for (let cambio = true; cambio;) {
+    cambio = false;
+    for (const [n, grupo] of porNombre) {
+      if (!grupo.every((g) => confirmadas.has(g.nombre))) continue;
+      for (const o of funcs) if (!confirmadas.has(o.nombre) && llamaPorNombre(codigo.get(o.nombre), n)) { confirmadas.add(o.nombre); cambio = true; }
+    }
+  }
+  return (f.excluidos || []).filter((x) => !(x.por === 'externa' || confirmadas.has(x.funcion)));
+}
+/** Disparadores que SÍ se copian pero ejecutan una función que quedaría inerte o que es dudosa (no tendría que pasar nunca: la
+ *  consulta excluye los de cualquier función que mencione una llamada). */
+export function disparadoresConLlamadas(f, funciones) {
+  const nombres = funciones.map((o) => nombreBase(o.nombre)).filter(Boolean);
+  return (f.objetos || []).filter((o) => o.clase === 'disparador' && nombres.some((n) => llamaPorNombre(esqueleto(o.ddl).sk, n))).map((o) => o.nombre);
+}
+/** Roles de la API (y de la plataforma) que en la real usan o pueden asumir un rol cuyos permisos no se copian: en la de pruebas
+ *  tendrían otros permisos efectivos. */
+export const rolesConPermisosNoCopiados = (f) => {
+  const otros = new Set(f.otros_roles || []);
+  return (f.roles || []).filter((r) => r.rol !== f.usuario).flatMap((r) => r.efectivos.filter((e) => otros.has(e.rol) && (e.usa || e.set)).map((e) => `${r.rol} → ${e.rol}`));
+};
+// Lo que se mira de cada función que queda inerte, antes y después de dejarla inerte.
+export const SQL_ESTADO_INERTES = `SELECT p.oid::pg_catalog.int8 AS oid, p.prokind::pg_catalog.text AS k, p.proretset AS retset,
+    pg_catalog.pg_get_function_identity_arguments(p.oid) AS ident, pg_catalog.pg_get_function_arguments(p.oid) AS args, pg_catalog.pg_get_function_result(p.oid) AS res,
+    p.prosrc, p.prosecdef, p.proconfig IS NULL AS sin_config, p.pronargdefaults::pg_catalog.int4 AS nd, l.lanname::pg_catalog.text AS lang
+  FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) p.prolang WHERE p.oid OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.oid[])`;
+/** ¿Las funciones quedaron inertes exactamente como se previó? antes: Map oid → fila de antes (con nom); ahora: filas de después;
+ *  esperado: Map oid → cuerpo. Misma clase, argumentos y resultado; el cuerpo previsto; sin SECURITY DEFINER ni configuración. */
+export function revisarInertes(antes, ahora, esperado) {
+  const mal = [];
+  if (ahora.length !== antes.size || ahora.some((h) => !antes.has(String(h.oid)))) mal.push('no son exactamente las funciones que tenían que quedar inertes');
+  for (const h of ahora) {
+    const a = antes.get(String(h.oid)); if (!a) continue;
+    const cambio = ['k', 'retset', 'ident', 'args', 'res'].filter((k) => h[k] !== a[k]);
+    if (cambio.length) mal.push(`${a.nom}: cambió ${cambio.join(', ')}`);
+    if (h.prosrc !== esperado.get(String(h.oid))) mal.push(`${a.nom}: el cuerpo no es el previsto`);
+    if (h.prosecdef !== false || h.sin_config !== true || h.nd !== 0 || h.lang !== 'plpgsql') mal.push(`${a.nom}: quedó con atributos no previstos`);
+  }
+  return mal;
+}
+/** La comparación final: todo igual a la foto, salvo EXACTAMENTE las inertes (que conservan su dueño y tienen el cuerpo inerte). */
+export function revisarFinalInertes(foto, despues, inertes) {
+  const mal = [], d = compararFotos(foto, despues), ver = (xs) => xs.slice(0, 5).map((x) => sanear(x)).join(', ');
+  const previstas = inertes.map((o) => `${o.clase} ${o.nombre}`);
+  if (d.faltan.length) mal.push(`faltan: ${ver(d.faltan)}`);
+  if (d.sobran.length) mal.push(`sobran: ${ver(d.sobran)}`);
+  const extra = d.distintos.filter((x) => !previstas.includes(x)), sinCambio = previstas.filter((x) => !d.distintos.includes(x));
+  if (extra.length) mal.push(`cambiaron objetos que no tenían que cambiar: ${ver(extra)}`);
+  if (sinCambio.length) mal.push(`no quedaron inertes: ${ver(sinCambio)}`);
+  for (const o of inertes) {
+    const x = (despues.objetos || []).find((y) => y.clase === o.clase && y.nombre === o.nombre);
+    if (!x) continue;
+    if (x.dueno !== o.dueno) mal.push(`${sanear(o.nombre)} cambió de dueño al quedar inerte`);
+    if (!String(x.ddl).includes('MM-INERTE')) mal.push(`${sanear(o.nombre)} no tiene el cuerpo inerte`);
+  }
+  return mal;
 }
 export const funcionesQueLlaman = (f, patrones = patronesFoto()) => clasificarLlamadas(f, patrones).inertes;
 /** ¿Algún argumento de la función tiene valor por defecto? (se evalúa ANTES del cuerpo: una inerte no puede tenerlos). */
@@ -1278,6 +1388,12 @@ async function cargarDesdeArchivo(texto) {
 
   const { inertes, dudosas } = clasificarLlamadas(foto);
   if (dudosas.length) frenar(`hay función(es) que mencionan una llamada a internet pero no se puede asegurar que llamen de verdad (por ejemplo, la mención está solo en un comentario): ${dudosas.slice(0, 6).map((x) => sanear(x.nombre)).join(', ')}. Para no dejarlas inertes ni copiarlas activas sin revisarlas, no se cargó nada. Avisale a Claude.`);
+  const sinConfirmar = exclusionesSinConfirmar(foto, inertes);
+  if (sinConfirmar.length) frenar(`la consulta dejó afuera disparador(es) porque su función nombra a otra que llama a internet, pero no se pudo confirmar que la llame de verdad: ${sinConfirmar.slice(0, 6).map((x) => `${sanear(x.nombre)} (${sanear(x.funcion)})`).join(', ')}. Para no perder disparadores sin revisarlos, no se cargó nada. Avisale a Claude.`);
+  const conLlamadas = disparadoresConLlamadas(foto, [...inertes, ...dudosas]);
+  if (conLlamadas.length) frenar(`hay disparador(es) que se copiarían y ejecutan una función que llama a internet: ${conLlamadas.slice(0, 6).map((x) => sanear(x)).join(', ')}. No se cargó nada. Avisale a Claude.`);
+  const heredan = rolesConPermisosNoCopiados(foto);
+  if (heredan.length) frenar(`en la real, roles de la API usan o pueden asumir roles cuyos permisos no se copian (${heredan.slice(0, 6).map((x) => sanear(x)).join(', ')}): en la de pruebas tendrían otros permisos. Avisale a Claude.`);
   const conDefault = inertes.filter(conValoresPorDefecto);
   if (conDefault.length) frenar(`función(es) que quedarían inertes tienen valores por defecto en sus argumentos (${conDefault.slice(0, 6).map((x) => sanear(x.nombre)).join(', ')}): se evalúan antes del cuerpo y podrían ejecutar algo. No se cargó nada. Avisale a Claude.`);
   if (inertes.length) console.log(`  · ${inertes.length} función(es) que en la real llaman a internet quedan INERTES en la de pruebas (misma firma; si se usan, dan un error): ${inertes.slice(0, 30).map((x) => sanear(x.nombre)).join(', ')}.`);
@@ -1330,23 +1446,23 @@ async function cargarDesdeArchivo(texto) {
       // Las funciones que en la real llaman a internet: inertes ANTES de comparar (misma firma, dueño y permisos; el cuerpo solo da
       // un error claro; quedan sin SECURITY DEFINER ni configuración propia). Después se comprueba todo, también eso.
       const cuerpoInerte = (nom) => ` BEGIN RAISE EXCEPTION 'MM-INERTE: % no se ejecuta en el entorno de pruebas (en la real llama a internet)', ${pg.escapeLiteral(nom)}; END `;
-      const oids = [], esperado = new Map();
+      const oids = [], esperado = new Map(), antes = new Map();
       for (const o of inertes) {
-        const { rows: [x] } = await cp.query(`SELECT p.oid::pg_catalog.int8 AS oid, p.prokind::pg_catalog.text AS k, pg_catalog.format('%I.%I', n.nspname, p.proname) AS nom,
-            p.pronargdefaults::pg_catalog.int4 AS nd, pg_catalog.pg_get_function_arguments(p.oid) AS args, pg_catalog.pg_get_function_result(p.oid) AS res
+        const { rows: [x] } = await cp.query(`SELECT p.oid::pg_catalog.int8 AS oid, pg_catalog.format('%I.%I', n.nspname, p.proname) AS nom
           FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace WHERE p.oid OPERATOR(pg_catalog.=) $1::pg_catalog.regprocedure`, [o.nombre]);
-        if (x.nd !== 0) throw new Error(`${o.nombre} tiene valores por defecto: no puede quedar inerte`);
+        const { rows: [e] } = await cp.query(SQL_ESTADO_INERTES, [[x.oid]]);
+        if (e.nd !== 0) throw new Error(`${o.nombre} tiene valores por defecto: no puede quedar inerte`);
         const cuerpo = `$mm_inerte$${cuerpoInerte(x.nom)}$mm_inerte$`;
-        await cp.query(x.k === 'p' ? `CREATE OR REPLACE PROCEDURE ${x.nom}(${x.args}) LANGUAGE plpgsql AS ${cuerpo}`
-          : `CREATE OR REPLACE FUNCTION ${x.nom}(${x.args}) RETURNS ${x.res} LANGUAGE plpgsql AS ${cuerpo}`);
-        oids.push(x.oid); esperado.set(String(x.oid), cuerpoInerte(x.nom));
+        await cp.query(e.k === 'p' ? `CREATE OR REPLACE PROCEDURE ${x.nom}(${e.args}) LANGUAGE plpgsql AS ${cuerpo}`
+          : `CREATE OR REPLACE FUNCTION ${x.nom}(${e.args}) RETURNS ${e.res} LANGUAGE plpgsql AS ${cuerpo}`);
+        oids.push(x.oid); esperado.set(String(x.oid), cuerpoInerte(x.nom)); antes.set(String(x.oid), { ...e, nom: x.nom });
       }
-      if (oids.length) {
-        const { rows: hechas } = await cp.query(`SELECT p.oid::pg_catalog.int8 AS oid, p.prosrc, p.prosecdef, p.proconfig IS NULL AS sin_config, p.pronargdefaults::pg_catalog.int4 AS nd, l.lanname::pg_catalog.text AS lang
-          FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) p.prolang WHERE p.oid OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.oid[])`, [oids]);
-        const bien = hechas.filter((h) => h.prosrc === esperado.get(String(h.oid)) && h.prosecdef === false && h.sin_config && h.nd === 0 && h.lang === 'plpgsql');
-        if (hechas.length !== oids.length || bien.length !== oids.length) throw new Error('no quedaron inertes (exactamente con el cuerpo previsto) todas las funciones que en la real llaman a internet');
-      }
+      const comprobarInertes = async () => {
+        if (!oids.length) return;
+        const mal = revisarInertes(antes, (await cp.query(SQL_ESTADO_INERTES, [oids])).rows, esperado);
+        if (mal.length) throw new Error(`las funciones que en la real llaman a internet no quedaron inertes exactamente como se previó: ${mal.slice(0, 4).map((x) => sanear(x)).join('; ')}`);
+      };
+      await comprobarInertes();
       // Integridad DESPUÉS: la misma consulta, ahora en la base de pruebas.
       const fotoDePrueba = async () => {
         try { return unirPartes((await cp.query(consultaFoto())).rows).foto; }
@@ -1356,15 +1472,11 @@ async function cargarDesdeArchivo(texto) {
       const dDueno = await igualarDueno(cp, foto, despues.permisos_dueno);
       const dPred = await igualarPredeterminados(cp, foto, despues.permisos_predeterminados);
       if (dDueno || dPred) { console.log(`Permisos del dueño (${dDueno} objeto/s) y predeterminados (${dPred} grupo/s): igualados a los de la real.`); despues = await fotoDePrueba(); }
+      await comprobarInertes(); // otra vez, después de igualar dueños y permisos
       // Todo igual a la foto, salvo EXACTAMENTE el cuerpo de las inertes (que conservan su dueño).
-      const d = compararFotos(foto, despues);
       const igual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-      const previstas = inertes.map((o) => `${o.clase} ${o.nombre}`);
-      if (d.faltan.length || d.sobran.length || !igual([...d.distintos].sort(), [...previstas].sort())) {
-        const ver = (xs) => xs.slice(0, 5).map((x) => sanear(x)).join(', ') || '—';
-        throw new Error(`la base de pruebas no quedó igual a la foto (faltan: ${ver(d.faltan)}; sobran: ${ver(d.sobran)}; distintos: ${ver(d.distintos)}; inertes previstas: ${ver(previstas)})`);
-      }
-      for (const o of inertes) if ((despues.objetos.find((x) => x.clase === o.clase && x.nombre === o.nombre) || {}).dueno !== o.dueno) throw new Error(`${o.nombre} cambió de dueño al quedar inerte`);
+      const malFinal = revisarFinalInertes(foto, despues, inertes);
+      if (malFinal.length) throw new Error(`la base de pruebas no quedó igual a la foto: ${malFinal.slice(0, 4).join('; ')}`);
       if (!mismaLista(despues.permisos.filas, foto.permisos.filas)) throw new Error('los permisos de la base de pruebas no coinciden con los de la foto');
       if (!mismaLista(despues.permisos_dueno, foto.permisos_dueno)) throw new Error('los permisos del dueño no quedaron como en la real');
       if (!mismaLista(despues.permisos_esquema, foto.permisos_esquema)) throw new Error('los permisos del esquema public de la base de pruebas no son los de la real');
@@ -1375,12 +1487,14 @@ async function cargarDesdeArchivo(texto) {
       if (!igual(despues.publicacion_opciones, foto.publicacion_opciones)) throw new Error('Realtime de la base de pruebas publica otras operaciones que la real (o no existe en una de las dos)');
       // Roles: atributos iguales; las pertenencias de anon/authenticated/service_role, con sus opciones, iguales. Las del usuario
       // que carga pueden diferir solo en roles que no aparecen en ningún permiso ni política de la foto (de la plataforma).
-      const importantes = new Set(['anon', 'authenticated', 'service_role', 'PUBLIC', 'public', ...ROLES_DATOS_GENERALES, ...foto.otros_roles, ...foto.rls.politicas.flatMap((p) => p.roles)]);
+      const importantes = new Set(['anon', 'authenticated', 'service_role', 'PUBLIC', 'public', foto.dueno_esquema, ...ROLES_DATOS_GENERALES, ...foto.otros_roles, ...foto.rls.politicas.flatMap((p) => p.roles)]);
+      const heredanDespues = rolesConPermisosNoCopiados(despues);
+      if (heredanDespues.length) throw new Error(`en la de pruebas, roles de la API usan o pueden asumir roles cuyos permisos no se copian (${heredanDespues.slice(0, 6).join(', ')})`);
       const difLista = (xs, ys) => { const a = new Set(xs.map(canon)), b = new Set(ys.map(canon)); return [...xs.filter((x) => !b.has(canon(x))), ...ys.filter((x) => !a.has(canon(x)))]; };
       for (const r of foto.roles) {
         const p = despues.roles.find((x) => x.rol === r.rol);
         if (!p || p.super !== r.super || p.bypassrls !== r.bypassrls || p.hereda !== r.hereda) throw new Error(`el rol ${r.rol} no tiene los mismos atributos (superusuario, saltar RLS o heredar) en las dos bases`);
-        if (!igual(p.esquema, r.esquema)) throw new Error(`el rol ${r.rol} no tiene los mismos permisos sobre el esquema public (USAGE y CREATE, también heredados) en las dos bases`);
+        if (!igual(p.esquema, r.esquema)) throw new Error(`el rol ${r.rol} no tiene los mismos permisos sobre el esquema public (USAGE y CREATE, también heredados y con opción de darlos) en las dos bases`);
         if (r.rol !== foto.usuario) {
           if (!mismaLista(p.miembro_de, r.miembro_de)) throw new Error(`el rol ${r.rol} no pertenece a los mismos roles (con las mismas opciones) en las dos bases`);
           if (!mismaLista(p.efectivos, r.efectivos)) throw new Error(`el rol ${r.rol} no hereda los mismos roles (también a través de otros) en las dos bases`);
@@ -1406,7 +1520,7 @@ async function cargarDesdeArchivo(texto) {
       if (otraVersion.length) console.log(`  · Extensiones de la plataforma con otra versión en la de pruebas (Supabase las actualiza sola): ${otraVersion.map(([a, b]) => `${a.nombre} ${a.version}→${b.version}`).join(', ')}.`);
       const ext3 = await extensionesEn(cp);
       if (ext3.prohibidas.length || ext3.noRevisadas.length) throw new Error(`apareció ${[...ext3.prohibidas, ...ext3.noRevisadas].join(', ')} en la base de pruebas`);
-      console.log(`Integridad DESPUÉS de cargar: la misma consulta en la base de pruebas da los mismos ${despues.objetos.length} objetos (definición, dueño y estado; solo cambia el cuerpo de las inertes), los mismos permisos (roles de Supabase, dueño, esquema, tipos y predeterminados), los mismos roles efectivos, la misma RLS y el mismo Realtime.`);
+      console.log(`Integridad DESPUÉS de cargar verificada (${despues.objetos.length} objetos). Coinciden los objetos, propietarios, permisos revisados, RLS y Realtime. Las funciones externas quedaron inertes con las diferencias de seguridad previstas. Se verificaron las membresías relevantes de los roles.`);
       if (oids.length) console.log(`Funciones que en la real llaman a internet: ${oids.length}, inertes en la de pruebas.`);
       await cp.query(`CREATE TABLE public.entorno_pruebas (clave TEXT PRIMARY KEY, valor TEXT NOT NULL, creado_en TIMESTAMPTZ NOT NULL DEFAULT now())`);
       await cp.query(`INSERT INTO public.entorno_pruebas (clave, valor) VALUES ('proyecto', $1), ('copiado_de', $2)`, [prueba.ref, `foto ${f.huella}`]);
@@ -1432,11 +1546,11 @@ async function cargarDesdeArchivo(texto) {
       }
       // Se mandó COMMIT y no llegó la confirmación: el resultado no se sabe hasta volver a mirar la base de pruebas.
       const quedo = await verificarMarca(prueba.uri, f.huella, xid);
-      if (quedo === false) frenar(`la confirmación falló (${errorCorto(err, seguros)}) y, al volver a conectar, PostgreSQL dice que esa transacción quedó descartada: la base de pruebas NO tiene la marca, no quedó cargada.`);
+      if (quedo === false) frenar(`la confirmación falló (${errorCorto(err, seguros)}). PostgreSQL confirmó que esta transacción fue descartada. Esta carga no quedó confirmada.`);
       if (quedo === 'inconsistente') frenar(`la confirmación falló (${errorCorto(err, seguros)}); PostgreSQL dice que la transacción se confirmó, pero la marca no es la de esta foto.`,
         'No lo repitas: avisale a Claude antes de seguir (la base de pruebas tiene algo que no se esperaba).');
       if (quedo === null) frenar(`la confirmación falló (${errorCorto(err, seguros)}) y no pude saber qué pasó con ella: NO SÉ si quedó cargada.`,
-        'No lo repitas todavía: avisale a Claude. Se puede saber después mirando en el proyecto de PRUEBAS si existe la tabla entorno_pruebas con la huella de esta foto (si no está, repetir es seguro: la herramienta solo carga en una base vacía).');
+        'No lo repitas todavía. La ausencia de la marca por sí sola no confirma que la transacción haya sido descartada: avisale a Claude.');
       console.log('   La confirmación no respondió, pero al volver a conectar la marca está: la estructura quedó cargada.');
     }
     let total = null;
